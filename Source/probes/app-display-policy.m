@@ -49,6 +49,7 @@ int main(void) { @autoreleasepool {
     assert([VIMEffectiveDriverSignatureCompat(@{},@{}) isEqual:@"whitelist"]);
     assert([VIMEffectiveDriverSignatureCompat(@{@"DriverSignatureCompat":@"off"},@{}) isEqual:@"off"]);
     assert([VIMEffectiveDriverSignatureCompat(@{@"DriverSignatureCompat":@"off"},@{@"LC_HVDBT_DSE_COMPAT":@"2"}) isEqual:@"permissive"]);
+    assert([VIMEffectiveDriverSignatureCompat(@{@"DriverSignatureCompat":@"whitelist"},@{@"LC_HVDBT_DSE_COMPAT":@"false"}) isEqual:@"off"]);
     assert([VIMDriverSignatureCompatEnvValue(@"off") isEqual:@"0"]);
     assert([VIMDriverSignatureCompatEnvValue(@"whitelist") isEqual:@"1"]);
     assert([VIMDriverSignatureCompatEnvValue(@"permissive") isEqual:@"2"]);

@@ -2007,7 +2007,7 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     if(!VIMIsWindowsGuest(guest)||!NameValid(name)||diskGiB<20||diskGiB>2048||!library.isFileURL) {
         Fail(error,@"Choose a supported Windows version, a valid name, and a disk size from 20 to 2048 GB.");return nil;
     }
-    if(diskBus&&![@[@"ide",@"ahci",@"virtio",@"virtio-blk"] containsObject:diskBus]) {
+    if(diskBus&&![@[@"ide",@"ahci",@"virtio",@"virtio-blk",@"nvme"] containsObject:diskBus]) {
         Fail(error,@"Unsupported Windows disk controller.");return nil;
     }
     NSFileManager *fm=NSFileManager.defaultManager;
@@ -2062,7 +2062,7 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     }
     if(!ok){[fm removeItemAtURL:stage error:nil];return nil;}
     NSString *resolvedBus=diskBus.length?diskBus:(isXP?@"ide":@"ahci");
-    if(!diskBus.length&&uefi&&([guest isEqual:@"win10"]||[guest isEqual:@"win11"])&&![architecture isEqual:@"x86"]) {
+    if(!diskBus.length&&uefi&&![mode isEqual:@"uefi32"]&&([guest isEqual:@"win10"]||[guest isEqual:@"win11"])&&![architecture isEqual:@"x86"]) {
         resolvedBus=@"nvme";
     }
     NSUInteger maxWinMem=VIMMaximumMemoryMiB(@{@"Guest":guest},appleSilicon);

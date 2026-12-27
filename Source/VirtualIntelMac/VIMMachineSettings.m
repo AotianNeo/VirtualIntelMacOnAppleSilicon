@@ -511,12 +511,11 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         if(self.machine.windowsGuest) {
             BOOL running=[VIMSession isRunningMachine:self.machine];
             NSPopUpButton *gpuPopup=[NSPopUpButton new];
-            NSArray *gpuValues=@[@"vmware-svga",@"virtio-gpu",@"vga",@"qxl"];
+            NSArray *gpuValues=@[@"vmware-svga",@"virtio-gpu",@"vga"];
             NSArray *gpuTitles=@[
                 VIMLocalized(@"settings.gpu.vmware-svga", @"VMware SVGA 3D (DXVK)"),
                 VIMLocalized(@"settings.gpu.virtio-gpu", @"VirtIO GPU 3D (Neptune)"),
-                VIMLocalized(@"settings.gpu.vga", @"Standard VGA"),
-                VIMLocalized(@"settings.gpu.qxl", @"QXL")];
+                VIMLocalized(@"settings.gpu.vga", @"Standard VGA")];
             [gpuPopup addItemsWithTitles:gpuTitles];
             NSString *curGPU=VIMEffectiveWindowsGPU(c,@{});
             NSUInteger gpuIdx=[gpuValues indexOfObject:curGPU];
@@ -566,6 +565,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             preview.rate=[curRate isEqual:@"auto"]?hostHz:curRate.integerValue;
             self.refreshPreview=preview;
             NSButton *adaptiveBox=[self toggle:@"DisplayAdaptiveRefresh" title:VIMLocalized(@"settings.adaptive-refresh", @"Adaptive refresh rate (VRR)")];
+            adaptiveBox.target=self;adaptiveBox.action=@selector(adaptiveRefreshChanged:);
             NSButton *autofit=[self toggle:@"AutoFitEnabled" title:VIMLocalized(@"settings.auto-fit-guest-resolution", @"Automatically resize Windows desktop to match window")];
             BOOL isXP=VIMIsXPWindowsGuest(self.machine.guest);
             BOOL supportsScaling=VIMWindowsGuestSupportsDisplayScaling(self.machine.guest);
@@ -710,6 +710,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         grid.columnSpacing=12;grid.rowSpacing=18;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
         NSButton *rawMouse=[self toggle:@"RelativeMouseRawInput" title:VIMLocalized(@"settings.input.raw-mouse", @"Use raw mouse input (GCMouse) in Relative Mouse mode")];
         if(!c[@"RelativeMouseRawInput"])rawMouse.state=NSControlStateValueOn;
+        rawMouse.target=self;rawMouse.action=@selector(rawMouseChanged:);
         return VIMColumn(@[grid,rawMouse]);
     }
     if(self.hardwareIndex==6) {
@@ -773,11 +774,12 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"windows.firmware.label",@"Firmware")],firmware]];
 
         NSPopUpButton *bus=[NSPopUpButton new];
-        [bus addItemWithTitle:@"PIIX3 IDE (Compatible)"];bus.lastItem.representedObject=@"ide";
+        if(!uefiWin){[bus addItemWithTitle:@"PIIX3 IDE (Compatible)"];bus.lastItem.representedObject=@"ide";}
         [bus addItemWithTitle:@"SATA AHCI (ICH9)"];bus.lastItem.representedObject=@"ahci";
         if(uefiWin){[bus addItemWithTitle:@"NVMe (Win10/11)"];bus.lastItem.representedObject=@"nvme";}
         [bus addItemWithTitle:@"VirtIO Block"];bus.lastItem.representedObject=@"virtio";
-        NSString *curBus=(self.renderValues?:self.machine.editableConfiguration)[@"DiskBus"]?:(isXP?@"ide":@"ahci");
+        NSString *rawBus=(self.renderValues?:self.machine.editableConfiguration)[@"DiskBus"]?:(isXP?@"ide":@"ahci");
+        NSString *curBus=[rawBus isEqual:@"virtio-blk"]?@"virtio":((!uefiWin&&[rawBus isEqual:@"nvme"])?@"ahci":rawBus);
         NSInteger busIdx=0;
         for(NSInteger i=0;i<bus.numberOfItems;i++)
             if([[bus itemAtIndex:i].representedObject isEqual:curBus]){busIdx=i;break;}
@@ -1539,11 +1541,19 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if([self commitSettings:@{@"DisplayRefreshRate":rate}])
         [VIMSession displayRefreshPreferencesChangedForMachine:self.machine];
 }
+- (void)adaptiveRefreshChanged:(NSButton *)sender {
+    if([self commitSettings:@{@"DisplayAdaptiveRefresh":@(sender.state==NSControlStateValueOn)}])
+        [VIMSession displayRefreshPreferencesChangedForMachine:self.machine];
+}
+- (void)rawMouseChanged:(NSButton *)sender {
+    if([self commitSettings:@{@"RelativeMouseRawInput":@(sender.state==NSControlStateValueOn)}])
+        [VIMSession inputPreferencesChangedForMachine:self.machine];
+}
 - (void)windowsGPUChanged:(NSPopUpButton *)sender {
-    NSArray *values=@[@"vmware-svga",@"virtio-gpu",@"vga",@"qxl"];
+    NSArray *values=@[@"vmware-svga",@"virtio-gpu",@"vga"];
     NSInteger idx=sender.indexOfSelectedItem;
     if(idx<0||idx>=(NSInteger)values.count)return;
-    if([self commitSettings:@{@"WindowsGPU":values[idx]}])[self render];
+    [self commitSettings:@{@"WindowsGPU":values[idx]}];
 }
 - (void)virtioDXBackendChanged:(NSPopUpButton *)sender {
     NSArray *values=@[@"auto",@"dxmt",@"d3dmetal"];
@@ -1667,9 +1677,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     BOOL retina=!isXP&&VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
     NSUInteger defaultCores=MIN((NSUInteger)(isXP?2:4),NSProcessInfo.processInfo.processorCount);
     NSNumber *defaultMemory=isXP?@3072:@4096;
-    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest",@"DisplayFSRSharpness":@50,@"DisplayAdaptiveRefresh":@NO}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
+    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest",@"DisplayFSRSharpness":@50,@"DisplayRefreshRate":@"auto",@"DisplayAdaptiveRefresh":@NO,@"WindowsGPU":@"vmware-svga",@"VirtIOGPUBackend":@"auto"}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
     if([self commitSettings:settings]) {
-        if(self.hardwareIndex==1)[VIMSession displayScalingPreferencesChangedForMachine:self.machine];
+        if(self.hardwareIndex==1){[VIMSession displayScalingPreferencesChangedForMachine:self.machine];[VIMSession displayRefreshPreferencesChangedForMachine:self.machine];}
         if(self.hardwareIndex==3)[VIMSession setNetworkConnected:YES machine:self.machine completion:^(NSError *error){if(error)VIMPresentError(error,self.window);}];
         if(self.hardwareIndex==0||self.hardwareIndex==7)[self render];
     }

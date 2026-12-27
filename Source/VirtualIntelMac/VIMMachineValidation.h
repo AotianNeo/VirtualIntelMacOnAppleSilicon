@@ -98,7 +98,7 @@ static NSDictionary<NSString *, VIMSettingRule> *EditableSettingRules(void) {
             @"DisplayRefreshRate": SettingChoice(@[@"auto", @"60", @"75", @"90", @"120", @"144"]),
             @"DisplayAdaptiveRefresh": flag,
             @"DiskBus": SettingChoice(@[@"virtio", @"virtio-blk", @"ahci", @"ide", @"nvme"]),
-            @"WindowsGPU": SettingChoice(@[@"vmware-svga", @"virtio-gpu", @"svga", @"qxl", @"vga"]),
+            @"WindowsGPU": SettingChoice(@[@"vmware-svga", @"virtio-gpu", @"svga", @"vga"]),
             @"VirtIOGPUBackend": SettingChoice(@[@"auto", @"dxmt", @"d3dmetal"]),
             @"TPMEnabled": flag,
             @"SecureBootEnabled": flag,

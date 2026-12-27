@@ -36,7 +36,6 @@ static inline NSString *VIMEffectiveWindowsGPU(NSDictionary *configuration, NSDi
     if ([raw isEqual:@"virtio-gpu"] || [raw isEqual:@"virtio-vga"] || [raw isEqual:@"virtio-gpu-gl"] || [raw isEqual:@"neptune"])
         return @"virtio-gpu";
     if ([raw isEqual:@"vga"] || [raw isEqual:@"std"]) return @"vga";
-    if ([raw isEqual:@"qxl"]) return @"qxl";
     return @"vmware-svga";
 }
 
@@ -50,7 +49,7 @@ static inline NSString *VIMEffectiveVirtIOGPUBackend(NSDictionary *configuration
 
 static inline NSString *VIMEffectiveDriverSignatureCompat(NSDictionary *configuration, NSDictionary<NSString *, NSString *> *environment) {
     NSString *override = environment[@"LC_HVDBT_DSE_COMPAT"].lowercaseString;
-    if ([override isEqual:@"0"] || [override isEqual:@"off"]) return @"off";
+    if ([override isEqual:@"0"] || [override isEqual:@"off"] || [override isEqual:@"false"]) return @"off";
     if ([override isEqual:@"1"] || [override isEqual:@"whitelist"]) return @"whitelist";
     if ([override isEqual:@"2"] || [override isEqual:@"permissive"]) return @"permissive";
     NSString *saved = configuration[@"DriverSignatureCompat"];

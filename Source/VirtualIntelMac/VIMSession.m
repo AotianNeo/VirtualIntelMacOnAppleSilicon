@@ -2018,11 +2018,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         BOOL useVirtioBlk=!useIDE&&!useNVMe&&([diskBus isEqual:@"virtio"]||[diskBus isEqual:@"virtio-blk"]);
         BOOL useAHCI=!useIDE&&!useNVMe&&!useVirtioBlk;
         NSMutableDictionary<NSString *,NSString *> *effectiveEnv=[NSProcessInfo.processInfo.environment mutableCopy];
+        if(self.debugLaunchEnvironment.count)[effectiveEnv addEntriesFromDictionary:self.debugLaunchEnvironment];
         NSUInteger gpuFlag=[launchArguments indexOfObject:@"--windows-gpu"];
         if(gpuFlag!=NSNotFound) {
             NSString *val=gpuFlag+1<launchArguments.count?launchArguments[gpuFlag+1]:@"";
-            if(![@[@"vmware-svga",@"virtio-gpu",@"vga",@"qxl"] containsObject:val]) {
-                if(error)*error=VIMSessionError(@"--windows-gpu requires vmware-svga, virtio-gpu, vga, or qxl.");
+            if(![@[@"vmware-svga",@"virtio-gpu",@"vga"] containsObject:val]) {
+                if(error)*error=VIMSessionError(@"--windows-gpu requires vmware-svga, virtio-gpu, or vga.");
                 [self cleanUp];return NO;
             }
             effectiveEnv[@"VIM_WINDOWS_GPU"]=val;
@@ -2039,7 +2040,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSUInteger dseFlag=[launchArguments indexOfObject:@"--dse-compat"];
         if(dseFlag!=NSNotFound) {
             NSString *val=dseFlag+1<launchArguments.count?[(NSString *)launchArguments[dseFlag+1] lowercaseString]:@"";
-            if(![@[@"0",@"1",@"2",@"off",@"whitelist",@"permissive"] containsObject:val]) {
+            if(![@[@"0",@"1",@"2",@"off",@"false",@"whitelist",@"permissive"] containsObject:val]) {
                 if(error)*error=VIMSessionError(@"--dse-compat requires off/0, whitelist/1, or permissive/2.");
                 [self cleanUp];return NO;
             }
@@ -2050,7 +2051,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSString *dseCompatMode=VIMEffectiveDriverSignatureCompat(config,effectiveEnv);
         BOOL useVirtioGPU=[gpuPref isEqual:@"virtio-gpu"];
         BOOL stdVGA=[gpuPref isEqual:@"vga"];
-        BOOL useQXL=[gpuPref isEqual:@"qxl"];
         self.launchedWindowsGPU=gpuPref;
         self.launchedVirtIOGPUBackend=useVirtioGPU?virtioDXBackend:@"";
         self.launchedDriverSignatureCompat=dseCompatMode;
@@ -2124,7 +2124,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-m",winMemory,
             @"-rtc",@"base=localtime",
             @"-nodefaults",
-            @"-vga",stdVGA?@"std":(useQXL?@"qxl":@"none"),
+            @"-vga",stdVGA?@"std":@"none",
             @"-display",@"none"]];
         [baseArguments addObjectsFromArray:[VIMSession windowsUSBArgumentsForGuest:self.machine.guest]];
         if(useVirtioGPU) {
@@ -2137,12 +2137,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 [virtioDXBackend isEqual:@"auto"]?@"":([NSString stringWithFormat:@", dx=%@",virtioDXBackend]),
                 resolvedVirtIOBase,
                 self.launchedGuestDriverPath?:@"not bundled"];
-        } else if(!stdVGA&&!useQXL) {
+        } else if(!stdVGA) {
             [baseArguments addObjectsFromArray:@[
                 @"-device",isWinXP?@"vmware-svga,vgpu=9,vgamem_mb=64":@"vmware-svga,vgpu=11,vgamem_mb=256"]];
             gpuLaunchLog=@"Graphics backend: VMware SVGA 3D (DXVK/MoltenVK)";
         } else {
-            gpuLaunchLog=[NSString stringWithFormat:@"Graphics backend: %@",stdVGA?@"Standard VGA":@"QXL"];
+            gpuLaunchLog=@"Graphics backend: Standard VGA";
         }
         dseLaunchLog=[NSString stringWithFormat:@"HVDBT DSE compat: %@ (LC_HVDBT_DSE_COMPAT=%@)",dseCompatMode,VIMDriverSignatureCompatEnvValue(dseCompatMode)];
         BOOL wantTPM=uefiWindows&&[config[@"TPMEnabled"] boolValue];
@@ -2174,10 +2174,18 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 if(error)*error=VIMSessionError(VIMLocalized(@"session.swtpm-state-dir-unsafe", @"The virtual TPM directory must be a private folder owned by your Mac account."));
                 [self cleanUp];return NO;
             }
+            // Never blindly unlink an actively held swtpm .lock; probe with non-blocking flock first.
             NSURL *staleLockURL=[tpmDirURL URLByAppendingPathComponent:@".lock"];
-            struct stat lockSt;
-            if(lstat(staleLockURL.fileSystemRepresentation,&lockSt)==0&&S_ISREG(lockSt.st_mode))
+            int tpmLockFD=open(staleLockURL.fileSystemRepresentation,O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+            if(tpmLockFD>=0) {
+                if(flock(tpmLockFD,LOCK_EX|LOCK_NB)!=0) {
+                    close(tpmLockFD);
+                    if(error)*error=VIMSessionError(VIMLocalized(@"session.swtpm-state-locked", @"Virtual TPM state is already in use by another swtpm process."));
+                    [self cleanUp];return NO;
+                }
                 unlink(staleLockURL.fileSystemRepresentation);
+                close(tpmLockFD);
+            }
             NSString *swtpmSock=[self.runtimeDirectory stringByAppendingPathComponent:@"swtpm.sock"];
             if([swtpmSock rangeOfString:@","].location!=NSNotFound) {
                 if(error)*error=VIMSessionError(VIMLocalized(@"session.swtpm-socket-invalid", @"Could not create a valid virtual TPM control socket path."));
@@ -2288,6 +2296,23 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     [self cleanUp];return NO;
                 }
                 [baseArguments addObjectsFromArray:@[@"-drive",[NSString stringWithFormat:@"if=pflash,format=raw,file=%@",VIMOptionPath(vars.path)]]];
+            } else {
+                NSString *seed=[foundOVMF.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"OVMF_VARS.fd"];
+                NSFileManager *fm=NSFileManager.defaultManager;
+                if([fm fileExistsAtPath:seed]) {
+                    NSURL *vars=[self.machine.URL URLByAppendingPathComponent:@"State/OVMF_VARS.fd"];
+                    if(![fm fileExistsAtPath:vars.path]&&![fm copyItemAtPath:seed toPath:vars.path error:error]) {
+                        [self cleanUp];return NO;
+                    }
+                    NSDictionary *attrs=[fm attributesOfItemAtPath:vars.path error:nil];
+                    if([attrs[NSFileType] isEqual:NSFileTypeRegular]&&[attrs[NSFileReferenceCount] unsignedIntegerValue]==1&&
+                       [attrs fileSize]==[[fm attributesOfItemAtPath:seed error:nil] fileSize]) {
+                        [baseArguments addObjectsFromArray:@[@"-drive",[NSString stringWithFormat:@"if=pflash,format=raw,file=%@",VIMOptionPath(vars.path)]]];
+                    }
+                }
+                if([config[@"SecureBootEnabled"] boolValue]) {
+                    tpmLaunchLog=[NSString stringWithFormat:@"%@; SecureBoot requested (requires enrolled PK/KEK/DB in OVMF_VARS.fd)",tpmLaunchLog?:@"UEFI Secure Boot"];
+                }
             }
             if(self.bootToFirmwareOnStart) {
                 [baseArguments addObjectsFromArray:@[@"-boot",@"menu=on,splash-time=5000"]];
@@ -2800,6 +2825,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         environment[@"VIM_DISPLAY_INITIAL_REFRESH_MHZ"]=[NSString stringWithFormat:@"%u",refreshMHz];
         NSFileManager *fm=NSFileManager.defaultManager;
         if([self.launchedWindowsGPU isEqual:@"virtio-gpu"]&&resolvedVirtIOBase.length) {
+            // Isolate Venus/KosmicKrisp strictly from any inherited MoltenVK/DXVK env.
+            for(NSString *moltenKey in @[@"VK_DRIVER_FILES",@"VK_ICD_FILENAMES",@"DYLD_LIBRARY_PATH",@"AERO_RUNTIME_DIR",@"VMVGA_LIBDIR"])
+                [environment removeObjectForKey:moltenKey];
             environment[@"VIM_DISPLAY_GL"]=@"1";
             environment[@"VIM_DISPLAY_SURFACE_ENDPOINT"]=[self.runtimeDirectory stringByAppendingPathComponent:@"display-surface-endpoint.plist"];
             environment[@"ANGLE_DEFAULT_PLATFORM"]=@"metal";
@@ -2896,7 +2924,18 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 [weakSession scheduleResize];
             }];
         }
-        if(self.debugLaunchEnvironment.count)[environment addEntriesFromDictionary:self.debugLaunchEnvironment];
+        if(self.debugLaunchEnvironment.count) {
+            for(NSString *k in self.debugLaunchEnvironment) {
+                if([self.launchedWindowsGPU isEqual:@"virtio-gpu"]&&
+                   [@[@"VK_DRIVER_FILES",@"VK_ICD_FILENAMES",@"DYLD_LIBRARY_PATH",@"AERO_RUNTIME_DIR",@"VMVGA_LIBDIR"] containsObject:k])
+                    continue;
+                environment[k]=self.debugLaunchEnvironment[k];
+            }
+        }
+        // Re-assert authoritative per-launch GPU/DSE selections after debugLaunchEnvironment.
+        environment[@"LC_HVDBT_DSE_COMPAT"]=VIMDriverSignatureCompatEnvValue(self.launchedDriverSignatureCompat?:@"whitelist");
+        if([self.launchedWindowsGPU isEqual:@"virtio-gpu"]&&virtioVenusActive&&resolvedVenusVulkanLib.length)
+            environment[@"VKR_VULKAN_LIBRARY"]=resolvedVenusVulkanLib;
         self.task.environment=environment;
     } else {
     [environment addEntriesFromDictionary:VIMHybridBaselineEnvironment()];
@@ -3080,6 +3119,17 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.performanceMonitor noteSessionStateChanged];
     if(windowsGuest) {
         [self.displayConnection bindSurfaceRendererPID:self.task.processIdentifier];
+        if([self.launchedWindowsGPU isEqual:@"virtio-gpu"]&&windowsSurfaceService.length&&self.runtimeDirectory.length) {
+            NSString *endpointPath=[self.runtimeDirectory stringByAppendingPathComponent:@"display-surface-endpoint.plist"];
+            NSDictionary *dirAttrs=[NSFileManager.defaultManager attributesOfItemAtPath:self.runtimeDirectory error:NULL];
+            BOOL privateDir=[dirAttrs[NSFileType] isEqual:NSFileTypeDirectory]&&
+                [dirAttrs[NSFileOwnerAccountID] unsignedIntValue]==getuid()&&
+                !([dirAttrs[NSFilePosixPermissions] unsignedIntValue]&0077);
+            NSDictionary *desc=@{@"Version":@1,@"Service":windowsSurfaceService,@"RendererPID":@(self.task.processIdentifier)};
+            if(privateDir&&[desc writeToFile:endpointPath atomically:YES]) {
+                [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions:@0600} ofItemAtPath:endpointPath error:NULL];
+            }
+        }
     }
     if(openGLInprocess) {
         rendererPID=[NSString stringWithFormat:@"%d",self.task.processIdentifier];
@@ -7159,6 +7209,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"recovery-agent"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"swtpm.sock"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"swtpm.log"].fileSystemRepresentation);
+        unlink([self.runtimeDirectory stringByAppendingPathComponent:@"display-surface-endpoint.plist"].fileSystemRepresentation);
         rmdir(self.runtimeDirectory.fileSystemRepresentation);
     }
     // Only called before launch or after NSTask reports termination.

@@ -400,6 +400,7 @@ static NSError *VIMDisplayError(NSString *message) {
     if (!installed) return installationError ?: VIMDisplayError(VIMLocalized(@"displayconnection.the-guest-display-was-closed", @"The guest display was closed."));
     dispatch_async(dispatch_get_main_queue(), ^{
         if(self.requestedWidth)[self requestWidth:self.requestedWidth height:self.requestedHeight density:self.requestedDensity];
+        if(self.requestedRefreshMHz>=24000)[self requestRefreshRateMHz:self.requestedRefreshMHz];
         if(self.hasRequestedWindowVisible || self.requestedHostHz)
             [self sendWindowVisible:self.requestedWindowVisible focused:self.requestedWindowFocused
                              hostHz:self.requestedHostHz inputPulse:NO];
@@ -568,18 +569,20 @@ static NSError *VIMDisplayError(NSString *message) {
     else
         self.requestedHostHz=hostHz;
     // Also notify QEMU backends that listen for APPLE_GFX_APP_SET_REFRESH (op 10),
-    // e.g. VirtIO-GPU/Neptune vim-display.c, without altering SVGA3D op 13/17 handling.
-    dispatch_async(self.writer,^{
-        [self.lock lock];BOOL connected=self.peer>=0;[self.lock unlock];
-        if(!connected)return;
+    // i.e. VirtIO-GPU/Neptune vim-display.c, without sending an unknown opcode to legacy SVGA3D.
+    if(self.surfaceAllowsSoftwareFallback) {
+        dispatch_async(self.writer,^{
+            [self.lock lock];BOOL connected=self.peer>=0;[self.lock unlock];
+            if(!connected)return;
 #ifdef APPLE_GFX_APP_SET_REFRESH
-        uint32_t op=APPLE_GFX_APP_SET_REFRESH;
+            uint32_t op=APPLE_GFX_APP_SET_REFRESH;
 #else
-        uint32_t op=10;
+            uint32_t op=10;
 #endif
-        VIMDisplayMessage message={.magic=VIMDisplayMagic,.operation=op,.width=(uint32_t)refreshMHz};
-        [self sendMessage:message];
-    });
+            VIMDisplayMessage message={.magic=VIMDisplayMagic,.operation=op,.width=(uint32_t)refreshMHz};
+            [self sendMessage:message];
+        });
+    }
 }
 - (void)requestDisplaySleeping:(BOOL)sleeping {
     NSAssert(NSThread.isMainThread,@"Main-thread lifecycle");

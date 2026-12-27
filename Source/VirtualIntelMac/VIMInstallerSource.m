@@ -219,6 +219,9 @@ static const int64_t VIMArchiveProbeBytes=64LL*1024*1024;
 @property(atomic,copy) NSString *etag;
 @property(atomic) int64_t total;
 @property(atomic) BOOL done;
+@property(atomic) BOOL failed;
+@property(atomic) NSTimeInterval startedAt;
+@property(atomic) NSTimeInterval elapsed;
 @property(nonatomic,copy) void (^finished)(void);
 @end
 @implementation VIMArchiveProbe
@@ -229,14 +232,18 @@ static const int64_t VIMArchiveProbeBytes=64LL*1024*1024;
     if(range&&sscanf(range.UTF8String,"bytes %lld-%lld/%lld%c",&first,&last,&total,&extra)==3)self.total=total;
     NSString *encoding=[http valueForHTTPHeaderField:@"Content-Encoding"];
     BOOL usable=http.statusCode==206&&self.total>0&&!(encoding.length&&![encoding.lowercaseString isEqual:@"identity"]);
+    if(!usable)self.failed=YES;
     completionHandler(usable?NSURLSessionResponseAllow:NSURLSessionResponseCancel);
 }
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
-    if(!self.done)self.bytes+=data.length;
+    if(!self.done&&!self.failed)self.bytes+=data.length;
 }
-- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error { [self finish]; }
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    if(error&&error.code!=NSURLErrorCancelled)self.failed=YES;
+    [self finish];
+}
 - (void)finish {
-    @synchronized(self){ if(self.done)return;self.done=YES; }
+    @synchronized(self){ if(self.done)return;self.done=YES;if(self.startedAt>0)self.elapsed=MAX(0.001,CFAbsoluteTimeGetCurrent()-self.startedAt); }
     [self.session invalidateAndCancel];
     if(self.finished)self.finished();
 }
@@ -336,6 +343,7 @@ static BOOL ArchiveItem(NSURL *URL,NSString **item,NSString **file) {
             [request setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
             [request setValue:[NSString stringWithFormat:@"bytes=%lld-%lld",offset,offset+VIMArchiveProbeBytes-1] forHTTPHeaderField:@"Range"];
             dispatch_group_enter(group);probe.finished=^{dispatch_group_leave(group);};
+            probe.startedAt=CFAbsoluteTimeGetCurrent();
             [probes addObject:probe];[[probe.session dataTaskWithRequest:request] resume];
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(VIMArchiveProbeWindow*NSEC_PER_SEC)),dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
@@ -361,10 +369,12 @@ static BOOL ArchiveItem(NSURL *URL,NSString **item,NSString **file) {
         NSMutableDictionary *speeds=[NSMutableDictionary dictionary];
         VIMArchiveProbe *best=nil;
         for(VIMArchiveProbe *probe in probes) {
-            BOOL same=probe.status==206&&expectedTag.length&&[probe.etag isEqual:expectedTag]&&expectedLength>0&&probe.total==expectedLength;
+            BOOL same=!probe.failed&&probe.status==206&&expectedTag.length&&[probe.etag isEqual:expectedTag]&&expectedLength>0&&probe.total==expectedLength;
+            double secs=probe.elapsed>0?probe.elapsed:VIMArchiveProbeWindow;
+            double rate=same?(double)probe.bytes/secs:-1;
             NSString *name=probe.URL.port?[NSString stringWithFormat:@"%@:%@",probe.URL.host,probe.URL.port]:probe.URL.host;
-            speeds[name]=@(same?probe.bytes/VIMArchiveProbeWindow:-1);
-            if(same&&probe.bytes>0&&(!best||probe.bytes>best.bytes))best=probe;
+            speeds[name]=@(same?llround(rate):-1);
+            if(same&&probe.bytes>0&&(!best||rate>(double)best.bytes/MAX(0.001,best.elapsed)))best=probe;
         }
         completion(!cancelled||!cancelled()?(best.URL?:transport):transport,speeds);
     });

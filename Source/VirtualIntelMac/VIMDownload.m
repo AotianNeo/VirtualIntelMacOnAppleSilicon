@@ -37,6 +37,7 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
 @property(nonatomic) VIMDownloadRange *range;
 /// Exclusive end the current request asked for, or -1 for an open-ended request.
 @property(nonatomic) int64_t requestedEnd;
+@property(nonatomic) int64_t startNext;
 @property(nonatomic) BOOL accepted;
 /// The server has accepted at least one request on this connection.
 @property(nonatomic) BOOL served;
@@ -217,9 +218,12 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
         if(![pair isKindOfClass:NSArray.class]||pair.count!=2||![pair[0] isKindOfClass:NSNumber.class]||![pair[1] isKindOfClass:NSNumber.class])return NO;
         int64_t next=[pair[0] longLongValue],end=[pair[1] longLongValue];
         if(next<previous||next>=end||end>length)return NO;
+        // Every gap [previous, next) must already exist on disk (no holes past EOF after truncation).
+        if(next>previous&&next>size)return NO;
         VIMDownloadRange *range=[VIMDownloadRange new];range.next=next;range.end=end;[ranges addObject:range];
         previous=end;missing+=end-next;
     }
+    if(previous<length&&size<length)return NO;
     self.ranges=ranges;self.segmented=YES;self.total=length;self.received=length-missing;
     return YES;
 }
@@ -335,6 +339,7 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
     // A split range's requested end is fixed now. If a later split shrinks the
     // range, the worker stops at the new end and cancels the rest.
     worker.requestedEnd=self.segmented?range.end:-1;
+    worker.startNext=range.next;
     NSMutableURLRequest *request=[NSMutableURLRequest requestWithURL:self.requestURL cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:30];
     [request setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
     // A debug loopback mirror serves already cached bytes, so it neither
@@ -415,9 +420,20 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
         long long first=-1,last=-1,total=-1;char extra;
         valid=range && sscanf(range.UTF8String,"bytes %lld-%lld/%lld%c",&first,&last,&total,&extra)==3 &&
             first==offset && last>=first && total>last && total<=VIMDownloadMaximumLength && last==total-1;
+        if(valid && response.expectedContentLength!=NSURLResponseUnknownLength &&
+           response.expectedContentLength!=(last-first+1))valid=NO;
         self.total=total;
-        NSString *previous=self.metadata[@"ETag"],*current=[http valueForHTTPHeaderField:@"ETag"];
-        if([previous isKindOfClass:NSString.class] && previous.length && ![previous hasPrefix:@"W/"] && current && ![previous isEqual:current])valid=NO;
+        int64_t storedLength=[self.metadata[@"Length"] longLongValue];
+        NSString *previousTag=self.metadata[@"ETag"],*currentTag=[http valueForHTTPHeaderField:@"ETag"];
+        NSString *previousDate=self.metadata[@"LastModified"],*currentDate=[http valueForHTTPHeaderField:@"Last-Modified"];
+        BOOL strong=[previousTag isKindOfClass:NSString.class]&&previousTag.length&&![previousTag hasPrefix:@"W/"];
+        BOOL validatorMismatch=strong?(currentTag&&![previousTag isEqual:currentTag]):
+            ([previousDate isKindOfClass:NSString.class]&&previousDate.length&&currentDate&&![previousDate isEqual:currentDate]);
+        if((storedLength>0&&total!=storedLength)||validatorMismatch) {
+            // Incompatible file version: discard partial bytes and restart cleanly.
+            completionHandler(NSURLSessionResponseCancel);
+            [self restartFromBeginning:NO];return;
+        }
     } else if(valid) {
         // If-Range mismatch or ignored Range: replace, never append a full body.
         if(offset && ftruncate(self.file,0))valid=NO;
@@ -459,10 +475,10 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
     NSString *previousDate=self.metadata[@"LastModified"],*currentDate=[http valueForHTTPHeaderField:@"Last-Modified"];
     BOOL strong=[previousTag isKindOfClass:NSString.class]&&previousTag.length&&![previousTag hasPrefix:@"W/"];
     BOOL changed=strong?(currentTag&&![previousTag isEqual:currentTag]):
-        ([previousDate isKindOfClass:NSString.class]&&currentDate&&![previousDate isEqual:currentDate]);
-    if(http.statusCode==200||changed) {
-        // If-Range found a different file, or ranges are not honoured: the
-        // bytes already saved cannot be combined with this response.
+        ([previousDate isKindOfClass:NSString.class]&&previousDate.length&&currentDate&&![previousDate isEqual:currentDate]);
+    // Only treat ETag/Last-Modified mismatch as a changed file on actual data responses (200/206),
+    // never on transient 429/503 error responses which must back off without truncating!
+    if(http.statusCode==200||(http.statusCode==206&&changed)) {
         completionHandler(NSURLSessionResponseCancel);[self restartFromBeginning:!changed];return;
     }
     BOOL valid=http.statusCode==206;
@@ -471,6 +487,8 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
         long long first=-1,last=-1,total=-1;char extra;
         valid=contentRange && sscanf(contentRange.UTF8String,"bytes %lld-%lld/%lld%c",&first,&last,&total,&extra)==3 &&
             first==range.next && last>=first && total==self.total && last<worker.requestedEnd;
+        if(valid&&http.expectedContentLength!=NSURLResponseUnknownLength&&
+           http.expectedContentLength!=(last-first+1))valid=NO;
     }
     NSString *encoding=[http valueForHTTPHeaderField:@"Content-Encoding"];
     if(encoding.length && ![encoding.lowercaseString isEqual:@"identity"])valid=NO;
@@ -546,7 +564,14 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
     if(!worker.range) { [self scheduleWorkers];return; } // Its range is complete.
     VIMDownloadRange *range=worker.range;range.worker=nil;worker.range=nil;
     error=worker.failure?:error;
-    if(!error) { [self scheduleWorkers];return; } // A short but valid response: fetch the rest.
+    if(!error) {
+        // Treat an error-free empty 206 (zero bytes on this worker) as a retryable stall.
+        if(worker.accepted&&range.next<range.end&&range.next<=worker.startNext) {
+            error=[NSError errorWithDomain:@"VirtualIntelMac.Download" code:3 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"download.the-installer-download-did-not-finish-completely", @"The installer download did not finish completely.")}];
+        } else {
+            [self scheduleWorkers];return;
+        }
+    }
     if(self.pauseRequested||self.pausing) { [self completeTransferWithError:nil];return; }
     self.workerFailures++;
     BOOL budget=self.workerFailures<=4*[VIMDownload configuredConnections];
@@ -567,7 +592,7 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
 }
 - (void)retryWorker:(VIMDownloadWorker *)worker range:(VIMDownloadRange *)range error:(NSError *)error {
     worker.retries++;worker.waiting=YES;worker.range=range;range.worker=worker;
-    NSTimeInterval delay=MIN(10.,[self retryDelayForError:error consecutiveRetry:worker.retries]);
+    NSTimeInterval delay=MIN(300.,[self retryDelayForError:error consecutiveRetry:worker.retries]);
     NSUInteger generation=self.generation;
     __weak typeof(self) weakSelf=self;__weak VIMDownloadWorker *weakWorker=worker;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay*NSEC_PER_SEC)),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
@@ -676,7 +701,10 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
     [self cancelWorkers];
     if(self.file>=0) {
         // Record the ranges still missing so the next start resumes them.
-        if(self.segmented)[self checkpoint:NULL];else fsync(self.file);
+        NSError *ckptErr=nil;
+        if(self.segmented){
+            if(![self checkpoint:&ckptErr]&&!error){error=ckptErr;self.pausing=NO;}
+        } else fsync(self.file);
         close(self.file);self.file=-1;
     }
     if(self.lockFile>=0) { close(self.lockFile);self.lockFile=-1; }

@@ -26294,24 +26294,6 @@
         }
       }
     },
-    "settings.gpu.qxl": {
-      "comment": "lane/app-ui-dual-gpu",
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "QXL"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "QXL"
-          }
-        }
-      }
-    },
     "settings.gpu.dx-backend": {
       "comment": "lane/app-ui-dual-gpu",
       "extractionState": "manual",
@@ -26632,6 +26614,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "无法启动虚拟TPM 2.0辅助程序：%@"
+          }
+        }
+      }
+    },
+    "session.swtpm-state-locked": {
+      "comment": "lane/app-ui-dual-gpu",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Virtual TPM state is already in use by another swtpm process."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "虚拟TPM状态正被另一个swtpm进程占用。"
           }
         }
       }
