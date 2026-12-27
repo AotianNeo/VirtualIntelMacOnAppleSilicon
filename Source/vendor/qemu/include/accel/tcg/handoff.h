@@ -41,6 +41,11 @@ typedef struct TcgHandoffOps {
     /* Flush any deferred soft-TLB invalidation recorded when HVDBT returned
      * before TCG reads guest IDT/GDT/TSS/stack or translates/executes a TB. */
     void (*prepare_tcg)(CPUState *cpu);
+    /* Optional tracking variant of note_write: returns whether the engine
+     * tracks any page in [ram_addr, ram_addr + len) (translated code or a
+     * shadowed page table). When non-NULL, cputlb calls this instead of
+     * note_write and may let untracked, TB-less pages go DIRTY_MEMORY_CODE. */
+    bool (*note_write_tracked)(uint64_t ram_addr, uint64_t len, bool by_tcg);
 } TcgHandoffOps;
 
 extern const TcgHandoffOps *tcg_handoff;

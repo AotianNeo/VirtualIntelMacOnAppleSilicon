@@ -455,7 +455,17 @@ static int helper_main(int argc, char **argv)
                 NSThread.currentThread.name = @"pvg-app-input";
                 AppleGFXAppMessage incoming;
                 while (apple_gfx_oop_io(app_channel, &incoming, sizeof(incoming), false)) {
-                    if (incoming.magic != APPLE_GFX_APP_MAGIC || incoming.reserved || incoming.stride) { _exit(48); }
+                    if (incoming.magic != APPLE_GFX_APP_MAGIC) { _exit(48); }
+                    if (incoming.operation == APPLE_GFX_APP_WINDOW_VISIBILITY) {
+                        if (incoming.sequence || incoming.width > 1 || incoming.height > 1 ||
+                            (incoming.stride != 0 && (incoming.stride < 24 || incoming.stride > 240)) ||
+                            incoming.reserved > 1) {
+                            _exit(48);
+                        }
+                        /* Software/virgl visibility hint; PVG handles presentation pacing itself. */
+                        continue;
+                    }
+                    if (incoming.reserved || incoming.stride) { _exit(48); }
                     AppleGFXAppMessage message = incoming;
                     if (message.operation == APPLE_GFX_APP_ACK && !message.width && !message.height) {
                         dispatch_async(frames, ^{

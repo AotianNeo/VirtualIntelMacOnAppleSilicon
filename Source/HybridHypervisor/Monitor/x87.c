@@ -1501,9 +1501,102 @@ static void bcd_store(F a, u64 *lo, u64 *hi) {
 
 extern void mon_x87_spill(void *);
 
+// Convert an 80-bit extended register to IEEE-754 double bits without touching xfl.
+// When allow_round is false (accurate/balanced), only lossless exact values convert.
+static bool f80_to_f64_bits(u64 m, u16 se, u64 *out, bool allow_round) {
+    if (se == 0xFFFFu)
+        return false;
+    u32 sign = (u32)(se >> 15) & 1u;
+    u32 exp = (u32)(se & EXPMAX);
+    if (exp && !(m & BIT63))
+        return false; // unnormal / pseudo-NaN / pseudo-Inf
+    if (!exp) {
+        if (m)
+            return false; // keep 80-bit denormals on exact path
+        *out = (u64)sign << 63;
+        return true;
+    }
+    if (exp == EXPMAX) {
+        if ((m << 1) && !(m & BIT62))
+            return false; // keep SNaN signalling
+        if (!allow_round && ((m & 0x7FFULL) != 0))
+            return false; // preserve NaN payload bits outside fast mode
+        u64 frac = (m >> 11) & 0xFFFFFFFFFFFFFULL;
+        if (m << 1)
+            frac |= 1ULL << 51;
+        *out = ((u64)sign << 63) | (0x7FFULL << 52) | frac;
+        return true;
+    }
+    int32_t de = (int32_t)exp - 15360;
+    if (!allow_round) {
+        if (de < 1 || de > 2046 || (m & 0x7FFULL) != 0)
+            return false;
+        *out = ((u64)sign << 63) | ((u64)de << 52) | ((m >> 11) & 0xFFFFFFFFFFFFFULL);
+        return true;
+    }
+    if (de >= 2047) {
+        *out = ((u64)sign << 63) | (0x7FFULL << 52);
+        return true;
+    }
+    if (de <= -53) {
+        *out = (u64)sign << 63;
+        return true;
+    }
+    if (de >= 1) {
+        u64 q = m >> 11;
+        u64 rem = m & 0x7FFULL;
+        if (rem > 0x400ULL || (rem == 0x400ULL && (q & 1ULL))) {
+            q++;
+            if (q == (1ULL << 53)) {
+                q >>= 1;
+                de++;
+                if (de >= 2047) {
+                    *out = ((u64)sign << 63) | (0x7FFULL << 52);
+                    return true;
+                }
+            }
+        }
+        *out = ((u64)sign << 63) | ((u64)de << 52) | (q & 0xFFFFFFFFFFFFFULL);
+        return true;
+    }
+    int sh = 12 - de; // 12..64
+    u64 q = (sh >= 64) ? 0ULL : (m >> sh);
+    u64 rem = (sh >= 64) ? m : (m & ((1ULL << sh) - 1ULL));
+    u64 half = 1ULL << (sh - 1);
+    if (rem > half || (rem == half && (q & 1ULL)))
+        q++;
+    *out = ((u64)sign << 63) | q;
+    return true;
+}
+
+// Warm fp_d[0..7] shadows and fp_d_valid from live mm[]/fp_exp[] slots (no bit 15 fast_all_d).
+static void x87_fast_sync(void) {
+    if ((c->mon_fp_mode & (MON_FP_RES_X87 | MON_FP_RELOAD_X87)) == MON_FP_RES_X87)
+        mon_x87_spill(c->fp_d);
+    u64 d_mask = c->fp_d_valid & 0xFFULL;
+    u32 tags = c->fp_tags;
+    bool changed = false;
+    for (u32 i = 0; i < 8; i++) {
+        if (!(tags & (1u << i)) || (d_mask & (1ULL << i)))
+            continue;
+        u64 d = 0;
+        // Warm only losslessly convertible slots so rounded copies never replace authoritative 80-bit values (e.g. FLD m80; FSTP m80).
+        if (f80_to_f64_bits(c->mm[i], c->fp_exp[i], &d, false)) {
+            c->fp_d[i] = d;
+            d_mask |= 1ULL << i;
+            changed = true;
+        }
+    }
+    if (changed) {
+        c->fp_d_valid = d_mask;
+        if (c->mon_fp_mode & MON_FP_RES_X87)
+            c->mon_fp_mode |= MON_FP_RELOAD_X87;
+    }
+}
+
 // One operation. The literal after the svc gives the opcode and rip; EL0 has moved any memory operand.
 static void x87_flush_fast_cache(void) {
-    if (c->mon_fp_mode & MON_FP_RES_X87)
+    if ((c->mon_fp_mode & (MON_FP_RES_X87 | MON_FP_RELOAD_X87)) == MON_FP_RES_X87)
         mon_x87_spill(c->fp_d);
     u64 mask = c->fp_d_valid & 0xffu;
     if (!mask)
@@ -2036,6 +2129,8 @@ static void x87_op(void) {
         c->fp_top = (u8)st.top;
         c->fp_tags = (u8)st.tags;
         c->fsw = (u16)st.fsw;
+        if (!(st.fsw & FE_ES))
+            x87_fast_sync();
     }
 }
 
@@ -2057,8 +2152,6 @@ static void do_fx(bool save) {
     }
     if (save)
         x87_flush_fast_cache();
-    else
-        c->fp_d_valid = 0;
     if ((c->hybrid && !is_xsave && !(c->cr4 & 0x200)) || (c->efer & (1ULL << 14)))
         stop(STOP_FALLBACK, here, FB_FX, 0, 0); // what these leave out then is QEMU's to decide
     u64 rfbm = is_xsave ? (((c->x[2] << 32) | (u32)c->x[0]) & c->xcr0) : 3ULL;
@@ -2095,6 +2188,8 @@ static void do_fx(bool save) {
                 put16(r + 8, c->fp_exp[p]);
             }
             mon_fp_save(area + 160);
+            if (me->wow64_xmm_saved)
+                memcpy(area + 160 + 128, me->wow64_xmm8_15, 128);
             if ((rfbm & 3) == 3) {
                 if (!fp_area_write(va, area, 416))
                     stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
@@ -2147,6 +2242,7 @@ static void do_fx(bool save) {
             stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 14, mx, 0);
     }
     if (rfbm & 1) {
+        c->fp_d_valid = 0;
         if (xstate_bv & 1) {
             u32 sw = get16(area + 2);
             c->fcw = (u16)get16(area);
@@ -2182,16 +2278,18 @@ static void do_fx(bool save) {
             memset(c->mm, 0, sizeof(c->mm));
             memset(c->fp_exp, 0, sizeof(c->fp_exp));
         }
+        if (c->mon_fp_mode & MON_FP_RES_X87)
+            c->mon_fp_mode |= MON_FP_RELOAD_X87;
     }
     if (rfbm & 2) {
         if (!(xstate_bv & 2))
             memset(area + 160, 0, 256);
+        if (me->wow64_xmm_saved && (wide || !c->compat))
+            mon_x87_leave_resident();
         if (c->compat)
             mon_fp_restore_low8(area + 160);
         else
             mon_fp_restore(area + 160);
-        if (c->mon_fp_mode & MON_FP_RES_X87)
-            c->mon_fp_mode |= MON_FP_RELOAD_X87;
     }
     if (is_xsave && (rfbm & 4)) {
         if (xstate_bv & 4) {

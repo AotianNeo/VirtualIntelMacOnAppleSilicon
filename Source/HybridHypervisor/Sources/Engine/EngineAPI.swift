@@ -38,6 +38,9 @@ final class CMachine: EngineMachine {
     func apicFastIpiWake(_ tcgWakeMask: UInt32) {
         ops.apic_fast_ipi_wake?(ops.opaque, tcgWakeMask)
     }
+    func qosSample(hltEnter: Bool, hltExit: Bool) -> UInt64 {
+        ops.qos_sample?(ops.opaque, hltEnter, hltExit) ?? 0
+    }
     func syscall(_ state: UnsafeMutablePointer<EngineCtx>, engine: Engine) throws {
         throw EngineError.stop("syscall with no shim: the C API is the kernel model")
     }
@@ -71,6 +74,7 @@ public func engine_create(_ config: UnsafePointer<EngineConfig>, _ ops: UnsafePo
     options.hostRAM = config.pointee.ram_host
     options.ramBelow4G = config.pointee.ram_below_4g
     options.hybrid = config.pointee.hybrid
+    options.x87Mode = config.pointee.x87_mode
     let engine: Engine
     do {
         engine = try Engine(options: options)
@@ -457,6 +461,18 @@ public func engine_post_vector(_ h: OpaquePointer, _ vector: UInt8, _ level: Boo
 @_cdecl("engine_post_vector_ex")
 public func engine_post_vector_ex(_ h: OpaquePointer, _ vector: UInt8, _ level: Bool, _ autoEOI: Bool) {
     handle(h).engine.postVector(vector, level: level, autoEOI: autoEOI)
+}
+
+@_cdecl("engine_try_post_vector")
+public func engine_try_post_vector(
+    _ h: OpaquePointer,
+    _ vector: UInt8,
+    _ level: Bool,
+    _ deliveredOut: UnsafeMutablePointer<Bool>?
+) -> Bool {
+    let res = handle(h).engine.tryPostVector(vector, level: level)
+    deliveredOut?.pointee = res.delivered
+    return res.handled
 }
 
 extension Engine {

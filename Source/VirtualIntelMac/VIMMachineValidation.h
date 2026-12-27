@@ -100,6 +100,12 @@ static NSDictionary<NSString *, VIMSettingRule> *EditableSettingRules(void) {
             @"DiskBus": SettingChoice(@[@"virtio", @"virtio-blk", @"ahci", @"ide", @"nvme"]),
             @"WindowsGPU": SettingChoice(@[@"vmware-svga", @"virtio-gpu", @"svga", @"vga"]),
             @"VirtIOGPUBackend": SettingChoice(@[@"auto", @"dxmt", @"d3dmetal"]),
+            @"WindowsVRAMMiB": ^BOOL(id value, NSString *guest) {
+                (void)guest;
+                if (!ValidSettingInteger(value, 2048, 8192)) return NO;
+                NSUInteger v = [value unsignedIntegerValue];
+                return v == 2048 || v == 4096 || v == 8192;
+            },
             @"TPMEnabled": flag,
             @"SecureBootEnabled": flag,
             @"DriverSignatureCompat": SettingChoice(@[@"off", @"whitelist", @"permissive"]),

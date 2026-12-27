@@ -2744,7 +2744,7 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                     extra_vregs[extra_cnt++] = 26;
                 if (!ext_has_memop && total_hi > 4 + extra_cnt)
                     extra_vregs[extra_cnt++] = 30;
-                for (int r = 15; r >= 0 && borrow_cnt < (int)T2_MAX_BORROW_XMM &&
+                for (int r = d->x87_resident ? 7 : 15; r >= 0 && borrow_cnt < (int)T2_MAX_BORROW_XMM &&
                                  4 + extra_cnt < (int)T2_MAX_YMM_SLOTS && 4 + extra_cnt < total_hi; r--) {
                     if (!(touched_vecs & (1u << r))) {
                         extra_vregs[extra_cnt++] = (u8)r;
@@ -3193,15 +3193,16 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
                     }
                 }
 
-                // Zero speculative #PF filter + benefit filter; pick up to 8 slots (WOW64 borrowed x10..x15,x8,x9),
-                // 6 slots (legacy32 free x10..x15), or 64-bit ({S5,S4} if free + up to 6 cold unused R15..R8, cap 6).
+                // Zero speculative #PF filter + benefit filter; pick up to 8 slots (WOW64 non-resident borrowed x10..x15,x8,x9),
+                // 6 slots (legacy32 free x10..x15, or WOW64 resident borrowed x10..x15 keeping x8/x9 for resident x87),
+                // or 64-bit ({S5,S4} if free + up to 6 cold unused R15..R8, cap 6).
                 static const u8 compat_phys[T2_MAX_STK_SLOTS_32] = {10, 11, 12, 13, 14, 15, 8, 9};
                 u8 phys_pool[T2_MAX_STK_SLOTS_32 + 2];
                 int pool_cnt = 0;
                 int max_stk = 0;
                 int s4_pool_idx = -1;
                 if (compat_gpr) {
-                    max_stk = compat_borrow ? (int)T2_MAX_STK_SLOTS_32 : 6;
+                    max_stk = (compat_borrow && !d->x87_resident) ? (int)T2_MAX_STK_SLOTS_32 : 6;
                     for (int p = 0; p < max_stk; p++)
                         phys_pool[pool_cnt++] = compat_phys[p];
                 } else {
@@ -3491,10 +3492,10 @@ static int t2_compile_and_publish(const T2LoopDesc *d) {
             int need_vr = (dst_b == 32 && !is_bcast) ? 2 : 1;
             if (borrow_cnt + need_vr > (int)T2_MAX_BORROW_XMM)
                 continue;
-            // Find free unused guest XMM registers (15..0).
+            // Find free unused guest XMM registers (15..0, or 7..0 when d->x87_resident borrows d8..d15).
             u8 pick_vr[2] = {0xFF, 0xFF};
             int found_vr = 0;
-            for (int r = 15; r >= 0 && found_vr < need_vr; r--) {
+            for (int r = d->x87_resident ? 7 : 15; r >= 0 && found_vr < need_vr; r--) {
                 if (!(touched_vecs & (1u << r)) && !(used_borrow_v & (1u << r)))
                     pick_vr[found_vr++] = (u8)r;
             }

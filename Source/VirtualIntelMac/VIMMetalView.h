@@ -35,6 +35,7 @@ static inline VIMMetalScalingFilter VIMScalingFilterFromString(NSString * _Nulla
 - (BOOL)convertViewPoint:(NSPoint)viewPoint toGuestPixelPoint:(CGPoint *)outGuestPoint;
 - (void)updateWindowVisibility;
 - (BOOL)isWindowVisiblyPresented;
+@property(nonatomic, readonly) BOOL windowVisiblyPresented;
 - (void)noteGuestInputPulse;
 - (void)setVsyncArmed:(BOOL)armed targetHz:(uint32_t)targetHz;
 - (uint32_t)currentHostRefreshHz;
@@ -74,6 +75,11 @@ static inline VIMMetalScalingFilter VIMScalingFilterFromString(NSString * _Nulla
 - (void)releaseInputCapture;
 - (void)refreshNativeCursor;
 - (void)capturePNG:(void (^)(NSData *_Nullable png))completion;
+/// Explicit diagnostic helper: capture the next incoming guest frame offscreen
+/// even while occluded, minimized, or hidden.
+- (void)captureNextOccludedFramePNG:(void (^)(NSData *_Nullable png))completion;
+- (void)cancelPendingOccludedCapture;
+- (void)retirePendingOccludedCapture;
 - (void)releasePressedKeys;
 /// After disconnecting the producer, retire shared frame storage. Submitted
 /// Metal commands retain their resources until GPU completion.

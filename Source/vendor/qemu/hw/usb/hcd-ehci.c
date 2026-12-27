@@ -589,17 +589,41 @@ static void ehci_free_packet(EHCIPacket *p)
 
 /* queue management */
 
+static inline uint32_t ehci_queue_hash_idx(uint64_t addr)
+{
+    /* QHs are 32-byte aligned; fold upper address bits into 256 buckets. */
+    return (uint32_t)(((addr >> 5) ^ (addr >> 13)) & (EHCI_QUEUE_HASH_SIZE - 1));
+}
+
+static uint32_t ehci_next_seen_gen(EHCIState *ehci, int async)
+{
+    const int idx = async ? 1 : 0;
+    uint32_t gen = ++ehci->seen_gen[idx];
+    if (unlikely(gen == 0)) {
+        EHCIQueueHead *head = async ? &ehci->aqueues : &ehci->pqueues;
+        EHCIQueue *q;
+        QTAILQ_FOREACH(q, head, next) {
+            q->seen = 0;
+        }
+        gen = ++ehci->seen_gen[idx];
+    }
+    return gen;
+}
+
 static EHCIQueue *ehci_alloc_queue(EHCIState *ehci, uint64_t addr, int async)
 {
     EHCIQueueHead *head = async ? &ehci->aqueues : &ehci->pqueues;
+    EHCIQueueHashHead *ht = async ? ehci->aqueue_hash : ehci->pqueue_hash;
     EHCIQueue *q;
 
     q = g_malloc0(sizeof(*q));
     q->ehci = ehci;
     q->qhaddr = addr;
     q->async = async;
+    q->ts = ehci->last_run_ns;
     QTAILQ_INIT(&q->packets);
     QTAILQ_INSERT_HEAD(head, q, next);
+    QLIST_INSERT_HEAD(&ht[ehci_queue_hash_idx(addr)], q, hash_next);
     trace_usb_ehci_queue_action(q, "alloc");
     return q;
 }
@@ -658,6 +682,7 @@ static void ehci_free_queue(EHCIQueue *q, const char *warn)
     if (warn && cancelled > 0) {
         ehci_trace_guest_bug(q->ehci, warn);
     }
+    QLIST_REMOVE(q, hash_next);
     QTAILQ_REMOVE(head, q, next);
     g_free(q);
 }
@@ -665,10 +690,10 @@ static void ehci_free_queue(EHCIQueue *q, const char *warn)
 static EHCIQueue *ehci_find_queue_by_qh(EHCIState *ehci, uint64_t addr,
                                         int async)
 {
-    EHCIQueueHead *head = async ? &ehci->aqueues : &ehci->pqueues;
+    EHCIQueueHashHead *ht = async ? ehci->aqueue_hash : ehci->pqueue_hash;
     EHCIQueue *q;
 
-    QTAILQ_FOREACH(q, head, next) {
+    QLIST_FOREACH(q, &ht[ehci_queue_hash_idx(addr)], hash_next) {
         if (addr == q->qhaddr) {
             return q;
         }
@@ -684,11 +709,6 @@ static void ehci_queues_rip_unused(EHCIState *ehci, int async)
     EHCIQueue *q, *tmp;
 
     QTAILQ_FOREACH_SAFE(q, head, next, tmp) {
-        if (q->seen) {
-            q->seen = 0;
-            q->ts = ehci->last_run_ns;
-            continue;
-        }
         if (ehci->last_run_ns < q->ts + maxage) {
             continue;
         }
@@ -699,10 +719,11 @@ static void ehci_queues_rip_unused(EHCIState *ehci, int async)
 static void ehci_queues_rip_unseen(EHCIState *ehci, int async)
 {
     EHCIQueueHead *head = async ? &ehci->aqueues : &ehci->pqueues;
+    const uint32_t gen = ehci->seen_gen[async ? 1 : 0];
     EHCIQueue *q, *tmp;
 
     QTAILQ_FOREACH_SAFE(q, head, next, tmp) {
-        if (!q->seen) {
+        if (q->seen != gen) {
             ehci_free_queue(q, NULL);
         }
     }
@@ -935,6 +956,7 @@ void ehci_reset(void *opaque)
     }
     ehci_queues_rip_all(s, 0);
     ehci_queues_rip_all(s, 1);
+    s->pqueues_last_rip_ns = 0;
     timer_del(s->frame_timer);
     qemu_bh_cancel(s->async_bh);
 }
@@ -1593,7 +1615,9 @@ static int ehci_state_waitlisthead(EHCIState *ehci,  int async)
         ehci_set_usbsts(ehci, USBSTS_REC);
     }
 
-    ehci_queues_rip_unused(ehci, async);
+    if (!async) {
+        ehci_queues_rip_unused(ehci, async);
+    }
 
     /*  Find the head of the list (4.9.1.1) */
     memset(&qh, 0, sizeof(qh));
@@ -1692,13 +1716,15 @@ static EHCIQueue *ehci_state_fetchqh(EHCIState *ehci, int async)
         q = ehci_alloc_queue(ehci, entry, async);
     }
 
-    q->seen++;
-    if (q->seen > 1) {
+    const uint32_t gen = ehci->seen_gen[async ? 1 : 0];
+    if (q->seen == gen) {
         /* we are going in circles -- stop processing */
         ehci_set_state(ehci, async, EST_ACTIVE);
         q = NULL;
         goto out;
     }
+    q->seen = gen;
+    q->ts = ehci->last_run_ns;
 
     memset(&qh, 0, sizeof(qh));
     if (!get_dwords(ehci, NLPTR_GET(q->qhaddr),
@@ -2121,6 +2147,8 @@ static void ehci_advance_state(EHCIState *ehci, int async)
     int itd_count = 0;
     int again;
 
+    ehci_next_seen_gen(ehci, async);
+
     do {
         switch (ehci_get_state(ehci, async)) {
         case EST_WAITLISTHEAD:
@@ -2249,6 +2277,8 @@ static void ehci_advance_async_state(EHCIState *ehci)
             trace_usb_ehci_doorbell_ack();
             ehci->usbcmd &= ~USBCMD_IAAD;
             ehci_raise_irq(ehci, USBSTS_IAA);
+        } else {
+            ehci_queues_rip_unused(ehci, async);
         }
         break;
 
@@ -2299,7 +2329,11 @@ static void ehci_advance_periodic_state(EHCIState *ehci)
         ehci_set_fetch_addr(ehci, async, entry64);
         ehci_set_state(ehci, async, EST_FETCHENTRY);
         ehci_advance_state(ehci, async);
-        ehci_queues_rip_unused(ehci, async);
+        if (ehci->last_run_ns < ehci->pqueues_last_rip_ns ||
+            ehci->last_run_ns >= ehci->pqueues_last_rip_ns + FRAME_TIMER_NS * 64) {
+            ehci_queues_rip_unused(ehci, async);
+            ehci->pqueues_last_rip_ns = ehci->last_run_ns;
+        }
         break;
 
     default:
@@ -2693,6 +2727,13 @@ void usb_ehci_init(EHCIState *s, DeviceState *dev)
 
     QTAILQ_INIT(&s->aqueues);
     QTAILQ_INIT(&s->pqueues);
+    for (int i = 0; i < EHCI_QUEUE_HASH_SIZE; i++) {
+        QLIST_INIT(&s->aqueue_hash[i]);
+        QLIST_INIT(&s->pqueue_hash[i]);
+    }
+    s->seen_gen[0] = 0;
+    s->seen_gen[1] = 0;
+    s->pqueues_last_rip_ns = 0;
     usb_packet_init(&s->ipacket);
 
     memory_region_init(&s->mem, OBJECT(dev), "ehci", MMIO_SIZE);

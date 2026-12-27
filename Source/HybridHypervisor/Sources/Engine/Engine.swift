@@ -33,6 +33,9 @@ public protocol EngineMachine: AnyObject {
     var shouldStopRun: Bool { get }
     /// User-mode shim only: an x86 `syscall` with no kernel model. Registers are in `state`.
     func syscall(_ state: UnsafeMutablePointer<EngineCtx>, engine: Engine) throws
+    /// Optional QoS/activity sample hook (hybrid HC_HLT enter/exit, vtimer, translation).
+    /// Returns max sleep cap in nanoseconds (0 = no cap) when `hltEnter` is true.
+    func qosSample(hltEnter: Bool, hltExit: Bool) -> UInt64
 }
 
 extension EngineMachine {
@@ -40,6 +43,7 @@ extension EngineMachine {
     public func apicTPR(_ tpr: UInt8) {}
     public func vmport(regs: inout [UInt64], port: UInt16, size: Int, isWrite: Bool) -> Bool { false }
     public func apicFastIpiWake(_ tcgWakeMask: UInt32) {}
+    public func qosSample(hltEnter: Bool, hltExit: Bool) -> UInt64 { 0 }
 }
 
 public struct EngineOptions {
@@ -55,6 +59,8 @@ public struct EngineOptions {
     public var ramBelow4G: UInt64 = 0
     /// Another CPU emulator owns the machine and takes single instructions back: see `ENGINE_RUN_FALLBACK`.
     public var hybrid = false
+    /// `ENGINE_X87_MODE_*` (0 = default: hybrid ? balanced : accurate, 1 = accurate, 2 = balanced, 3 = fast).
+    public var x87Mode: UInt32 = 0
     public init() {}
 }
 
@@ -155,6 +161,7 @@ public final class Engine {
     private var vtimerOffset: UInt64 = 0
     /// One past the highest RAM GPA. Below it there can be holes, which `PI_RAM` tells apart.
     public let ramTop: UInt64
+    private let resolvedX87Mode: UInt32
     public var tally: Tally?
     // Opt-in full-stack profiler (LC_HVDBT_PROFILE=<prefix>; default OFF = zero overhead).
     private let profPending = UnsafeMutablePointer<UInt32>.allocate(capacity: 1)
@@ -198,6 +205,21 @@ public final class Engine {
             }
         }
         self.options = options
+        let environment = ProcessInfo.processInfo.environment
+        let defaultX87Mode: UInt32 = options.hybrid ? 1 : 0 // 0=accurate, 1=balanced, 2=fast
+        var x87Mode: UInt32 = switch Int(options.x87Mode) {
+        case Int(ENGINE_X87_MODE_ACCURATE): 0
+        case Int(ENGINE_X87_MODE_BALANCED): 1
+        case Int(ENGINE_X87_MODE_FAST): 2
+        default: defaultX87Mode
+        }
+        switch environment["VAG_X87_MODE"] {
+        case "accurate": x87Mode = 0
+        case "balanced": x87Mode = 1
+        case "fast": x87Mode = 2
+        default: break
+        }
+        self.resolvedX87Mode = x87Mode
         cpuIndex = 0
         translatorLock = try TranslationLock()
         gate = CodeCacheGate()
@@ -256,9 +278,17 @@ public final class Engine {
         config.ram_size = ramTop
         config.ram_below_4g = ramTop > options.ramBytes ? below : 0
         config.hybrid = options.hybrid
-        let environment = ProcessInfo.processInfo.environment
         config.no_bulk_rep = options.hybrid && environment["LC_HVDBT_NO_BULK"] == "1"
-        config.no_reuse = environment["LC_HVDBT_NO_REUSE"] == "1"
+        // A host with little RAM beside the guest's (an 8 GB Mac running a 4 GB guest) can't hold the engine's
+        // caches too: they push guest RAM into the host's compressor and swap, and a busy guest then spends its
+        // time waiting on decompressions. Keep no copies of dead blocks' code bytes and shrink the code cache.
+        let tight: Bool
+        if let forced = environment["LC_HVDBT_TIGHT"] {
+            tight = forced == "1"
+        } else {
+            tight = ProcessInfo.processInfo.physicalMemory < options.ramBytes * 2 + (4 << 30)
+        }
+        config.no_reuse = environment["LC_HVDBT_NO_REUSE"].map { $0 == "1" } ?? tight
         config.profile_invalidations = environment["LC_HVDBT_PROFILE_INVALIDATION"] == "1"
         // Track which views actually contain a shared block's lookup. The
         // translator retains its full scan if allocation/tracking is uncertain.
@@ -275,6 +305,11 @@ public final class Engine {
         config.precise_flags = options.preciseFlags
         config.has_tzcnt_lzcnt = options.tzcntLzcnt
         config.code_cache_bytes = options.codeCacheBytes
+        if let mb = environment["LC_HVDBT_CC_MB"].flatMap({ UInt64($0) }) {
+            config.code_cache_bytes = mb << 20
+        } else if tight && options.codeCacheBytes == 0 {
+            config.code_cache_bytes = 160 << 20
+        }
         let stubs = kPrivVA + kOffStubs
         config.stub_lookup = stubs
         config.stub_ret_miss = stubs + 0x80
@@ -305,6 +340,7 @@ public final class Engine {
     /// Another vCPU in `first`'s VM. Call on the thread that will run it. `prepareCount` must have been called before the first vCPU ran; this one may start later.
     public init(secondaryOf first: Engine, index: UInt32) throws {
         options = first.options
+        resolvedX87Mode = first.resolvedX87Mode
         cpuIndex = index
         translatorLock = first.translatorLock
         gate = first.gate
@@ -545,7 +581,9 @@ public final class Engine {
         ctx.pointee.apic_id = cpuIndex << 24
         ctx.pointee.ram_size = ramTop
         ctx.pointee.hybrid = options.hybrid ? 1 : 0
+        ctx.pointee.x87_mode = resolvedX87Mode // 0=accurate, 1=balanced, 2=fast (contract #255)
         let environment = ProcessInfo.processInfo.environment
+        ctx.pointee.x87_res_disabled = environment["LC_HVDBT_NO_X87_RES"] == "1" ? 1 : 0
         ctx.pointee.profile_mmu_observations = latencyTracing || environment["LC_HVDBT_MMU_OBSERVATIONS"] == "1" ? 1 : 0
         ctx.pointee.hybrid_xp_smp = environment["LC_HVDBT_XP_SMP"] == "1" ? 1 : 0
         ctx.pointee.profile_el1_ticks = tr_profile_enabled() ? 1 : 0
@@ -789,7 +827,9 @@ public final class Engine {
                 vtimerExits += 1
                 if options.hybrid {
                     // Lockless QoS sample (0 BQL when no QEMU POLL/OTHER_INTERRUPTS) so busy 1T/8T vCPUs promote on STIMER ticks.
+                    // Keep hasInterruptWaiting() until hvdbt.c wires EngineMachineOps.qos_sample.
                     _ = machine?.hasInterruptWaiting()
+                    _ = machine?.qosSample(hltEnter: false, hltExit: false)
                 }
                 irqLine = true
                 continue
@@ -1000,6 +1040,12 @@ public final class Engine {
                 lockHeld = false
                 translatorLock.unlock()
                 tr_translate_post()
+            } else if lockHeld {
+                lockHeld = false
+                translatorLock.unlock()
+            }
+            if options.hybrid {
+                _ = machine?.qosSample(hltEnter: false, hltExit: false)
             }
         case Int(HC_SMC):
             _ = tr_invalidate_frame_ex(c.pointee.req_a.0, UInt32(c.pointee.req_a.1), UInt32(c.pointee.req_a.2), UInt32(c.pointee.req_a.3))
@@ -1091,11 +1137,16 @@ public final class Engine {
                     let now = mach_absolute_time() &- vtimerOffset
                     deadlineNanos = c.pointee.req_a.1 > now ? (c.pointee.req_a.1 - now) * 125 / 3 : 1
                 }
+                let qosCapNanos = machine.qosSample(hltEnter: true, hltExit: false)
+                if qosCapNanos != 0 && (deadlineNanos == 0 || qosCapNanos < deadlineNanos) {
+                    deadlineNanos = qosCapNanos
+                }
                 gate.leave()
                 engine_burst_halt()
                 let wake = machine.waitForInterrupt(deadlineNanos: deadlineNanos)
                 engine_burst_resume()
                 gate.enter()
+                _ = machine.qosSample(hltEnter: false, hltExit: true)
                 // Monitor exit_check runs immediately after SVC_HLT; clear stale virtual IRQ latch.
                 irqLine = false
                 if vtimerMasked {
@@ -1650,6 +1701,51 @@ public final class Engine {
     public func postVector(_ vector: UInt8, level: Bool, autoEOI: Bool = false) {
         engine_ctx_post_vector_ex(ctx, vector, level, autoEOI)
         interruptRequested()
+    }
+
+    /// Any thread: atomically posts a vector into the host IRR/AutoEOI bitmap and reports whether
+    /// it was newly latched (delivered == true) rather than coalesced onto an already-pending bit.
+    @discardableResult
+    public func tryPostVector(_ vector: UInt8, level: Bool, autoEOI: Bool = false) -> (handled: Bool, delivered: Bool) {
+        let raw = UnsafeMutableRawPointer(ctx)
+        let idx = Int(vector >> 5)
+        let bit = UInt32(1) << (vector & 31)
+        let hostIrrPtr = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_host_irr)!).assumingMemoryBound(to: UInt32.self)
+        let hostLevelPtr = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_host_level)!).assumingMemoryBound(to: UInt32.self)
+        let hostAutoEOIPtr = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_host_auto_eoi)!).assumingMemoryBound(to: UInt32.self)
+        let irrPtr = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_irr)!).assumingMemoryBound(to: UInt32.self)
+        let lockPtr = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_irr_lock)!).assumingMemoryBound(to: UInt32.self)
+        let prioPtr = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_fast_irr_prio)!).assumingMemoryBound(to: Int32.self)
+        let prevHost: UInt32
+        let prevIrr: UInt32
+        while !OSAtomicCompareAndSwap32Barrier(0, 1, UnsafeMutablePointer<Int32>(OpaquePointer(lockPtr))) {
+            sched_yield()
+        }
+        prevIrr = (irrPtr + idx).pointee
+        if autoEOI {
+            _ = OSAtomicOr32OrigBarrier(bit, hostAutoEOIPtr + idx)
+            prevHost = UInt32(bitPattern: OSAtomicOr32OrigBarrier(bit, hostIrrPtr + idx))
+        } else if level {
+            _ = OSAtomicOr32OrigBarrier(bit, hostLevelPtr + idx)
+            prevHost = UInt32(bitPattern: OSAtomicOr32OrigBarrier(bit, hostIrrPtr + idx)) | (hostAutoEOIPtr + idx).pointee
+        } else {
+            _ = OSAtomicAnd32OrigBarrier(~bit, hostLevelPtr + idx)
+            prevHost = UInt32(bitPattern: OSAtomicOr32OrigBarrier(bit, hostIrrPtr + idx)) | (hostAutoEOIPtr + idx).pointee
+        }
+        OSAtomicAnd32Barrier(0, lockPtr)
+        OSMemoryBarrier() // Dekker SEQ_CST pairing with hybrid_fast_irr_prio_recompute()
+        let prio = Int32(vector & 0xF0)
+        while true {
+            let cur = prioPtr.pointee
+            if prio <= cur { break }
+            if OSAtomicCompareAndSwap32Barrier(cur, prio, prioPtr) { break }
+        }
+        if let machine = machine, cpuIndex < 32 {
+            machine.apicFastIpiWake(1 << UInt32(cpuIndex))
+        } else {
+            interruptRequested()
+        }
+        return (true, ((prevHost | prevIrr) & bit) == 0)
     }
 
     /// Continues after `.boundary`. The rip in `req_r.0` is where execution resumes.

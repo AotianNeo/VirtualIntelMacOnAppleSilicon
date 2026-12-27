@@ -28802,6 +28802,285 @@
           }
         }
       }
+    },
+    "settings.cpu.x87-mode.label": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "x87 floating-point mode"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "x87浮点模式"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.accurate": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accurate (Strict 80-bit)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "精确模式（严格80位）"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.balanced": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Balanced (Standard)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标准模式"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.fast": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "High Performance (Fast x87)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "高性能模式（快速x87）"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.tooltip": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Controls x87 floating-point precision. Applies after restart."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "控制x87浮点精度，重启后生效。"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.help.accurate": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Full 80-bit precision for compatibility."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完整80位精度，兼容性最佳。"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.help.balanced": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Balances speed and precision."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "兼顾速度与精度。"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.help.fast": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fastest performance using 64-bit math."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "优先性能，使用64位浮点运算。"
+          }
+        }
+      }
+    },
+    "settings.cpu.x87-mode.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "x87 Mode:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "x87模式："
+          }
+        }
+      }
+    },
+    "settings.vram.label": {
+      "comment": "VIMMachineSettings.m: Video memory popup accessibility label",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Video Memory"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显存"
+          }
+        }
+      }
+    },
+    "settings.vram.title": {
+      "comment": "VIMMachineSettings.m: Video memory row title",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Video Memory:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显存："
+          }
+        }
+      }
+    },
+    "settings.vram.hint-x86": {
+      "comment": "VIMMachineSettings.m: 32-bit Windows VRAM hint",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "32-bit Windows is limited to 2 GB VRAM."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "32位Windows最高支持2 GB显存。"
+          }
+        }
+      }
+    },
+    "settings.vram.hint-vista": {
+      "comment": "VIMMachineSettings.m / VIMNewMachineWindow.m: Windows Vista 2 GB VRAM cap hint",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Windows Vista is limited to 2 GB VRAM for Aero Glass compatibility."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Windows Vista为兼容Aero毛玻璃，显存上限为2 GB。"
+          }
+        }
+      }
+    },
+    "settings.vram.hint-x64": {
+      "comment": "VIMMachineSettings.m: 64-bit Windows VRAM hint",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allocated as needed. 4–8 GB recommended for 3D games."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按需分配，3D游戏建议4–8 GB。"
+          }
+        }
+      }
+    },
+    "settings.vram.hint-x64-4gb": {
+      "comment": "VIMMachineSettings.m: 64-bit Windows VRAM hint on <= 8 GB Mac",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allocated as needed. 4 GB recommended for 3D games."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按需分配，3D游戏建议4 GB。"
+          }
+        }
+      }
+    },
+    "app.dock-click-shows-library": {
+      "comment": "AppDelegate.m: Click the Dock icon to show Library",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Click the Dock icon to show Library"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点按程序坞图标时显示资源库"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

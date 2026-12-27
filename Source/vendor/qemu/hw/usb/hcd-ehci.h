@@ -225,6 +225,7 @@ struct EHCIPacket {
 struct EHCIQueue {
     EHCIState *ehci;
     QTAILQ_ENTRY(EHCIQueue) next;
+    QLIST_ENTRY(EHCIQueue) hash_next;
     uint32_t seen;
     uint64_t ts;
     int async;
@@ -243,6 +244,9 @@ struct EHCIQueue {
 };
 
 typedef QTAILQ_HEAD(EHCIQueueHead, EHCIQueue) EHCIQueueHead;
+typedef QLIST_HEAD(EHCIQueueHashHead, EHCIQueue) EHCIQueueHashHead;
+
+#define EHCI_QUEUE_HASH_SIZE 256
 
 struct EHCIState {
     USBBus bus;
@@ -305,6 +309,10 @@ struct EHCIState {
     uint32_t usbsts_frindex;
     EHCIQueueHead aqueues;
     EHCIQueueHead pqueues;
+    EHCIQueueHashHead aqueue_hash[EHCI_QUEUE_HASH_SIZE];
+    EHCIQueueHashHead pqueue_hash[EHCI_QUEUE_HASH_SIZE];
+    uint32_t seen_gen[2];
+    uint64_t pqueues_last_rip_ns;
 
     /*
      * which address to look at next

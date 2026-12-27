@@ -623,6 +623,12 @@ typedef struct {
     // Translation-layer DSE compatibility mode (0 = off, 1 = whitelist, 2 = permissive). Append-only.
     uint32_t dse_compat_mode;
     uint32_t pad_dse_compat;
+    // Host-selected x87 precision/perf mode (X87_MODE_ACCURATE/BALANCED/FAST) and resident-32-bit disable switch. Append-only.
+    uint32_t x87_mode;
+    uint32_t x87_res_disabled;
+    // Serializes tryPostVector classification against apic_merge_host() and IRR acceptance. Append-only.
+    uint32_t apic_irr_lock;
+    uint32_t pad_apic_irr_lock;
 } EngineCtx;
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {
@@ -646,10 +652,22 @@ _Static_assert((__builtin_offsetof(EngineCtx, t2_saved_gpr) & 7ULL) == 0 &&
 _Static_assert((__builtin_offsetof(EngineCtx, t2_saved_fpsr) & 7ULL) == 0 &&
                __builtin_offsetof(EngineCtx, t2_saved_fpsr) < 32768ULL,
                "EngineCtx.t2_saved_fpsr must be 8B-aligned and fit unsigned 64-bit LDR/STR immediate");
+_Static_assert(__builtin_offsetof(EngineCtx, x87_mode) == 32384ULL &&
+               __builtin_offsetof(EngineCtx, x87_res_disabled) == 32388ULL,
+               "EngineCtx.x87_mode/x87_res_disabled offsets must remain append-only at 32384/32388");
 _Static_assert(sizeof(EngineCtx) <= 32768, "EngineCtx must stay below the +32 KB per-vCPU scratch region");
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
+#define X87_MODE_ACCURATE 0U
+#define X87_MODE_BALANCED 1U
+#define X87_MODE_FAST     2U
+// Resident-x87 w9 layout: [31:16]=fcw, [15:8]=flags (no bit 15 fast_all_d), [7:0]=fp_d_valid.
+#define X87_W9_CR0_OK      (1U << 8)  // !(cr0 & 0xC)
+#define X87_W9_FP64_STRICT (1U << 9)  // (fcw & 0x0F3F) == 0x023F (masked, RC=0 RNE, PC=2 53-bit)
+#define X87_W9_RC03_MASKED (1U << 10) // (fcw & 0x003F) == 0x003F && RC in {0, 3}
+#define X87_W9_PC023_RC03  (1U << 12) // (fcw & 0x003F) == 0x003F && RC in {0, 3} && PC in {0, 2, 3}
+#define X87_W9_MASKED      (1U << 13) // (fcw & 0x003F) == 0x003F
 #define MON_FP_AVX_YMM    (1U << 0) // (cr4 & OSXSAVE) && (xcr0 & 4) && avx_active -> v16..v23 hold ymm0..7_hi
-#define MON_FP_RES_X87    (1U << 1) // legacy32 (compat && !LMA): d8..d15=fp_d[0..7], w8={fsw,fp_tags,fp_top}, w9={fcw,flags,fp_d_valid}
+#define MON_FP_RES_X87    (1U << 1) // compat (legacy32 or WOW64): d8..d15=fp_d[0..7], w8={fsw,fp_tags,fp_top}, w9={fcw,flags,fp_d_valid}
 #define MON_FP_MMX_RES    (1U << 2) // reserved for MMX d16..d23 residency when AVX is inactive in legacy32
 #define MON_FP_RELOAD_X87 (1U << 3) // EL1 touched fp_d or q8..q15; reload d8..d15 in _mon_enter_guest
 

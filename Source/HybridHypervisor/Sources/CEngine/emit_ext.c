@@ -2853,7 +2853,20 @@ static void emit_lane128_op(ZydisMnemonic m, int d, int n, int s, int c, int imm
             RRR(0x4EA0BC00u, d, T0, T1);
             return;
         case ZYDIS_MNEMONIC_VPMADDUBSW:
-            if (d != n && d != s) {
+            if (tr_has_isa_i8mm && d != s) {
+                // FEAT_I8MM USDOT with dst as even-pair accumulator; uses only T0(v27), T1(v28).
+                // Safe for d != n && d != s, d == n && d != s, and n == s (avoids T2/v29 and GPR roundtrip).
+                E(0x4F07C7E0u | T0);               // movi  T0.4s, #0xff, msl #8 (0x0000FFFF x4)
+                RRR(0x4E201C00u, T1, n, T0);       // and   T1.16b, n.16b, T0.16b (even byte pairs)
+                RRR(0x4E601C00u, T0, n, T0);       // bic   T0.16b, n.16b, T0.16b (odd byte pairs)
+                E(0x4F00E400u | (u32)d);           // movi  d.16b, #0
+                RRR(0x4E809C00u, d, T1, s);        // usdot d.4s, T1.16b, s.16b
+                E(0x4F00E400u | T1);               // movi  T1.16b, #0
+                RRR(0x4E809C00u, T1, T0, s);       // usdot T1.4s, T0.16b, s.16b
+                RR(0x0E614800u, d, d);             // sqxtn d.4h, d.4s
+                RR(0x0E614800u, T1, T1);           // sqxtn T1.4h, T1.4s
+                RRR(0x4E403800u, d, d, T1);        // zip1  d.8h, d.8h, T1.8h
+            } else if (d != n && d != s) {
                 // 9 insns, uses only T0(v27), T1(v28), d — NEVER clobbers T2(v29), preserving YMM8..15 cache!
                 RR(0x2F08A400u, T0, n);       // ushll  T0.8h, n.8b, #0
                 RR(0x0F08A400u, T1, s);       // sshll  T1.8h, s.8b, #0
@@ -2954,24 +2967,20 @@ static void emit_lane128_op(ZydisMnemonic m, int d, int n, int s, int c, int imm
         case ZYDIS_MNEMONIC_VPUNPCKHQDQ:
         case ZYDIS_MNEMONIC_VUNPCKHPD:   VZIP2Q_64(d, n, s); return;
         case ZYDIS_MNEMONIC_VPACKSSWB:
-            RR(0x0E214800u, T0, n);
-            RR(0x4E214800u, T0, s);
-            vmov128(d, T0);
+            if (d != s) { RR(0x0E214800u, d, n); RR(0x4E214800u, d, s); }
+            else { RR(0x0E214800u, T0, n); RR(0x4E214800u, T0, s); vmov128(d, T0); }
             return;
         case ZYDIS_MNEMONIC_VPACKSSDW:
-            RR(0x0E614800u, T0, n);
-            RR(0x4E614800u, T0, s);
-            vmov128(d, T0);
+            if (d != s) { RR(0x0E614800u, d, n); RR(0x4E614800u, d, s); }
+            else { RR(0x0E614800u, T0, n); RR(0x4E614800u, T0, s); vmov128(d, T0); }
             return;
         case ZYDIS_MNEMONIC_VPACKUSWB:
-            RR(0x2E212800u, T0, n);
-            RR(0x6E212800u, T0, s);
-            vmov128(d, T0);
+            if (d != s) { RR(0x2E212800u, d, n); RR(0x6E212800u, d, s); }
+            else { RR(0x2E212800u, T0, n); RR(0x6E212800u, T0, s); vmov128(d, T0); }
             return;
         case ZYDIS_MNEMONIC_VPACKUSDW:
-            RR(0x2E612800u, T0, n);
-            RR(0x6E612800u, T0, s);
-            vmov128(d, T0);
+            if (d != s) { RR(0x2E612800u, d, n); RR(0x6E612800u, d, s); }
+            else { RR(0x2E612800u, T0, n); RR(0x6E612800u, T0, s); vmov128(d, T0); }
             return;
         case ZYDIS_MNEMONIC_VPALIGNR: {
             int k = imm & 0xff;

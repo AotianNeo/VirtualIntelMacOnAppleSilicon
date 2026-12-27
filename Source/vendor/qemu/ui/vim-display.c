@@ -1148,10 +1148,12 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
     if (!surface || surface_is_placeholder(surface)) {
         /* QEMU's text placeholder is not guest output. Keep AppKit black until
          * firmware/guest video is initialized; never flash that ASCII message. */
+        qatomic_set(&s->dirty, false);
         return;
     }
     unsigned w = surface_width(surface), h = surface_height(surface);
     if (w < 320 || h < 200 || w > 8192 || h > 8192) {
+        qatomic_set(&s->dirty, false);
         return;
     }
     unsigned stride = (w * 4 + 255) & ~255u;
@@ -1317,15 +1319,28 @@ void vim_display_init(void)
     fcntl(s->socket, F_SETFL, O_NONBLOCK);
     s->dcl.ops = &vim_ops;
 
-    const char *refresh = getenv("VIM_DISPLAY_REFRESH_MS");
-    unsigned interval;
-    if (refresh && !qemu_strtoui(refresh, NULL, 10, &interval) &&
-        interval >= 5 && interval <= 1000) {
+    const char *refresh_ns_env = getenv("VIM_DISPLAY_REFRESH_NS");
+    uint64_t interval_ns = 0;
+    if (refresh_ns_env && !qemu_strtou64(refresh_ns_env, NULL, 10, &interval_ns) &&
+        interval_ns >= 4000000ULL && interval_ns <= 50000000ULL) {
+        uint64_t hz = (1000000000ULL + interval_ns / 2) / interval_ns;
+        s->host_hz = (uint32_t)MIN(240ULL, MAX(24ULL, hz));
         s->has_explicit_refresh_ms = true;
-        s->explicit_refresh_ns = (uint64_t)interval * 1000000ULL;
-        s->dcl.update_interval = interval;
-        s->dcl.update_interval_ns = s->explicit_refresh_ns;
-        s->cur_refresh_ns = s->explicit_refresh_ns;
+        s->explicit_refresh_ns = interval_ns;
+        s->dcl.update_interval_ns = interval_ns;
+        s->dcl.update_interval = MAX(1ULL, (interval_ns + SCALE_MS / 2) / SCALE_MS);
+        s->cur_refresh_ns = interval_ns;
+    } else {
+        const char *refresh = getenv("VIM_DISPLAY_REFRESH_MS");
+        unsigned interval;
+        if (refresh && !qemu_strtoui(refresh, NULL, 10, &interval) &&
+            interval >= 5 && interval <= 1000) {
+            s->has_explicit_refresh_ms = true;
+            s->explicit_refresh_ns = (uint64_t)interval * 1000000ULL;
+            s->dcl.update_interval = interval;
+            s->dcl.update_interval_ns = s->explicit_refresh_ns;
+            s->cur_refresh_ns = s->explicit_refresh_ns;
+        }
     }
 
     const char *init_refresh_mhz_env = getenv("VIM_DISPLAY_INITIAL_REFRESH_MHZ");

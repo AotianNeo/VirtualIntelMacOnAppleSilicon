@@ -3103,7 +3103,11 @@ static void tcg_log_global_after_sync(MemoryListener *listener)
      * by pushing the migration thread's memory read after the vCPU thread has
      * written the memory.
      */
-    if (replay_mode == REPLAY_MODE_NONE) {
+    /* The hybrid engine's vCPUs run inside Hypervisor.framework, not the TCG
+     * loop: run_on_cpu could wait forever if a vCPU enters the engine right
+     * after a single atomic hvdbt_active read. Skip under tcg_handoff as well
+     * as when hvdbt_active is set. */
+    if (replay_mode == REPLAY_MODE_NONE && !tcg_handoff) {
         /*
          * VGA can make calls to this function while updating the screen.
          * In record/replay mode this causes a deadlock, because

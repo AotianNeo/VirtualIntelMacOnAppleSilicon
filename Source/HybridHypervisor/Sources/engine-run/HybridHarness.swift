@@ -220,7 +220,7 @@ final class HybridHarness {
         ram = engine_test_shared_ram(total)
         var config = EngineConfig(
             ram_bytes: total, ram_host: ram, kernel_model: true, precise_flags: true, tso: true, tzcnt_lzcnt: false,
-            ram_below_4g: below, hybrid: true)
+            ram_below_4g: below, hybrid: true, x87_mode: 0)
         var ops = EngineMachineOps(
             opaque: nil,
             mmio_read: { _, gpa, _ in gpa &* 3 },
@@ -262,7 +262,8 @@ final class HybridHarness {
             wait_for_interrupt: { _, _ in false },
             apic_eoi: { _, _ in },
             apic_icr: { _, icr in HybridHarness.current!.icrSeen.append(icr) }, apic_tpr: nil, vmport: nil,
-            apic_fast_ipi_wake: nil)
+            apic_fast_ipi_wake: nil,
+            qos_sample: nil)
         guard let created = engine_create(&config, &ops) else { return 3 }
         machineOps = ops
         if ProcessInfo.processInfo.environment["ENGINE_HYBRID_SMP"] == "1" { engine_prepare_count(created, 2) }

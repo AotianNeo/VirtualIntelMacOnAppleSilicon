@@ -239,6 +239,8 @@ static uint64_t VIMMonotonicTimeNs(void) {
 @property BOOL releaseArmed,releaseSpoiled;
 @property CGFloat wheelRemainderX;
 @property CGFloat wheelRemainderY;
+@property(nonatomic, copy, nullable) void (^pendingOccludedCapture)(NSData *_Nullable png);
+@property(nonatomic, strong, nullable) id<MTLTexture> offscreenCaptureTexture;
 @property NSImage *guestCursorImage;
 @property NSPoint guestCursorHotspotPoints;
 @property NSImageView *relativeCursorView;
@@ -1001,6 +1003,7 @@ static void VIMRawMouseUnregisterCount(void) {
     if([NSProcessInfo.processInfo.environment[@"VIM_ASSUME_VISIBLE"] isEqual:@"1"])return YES;
     return (window.occlusionState & NSWindowOcclusionStateVisible)!=0;
 }
+- (BOOL)windowVisiblyPresented { return [self isWindowVisiblyPresented]; }
 - (BOOL)isWindowFocused {
     NSWindow *window=self.window;
     return window!=nil && window.isKeyWindow && NSApp.isActive && !self.hiddenOrHasHiddenAncestor;
@@ -1028,6 +1031,10 @@ static void VIMRawMouseUnregisterCount(void) {
     uint32_t hostHz=[self currentHostRefreshHz];
     atomic_store_explicit(&_vsyncHostHzAtomic, hostHz, memory_order_relaxed);
     if(!self.window || !self.window.visible || self.window.miniaturized)[self cancelPendingSurface];
+    if(!visible) {
+        self.hasCachedCursorState=NO;
+        [self setHostCursorHidden:NO];
+    }
     [self updateDisplayLinkPauseState];
     // The view can join an already-key window before the session installs
     // its handler. The first report must still reach the display socket.
@@ -1267,6 +1274,10 @@ static void VIMRawMouseUnregisterCount(void) {
     if(self.vsyncTarget)self.vsyncTarget.view=nil;
     [self setHostCursorHidden:NO];
     [self cancelPendingSurface];
+    void (^pendingCapture)(NSData *)=_pendingOccludedCapture;
+    _pendingOccludedCapture=nil;
+    _offscreenCaptureTexture=nil;
+    if(pendingCapture)pendingCapture(nil);
     if(@available(macOS 14.0,*)) {
         CADisplayLink *link=_promotionDisplayLink;
         _promotionDisplayLink=nil;
@@ -1382,9 +1393,8 @@ static void VIMRawMouseUnregisterCount(void) {
     }
     return resigned;
 }
-- (void)capturePNG:(void (^)(NSData *))completion {
+- (void)captureTexture:(id<MTLTexture>)texture completion:(void (^)(NSData *))completion {
     NSUInteger epoch=self.displayEpoch;
-    id<MTLTexture> texture=self.lastPresentedTexture?:self.lastGuestTexture;
     if(!texture||self.displaySleeping){completion(nil);return;}
     NSUInteger stride=(texture.width*4+255)&~255UL,length=stride*texture.height;
     id<MTLBuffer> buffer=[self.device newBufferWithLength:length options:MTLResourceStorageModeShared];
@@ -1402,6 +1412,26 @@ static void VIMRawMouseUnregisterCount(void) {
         });
     }];[command commit];
 }
+- (void)capturePNG:(void (^)(NSData *))completion {
+    [self captureTexture:(self.lastPresentedTexture?:self.lastGuestTexture) completion:completion];
+}
+- (void)cancelPendingOccludedCapture {
+    self.pendingOccludedCapture=nil;
+}
+- (void)retirePendingOccludedCapture {
+    void (^pending)(NSData *)=self.pendingOccludedCapture;
+    self.pendingOccludedCapture=nil;
+    self.offscreenCaptureTexture=nil;
+    if(pending)pending(nil);
+}
+- (void)captureNextOccludedFramePNG:(void (^)(NSData *_Nullable png))completion {
+    NSAssert(NSThread.isMainThread,@"Occluded capture is main-thread owned");
+    if(self.displaySleeping){completion(nil);return;}
+    if([self isWindowVisiblyPresented]){[self capturePNG:completion];return;}
+    void (^prior)(NSData *)=self.pendingOccludedCapture;
+    self.pendingOccludedCapture=completion;
+    if(prior)prior(nil);
+}
 - (BOOL)displaySleeping {return _displaySleeping||_guestDisplaySleeping;}
 - (void)retireSleepingFrame {
     if(self.displaySleeping) {
@@ -1411,6 +1441,7 @@ static void VIMRawMouseUnregisterCount(void) {
         self.lastGuestTexture=nil;
         self.presentationLayer.hidden=YES;
         [self cancelPendingSurface];
+        [self retirePendingOccludedCapture];
         [self updateDisplayLinkPauseState];
     }
     // A running CPU is not proof that the guest display has resumed. Keep the
@@ -1434,6 +1465,7 @@ static void VIMRawMouseUnregisterCount(void) {
     self.presentationLayer.hidden=YES;self.frameBuffer=nil;
     [self cancelPendingCPUFrame];
     [self cancelPendingSurface];
+    [self retirePendingOccludedCapture];
     [self setVsyncArmed:NO targetHz:0];
 }
 - (void)invalidatePresentation {
@@ -1442,6 +1474,7 @@ static void VIMRawMouseUnregisterCount(void) {
     self.spatialInputTexture=nil;self.fsrEasuTexture=nil;self.presentationLayer.hidden=YES;
     [self cancelPendingCPUFrame];
     [self cancelPendingSurface];
+    [self retirePendingOccludedCapture];
 }
 - (void)setSoftwareCursor:(BOOL)value {
     if(_softwareCursor==value)return;
@@ -1615,6 +1648,12 @@ static void VIMRawMouseUnregisterCount(void) {
     }
     return self.hiddenCursor;
 }
+- (BOOL)isPointOccludedByOtherWindow:(NSPoint)pointInWindow {
+    if(!self.window||!self.window.visible)return YES;
+    NSPoint screenPoint=[self.window convertPointToScreen:pointInWindow];
+    NSInteger topWindowNumber=[NSWindow windowNumberAtPoint:screenPoint belowWindowWithWindowNumber:0];
+    return topWindowNumber!=0&&topWindowNumber!=self.window.windowNumber;
+}
 - (BOOL)pointInsideGuestContent:(NSPoint)point {
     CGRect frame=self.presentationLayer.frame;
     return frame.size.width>0&&frame.size.height>0&&
@@ -1661,9 +1700,11 @@ static void VIMRawMouseUnregisterCount(void) {
         [self setHostCursorHidden:NO];
         return;
     }
-    BOOL active=self.window.isKeyWindow&&NSApp.isActive;
+    BOOL windowVisible=[self isWindowVisiblyPresented];
+    BOOL active=self.window.isKeyWindow&&NSApp.isActive&&windowVisible;
     BOOL relative=self.relativeMouseMode;
-    BOOL insideGuest=!relative&&[self pointInsideGuestContent:point];
+    BOOL occludedByWindow=active&&!relative&&[self isPointOccludedByOtherWindow:[self convertPoint:point toView:nil]];
+    BOOL insideGuest=!relative&&!occludedByWindow&&[self pointInsideGuestContent:point];
     NSInteger px=(NSInteger)llround(point.x);
     NSInteger py=(NSInteger)llround(point.y);
     if(!active||(!relative&&!insideGuest)) {
@@ -1672,7 +1713,7 @@ static void VIMRawMouseUnregisterCount(void) {
         }
         [self setHostCursorHidden:NO];
         NSCursor *applied=nil;
-        if(active&&NSMouseInRect(point,self.bounds,self.isFlipped)) {
+        if(active&&!occludedByWindow&&NSMouseInRect(point,self.bounds,self.isFlipped)) {
             applied=NSCursor.arrowCursor;
             [self setCursorInstance:applied];
         } else if(self.hiddenCursor&&NSCursor.currentCursor==self.hiddenCursor) {
@@ -1731,6 +1772,12 @@ static void VIMRawMouseUnregisterCount(void) {
 }
 - (void)mouseEntered:(NSEvent *)event {
     self.hasCachedCursorState=NO;
+    if(event.window==self.window&&[self isPointOccludedByOtherWindow:event.locationInWindow]) {
+        [self setHostCursorHidden:NO];
+        if(self.hiddenCursor&&NSCursor.currentCursor==self.hiddenCursor)
+            [self setCursorInstance:NSCursor.arrowCursor];
+        return;
+    }
     NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];
     [self applyCursorAtPoint:p countReassert:NO];
     if(self.mouseFocusChanged)self.mouseFocusChanged(YES);
@@ -1743,6 +1790,13 @@ static void VIMRawMouseUnregisterCount(void) {
 }
 - (void)cursorUpdate:(NSEvent *)event {
     self.hasCachedCursorState=NO;
+    NSPoint winPt=event.window==self.window?event.locationInWindow:(self.window?self.window.mouseLocationOutsideOfEventStream:NSZeroPoint);
+    if(self.window&&[self isPointOccludedByOtherWindow:winPt]) {
+        [self setHostCursorHidden:NO];
+        if(self.hiddenCursor&&NSCursor.currentCursor==self.hiddenCursor)
+            [self setCursorInstance:NSCursor.arrowCursor];
+        return;
+    }
     NSPoint p=event.window==self.window?[self convertPoint:event.locationInWindow fromView:nil]:[self currentPointerLocationInView];
     [self applyCursorAtPoint:p countReassert:NO];
 }
@@ -1968,6 +2022,7 @@ static CGPoint VIMHardwareCursor(void) {
         return;
     }
     if(down&&(event.window!=self.window||
+       [self isPointOccludedByOtherWindow:event.locationInWindow]||
        !CGRectContainsPoint(self.presentationLayer.frame,[self convertPoint:event.locationInWindow fromView:nil])))return;
     [self.window makeFirstResponder:self];if(down&&!self.inputCaptured)[self captureInput];[self mouseMoved:event];
     [self noteGuestInputPulseForced:down];
@@ -2194,7 +2249,55 @@ static CGPoint VIMHardwareCursor(void) {
     if (self.displaySleeping || width < 320 || height < 200 ||
         width > 8192 || height > 8192 || (!sourceTexture && (!self.frameBuffer || stride < width * 4 || stride % 256 ||
         stride > self.frameBuffer.length / height))) { completion(NO); return; }
-    if (!self.window || !self.window.visible || self.window.miniaturized) { completion(NO); return; }
+    BOOL hiddenOrMin=!self.window || !self.window.visible || self.window.miniaturized;
+    if (hiddenOrMin || (self.pendingOccludedCapture && ![self isWindowVisiblyPresented])) {
+        void (^occludedCapture)(NSData *) = self.pendingOccludedCapture;
+        if (!occludedCapture) { completion(NO); return; }
+        self.pendingOccludedCapture = nil;
+        MTLPixelFormat fmt = sourceTexture ? sourceTexture.pixelFormat : MTLPixelFormatBGRA8Unorm;
+        id<MTLTexture> offscreen = self.offscreenCaptureTexture;
+        if (!offscreen || offscreen.width != width || offscreen.height != height || offscreen.pixelFormat != fmt) {
+            MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:width height:height mipmapped:NO];
+            desc.storageMode = MTLStorageModePrivate;
+            desc.usage = MTLTextureUsageShaderRead;
+            offscreen = [self.device newTextureWithDescriptor:desc];
+            self.offscreenCaptureTexture = offscreen;
+        }
+        id<MTLCommandBuffer> command = offscreen ? [self.queue commandBuffer] : nil;
+        id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+        if (!command || !blit) {
+            completion(NO);
+            occludedCapture(nil);
+            return;
+        }
+        if (sourceTexture) {
+            [blit copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(width, height, 1) toTexture:offscreen destinationSlice:0
+                destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        } else {
+            [blit copyFromBuffer:self.frameBuffer sourceOffset:0 sourceBytesPerRow:stride
+                sourceBytesPerImage:stride * height sourceSize:MTLSizeMake(width, height, 1)
+                toTexture:offscreen destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+        [blit endEncoding];
+        NSUInteger epoch = self.displayEpoch;
+        __weak VIMMetalView *weakSelf = self;
+        [command addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                VIMMetalView *strongSelf = weakSelf;
+                if (!strongSelf) { completion(NO); occludedCapture(nil); return; }
+                BOOL ok = (finished.status == MTLCommandBufferStatusCompleted && epoch == strongSelf.displayEpoch && !strongSelf.displaySleeping);
+                if (ok) {
+                    strongSelf.lastGuestTexture = offscreen;
+                }
+                completion(ok);
+                if (ok) [strongSelf captureTexture:offscreen completion:occludedCapture];
+                else occludedCapture(nil);
+            });
+        }];
+        [command commit];
+        return;
+    }
     if(self.frameInFlight) {
         if(!sourceTexture){
             // If an internal filter redraw (reading only private spatialInputTexture)
@@ -2541,6 +2644,8 @@ static CGPoint VIMHardwareCursor(void) {
             self.syntheticRedrawInFlight = NO;
             BOOL current=finished.status==MTLCommandBufferStatusCompleted&&epoch==self.displayEpoch&&!self.displaySleeping;
             if(current){self.lastPresentedTexture=presentedTexture;self.lastGuestTexture=guestTexture;self.lastFrameUsedFSR1=usedFSR1;self.lastFrameWasDirectSurface=(sourceTexture!=nil);self.lastFrameStride=stride;self.presentationLayer.hidden=NO;
+                void (^pendingCapture)(NSData *)=self.pendingOccludedCapture;
+                if(pendingCapture){self.pendingOccludedCapture=nil;[self captureTexture:presentedTexture completion:pendingCapture];}
                 CFTimeInterval doneAt=CACurrentMediaTime();
                 self.completedFrames++;self.lastFrameCompletedAt=doneAt;
                 self->_recentCompletionTimes[self->_recentCompletionHead]=doneAt;

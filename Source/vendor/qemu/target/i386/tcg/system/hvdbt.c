@@ -1582,7 +1582,10 @@ static void hvdbt_apic_fast_ipi_wake(void *opaque, uint32_t tcg_wake_mask)
     if (!bql_mask) {
         return;
     }
-    bql_lock();
+    bool had_bql = bql_locked();
+    if (!had_bql) {
+        bql_lock();
+    }
     m = bql_mask;
     while (m) {
         int idx = ctz32(m);
@@ -1598,7 +1601,9 @@ static void hvdbt_apic_fast_ipi_wake(void *opaque, uint32_t tcg_wake_mask)
             engine_kick(t->engine);
         }
     }
-    bql_unlock();
+    if (!had_bql) {
+        bql_unlock();
+    }
 }
 
 /* VMware backdoor (0x5658) fast path: syncs [RAX, RCX, RDX, RBX, RBP, RSI, RDI] directly with QEMU vmport
@@ -2279,6 +2284,17 @@ static void hvdbt_write_tally_at_exit(void)
     }
 }
 
+static uint64_t hvdbt_qos_sample_op(void *opaque, bool hlt_enter, bool hlt_exit)
+{
+    HvCpu *cpu = HV((CPUState *)opaque);
+    hvdbt_qos_sample(cpu, hlt_enter, hlt_exit);
+    if (hvdbt_qos_policy() != 3) {
+        return 0;
+    }
+    uint64_t wall_now = cpu->qos_last_wall_ns;
+    return cpu->qos_hold_until_ns > wall_now ? (cpu->qos_hold_until_ns - wall_now) : 0;
+}
+
 static void hvdbt_set_ops(EngineMachineOps *ops, CPUState *cs)
 {
     *ops = (EngineMachineOps) {
@@ -2298,6 +2314,7 @@ static void hvdbt_set_ops(EngineMachineOps *ops, CPUState *cs)
         .apic_tpr = hvdbt_apic_tpr,
         .vmport = hvdbt_vmport,
         .apic_fast_ipi_wake = hvdbt_apic_fast_ipi_wake,
+        .qos_sample = hvdbt_qos_sample_op,
     };
 }
 
@@ -2839,6 +2856,17 @@ static bool hvdbt_create(CPUState *cs)
     const char *fast_env = getenv("LC_HVDBT_FAST_FLAGS");
     bool precise_flags = (precise_env && precise_env[0] && strcmp(precise_env, "0") != 0) ||
                          (fast_env && strcmp(fast_env, "0") == 0);
+    uint32_t x87_mode = ENGINE_X87_MODE_DEFAULT;
+    const char *x87_env = getenv("VAG_X87_MODE");
+    if (x87_env && x87_env[0]) {
+        if (strcmp(x87_env, "accurate") == 0) {
+            x87_mode = ENGINE_X87_MODE_ACCURATE;
+        } else if (strcmp(x87_env, "balanced") == 0) {
+            x87_mode = ENGINE_X87_MODE_BALANCED;
+        } else if (strcmp(x87_env, "fast") == 0) {
+            x87_mode = ENGINE_X87_MODE_FAST;
+        }
+    }
     EngineConfig config = {
         .ram_bytes = ms->ram_size,
         .ram_host = memory_region_get_ram_ptr(ms->ram),
@@ -2848,6 +2876,7 @@ static bool hvdbt_create(CPUState *cs)
         .tso = !getenv("LC_HVDBT_NO_TSO"),
         .tzcnt_lzcnt = (env->features[FEAT_7_0_EBX] & CPUID_7_0_EBX_BMI1) && (env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_ABM),
         .hybrid = true,
+        .x87_mode = x87_mode,
     };
     EngineMachineOps ops;
     hvdbt_set_ops(&ops, cs);

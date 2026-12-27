@@ -127,7 +127,19 @@ static AppleGFXApp *app_connect(AppleGFXState *s)
         for (;;) {
             AppleGFXAppMessage m;
             if (!apple_gfx_oop_io(a->fd, &m, sizeof(m), false) ||
-                m.magic != APPLE_GFX_APP_MAGIC || m.reserved) {
+                m.magic != APPLE_GFX_APP_MAGIC) {
+                app_fail();
+            }
+            if (m.operation == APPLE_GFX_APP_WINDOW_VISIBILITY) {
+                if (m.sequence || m.width > 1 || m.height > 1 ||
+                    (m.stride != 0 && (m.stride < 24 || m.stride > 240)) ||
+                    m.reserved > 1) {
+                    app_fail();
+                }
+                /* Software/virgl visibility hint; PVG handles presentation pacing itself. */
+                continue;
+            }
+            if (m.reserved) {
                 app_fail();
             }
             if (m.operation == APPLE_GFX_APP_ACK) {

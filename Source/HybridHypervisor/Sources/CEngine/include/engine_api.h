@@ -40,7 +40,17 @@ typedef struct {
     bool (*vmport)(void *opaque, uint64_t regs[7], uint16_t port, unsigned size, bool is_write);
     // Hybrid: wake off-engine (TCG HLT) targets whose fast-IPI IRR bits were posted locklessly by EL1.
     void (*apic_fast_ipi_wake)(void *opaque, uint32_t tcg_wake_mask);
+    // Optional QoS/activity hook for hybrid hosts (HC_HLT enter/exit, vtimer, translation).
+    // Returns max sleep cap in nanoseconds (0 = no cap) when called with hlt_enter=true.
+    uint64_t (*qos_sample)(void *opaque, bool hlt_enter, bool hlt_exit);
 } EngineMachineOps;
+
+enum {
+    ENGINE_X87_MODE_DEFAULT  = 0, // hybrid ? balanced : accurate
+    ENGINE_X87_MODE_ACCURATE = 1, // strict 80-bit precision
+    ENGINE_X87_MODE_BALANCED = 2, // 53-bit hybrid + Stage A lossless optimizations
+    ENGINE_X87_MODE_FAST     = 3, // balanced + Stage B fast optimizations
+};
 
 typedef struct {
     uint64_t ram_bytes;
@@ -54,6 +64,7 @@ typedef struct {
     // Another CPU emulator owns the machine, and takes single instructions back on ENGINE_RUN_FALLBACK: hlt, rare x87, unknown opcodes, far control
     // flow, any MSR outside the syscall family, the APIC. In-VM APIC is off, interrupts come through has_interrupt_waiting and acknowledge_interrupt.
     bool hybrid;
+    uint32_t x87_mode; // ENGINE_X87_MODE_*
 } EngineConfig;
 
 typedef enum {
@@ -138,6 +149,9 @@ void engine_request_boundary_local(EngineHandle *engine); // same-thread hostcal
 void engine_kick(EngineHandle *engine); // look at has_interrupt_waiting and pending vectors
 void engine_post_vector(EngineHandle *engine, uint8_t vector, bool level);
 void engine_post_vector_ex(EngineHandle *engine, uint8_t vector, bool level, bool auto_eoi);
+// Posts a vector locklessly and optionally reports via *delivered_out whether the vector was newly latched
+// (not already pending in apic_host_irr/apic_irr), allowing QEMU to call kvm_report_irq_delivered() accurately.
+bool engine_try_post_vector(EngineHandle *engine, uint8_t vector, bool level, bool *delivered_out);
 // Guest RAM was written other than by this engine (DMA, TCG): drop what depends on it. Translations and shadow tables are gone before the next
 // monitor exit after a kick; a guest polling the written memory could see the old state for that long.
 void engine_note_write(EngineHandle *engine, uint64_t gpa, uint64_t bytes);

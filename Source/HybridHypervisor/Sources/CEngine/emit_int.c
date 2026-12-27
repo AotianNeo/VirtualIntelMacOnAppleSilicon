@@ -2009,6 +2009,24 @@ static void emit_bt(const Insn *in, int live) {
     }
 }
 
+static void emit_popcnt_swar(void) {
+    // Pure-integer 64-bit SWAR popcnt (S1 -> S2; clobbers S2, S3).
+    // The final count fits in the low byte of S2.
+    lsr_imm(1, S2, S1, 1);
+    and_imm_x(S2, S2, 0x5555555555555555ULL);
+    add_reg(1, 1, 0, S2, S1, S2, 0);          // S2 = S1 - ((S1 >> 1) & 0x5555...)
+    and_imm_x(S3, S2, 0x3333333333333333ULL);
+    lsr_imm(1, S2, S2, 2);
+    and_imm_x(S2, S2, 0x3333333333333333ULL);
+    add_reg(1, 0, 0, S2, S3, S2, 0);          // S2 = (S2 & 0x3333...) + ((S2 >> 2) & 0x3333...)
+    add_reg_sh(1, 0, 0, S2, S2, S2, 1, 4);    // S2 = S2 + (S2 >> 4)
+    and_imm_x(S2, S2, 0x0f0f0f0f0f0f0f0fULL);
+    add_reg_sh(1, 0, 0, S2, S2, S2, 1, 8);
+    add_reg_sh(1, 0, 0, S2, S2, S2, 1, 16);
+    add_reg_sh(1, 0, 0, S2, S2, S2, 1, 32);
+    and_imm_x(S2, S2, 0x7fULL);
+}
+
 static void emit_bitscan(const Insn *in, int live) {
     int sz = in->sz, sf = sz == 8;
     if (!in->rm_reg)
@@ -2062,22 +2080,27 @@ static void emit_bitscan(const Insn *in, int live) {
         E(0x0E205800u | V_POP << 5 | V_POP);
         E(0x0E31B800u | V_POP << 5 | V_POP);
         E(0x1E260000u | V_POP << 5 | (u32)S2);
+    } else if (tr_opt_hw_popcnt) {
+        // Ring-0 hybrid M1-M3 fast path: guard NEON POPCNT on CR0.TS == 0 (bit 3) so it
+        // never triggers a spurious #NM when CR0.TS=1 (falls back to pure-integer SWAR).
+        // Uses v27 (outside YMM8..15 cache pool {v24,v25,v29,v31,v26,v30}).
+        Addr cr0_a = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, cr0)};
+        ldst(1, 4, S2, cr0_a);
+        u32 *slow = tr_cc;
+        tbz(1, S2, 3, 0);
+        enum { V_POP = 27 };
+        E(0x9E670000u | (u32)S1 << 5 | V_POP);
+        E(0x0E205800u | V_POP << 5 | V_POP);
+        E(0x0E31B800u | V_POP << 5 | V_POP);
+        E(0x1E260000u | V_POP << 5 | (u32)S2);
+        u32 *done = tr_cc;
+        b_rel(0);
+        *slow |= ((u32)(tr_cc - slow) & 0x3fffu) << 5;
+        emit_popcnt_swar();
+        *done |= (u32)(tr_cc - done) & 0x3ffffffu;
     } else {
-        // Pure-integer 64-bit SWAR popcnt (Ring-0 hybrid or LC_HVDBT_NO_HW_POPCNT=1).
-        // The final count fits in the low byte of S2.
-        lsr_imm(1, S2, S1, 1);
-        and_imm_x(S2, S2, 0x5555555555555555ULL);
-        add_reg(1, 1, 0, S2, S1, S2, 0);          // S2 = S1 - ((S1 >> 1) & 0x5555...)
-        and_imm_x(S3, S2, 0x3333333333333333ULL);
-        lsr_imm(1, S2, S2, 2);
-        and_imm_x(S2, S2, 0x3333333333333333ULL);
-        add_reg(1, 0, 0, S2, S3, S2, 0);          // S2 = (S2 & 0x3333...) + ((S2 >> 2) & 0x3333...)
-        add_reg_sh(1, 0, 0, S2, S2, S2, 1, 4);    // S2 = S2 + (S2 >> 4)
-        and_imm_x(S2, S2, 0x0f0f0f0f0f0f0f0fULL);
-        add_reg_sh(1, 0, 0, S2, S2, S2, 1, 8);
-        add_reg_sh(1, 0, 0, S2, S2, S2, 1, 16);
-        add_reg_sh(1, 0, 0, S2, S2, S2, 1, 32);
-        and_imm_x(S2, S2, 0x7fULL);
+        // Pure-integer 64-bit SWAR popcnt (LC_HVDBT_NO_HW_POPCNT=1).
+        emit_popcnt_swar();
     }
     if (!direct)
         gpr_write(in->reg, sz, false, S2);

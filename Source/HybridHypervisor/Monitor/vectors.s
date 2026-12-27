@@ -31,7 +31,18 @@
     stp x2, x3, [x18, #16]
     stp x4, x5, [x18, #32]
     stp x6, x7, [x18, #48]
+    ldr w0, [x18, #CTX_MON_FP_MODE]
+    tbz w0, #MON_FP_RES_X87_BIT, 2f
+    // Resident 32-bit x87: sync w8={fsw,fp_tags,fp_top} and w9[7:0]=fp_d_valid.
+    // Do NOT overwrite c->x[8..9] so WOW64 64-bit R8/R9 stay preserved across traps.
+    // d8..d15 stay live in EL1 across -mgeneral-regs-only C monitor unless spilled via _mon_x87_spill.
+    str w8, [x18, #CTX_FP_TOP_WORD]
+    and w1, w9, #0xff
+    str x1, [x18, #CTX_FP_D_VALID]
+    b 3f
+2:
     stp x8, x9, [x18, #64]
+3:
     stp x10, x11, [x18, #80]
     stp x12, x13, [x18, #96]
     stp x14, x15, [x18, #112]
@@ -59,13 +70,6 @@
     stp q20, q21, [x1, #64]
     stp q22, q23, [x1, #96]
 1:
-    tbz w0, #MON_FP_RES_X87_BIT, 2f
-    // Sync integer x87 shadow regs w8={fsw,fp_tags,fp_top} and w9[7:0]=fp_d_valid.
-    // d8..d15 stay live in EL1 across -mgeneral-regs-only C monitor unless spilled via _mon_x87_spill.
-    str w8, [x18, #CTX_FP_TOP_WORD]
-    and w1, w9, #0xff
-    str x1, [x18, #CTX_FP_D_VALID]
-2:
 .endm
 
 .macro ENT target
@@ -177,12 +181,27 @@ _mon_enter_guest:
     tst w1, #0xc
     cset w1, eq
     bfi w9, w1, #8, #1
-    // Same FP64 eligibility as res_update_w9_fcw: masked RNE and PC=53.
+    // w9[9]: strict (fcw & 0x0F3F) == 0x023F (masked, RC=0 RNE, PC=2 53-bit).
+    lsr w0, w9, #16
     movz w1, #0x0f3f
-    and w1, w1, w9, lsr #16
+    and w1, w1, w0
     cmp w1, #0x023f
     cset w1, eq
     bfi w9, w1, #9, #1
+    // w9[13]: masked (fcw & 0x003F) == 0x003F; w9[10]: masked & RC in {0,3}; w9[12]: w9[10] & PC in {0,2,3}.
+    // Bits 11, 14, 15 remain 0 (no global fast_all_d bit 15).
+    and w1, w0, #0x3f
+    cmp w1, #0x3f
+    cset w1, eq
+    bfi w9, w1, #13, #1
+    cbz w1, 3f
+    eor w1, w0, w0, lsr #1
+    tbnz w1, #10, 3f
+    orr w9, w9, #(1 << 10)
+    ubfx w1, w0, #8, #2
+    cmp w1, #1
+    beq 3f
+    orr w9, w9, #(1 << 12)
 3:
     ldp x0, x1, [x18, #0]
     // ERET alone does not discard instructions an H15 core fetched before
@@ -249,6 +268,22 @@ _mon_x87_reload:
     ldp d10, d11, [x0, #16]
     ldp d12, d13, [x0, #32]
     ldp d14, d15, [x0, #48]
+    ret
+
+    .globl _mon_xmm8_15_save // x0: 128 bytes (WOW64 64-bit XMM8..15 backup)
+_mon_xmm8_15_save:
+    stp q8, q9, [x0, #0]
+    stp q10, q11, [x0, #32]
+    stp q12, q13, [x0, #64]
+    stp q14, q15, [x0, #96]
+    ret
+
+    .globl _mon_xmm8_15_restore // x0: 128 bytes (WOW64 64-bit XMM8..15 restore)
+_mon_xmm8_15_restore:
+    ldp q8, q9, [x0, #0]
+    ldp q10, q11, [x0, #32]
+    ldp q12, q13, [x0, #64]
+    ldp q14, q15, [x0, #96]
     ret
 
     .globl _mon_ymm_zero

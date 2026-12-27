@@ -303,7 +303,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if(![self.section isEqual:@"Hardware"])return;
     // Only rebuild panes whose layout or available choices depend on the edit.
     NSDictionary *paneKeys=@{
-        @1:@[@"DisplayMode",@"RetinaEnabled",@"DisplayScalingFilter",@"WindowsGPU",@"VirtIOGPUBackend",@"DisplayRefreshRate",@"DisplayAdaptiveRefresh"],
+        @0:@[@"X87Mode"],
+        @1:@[@"DisplayMode",@"RetinaEnabled",@"DisplayScalingFilter",@"WindowsGPU",@"VirtIOGPUBackend",@"WindowsVRAMMiB",@"DisplayRefreshRate",@"DisplayAdaptiveRefresh"],
         @3:@[@"NetworkMode",@"NetworkConnected"],
         @4:@[@"AudioInputDevice",@"AudioOutputDevice"],
         @6:@[@"OpticalMedia",@"AdditionalMedia"]
@@ -491,9 +492,33 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         backend.enabled=YES;
         backend.toolTip=!appleSilicon?nil:VIMLocalized(@"vimmachinesettings.uses-emulation-for-unsupported-code-changes-apply-after-restart", @"Uses emulation for unsupported code. Changes apply after restart.");
         [backend.widthAnchor constraintEqualToConstant:MAX(170,backend.intrinsicContentSize.width)].active=YES;
-        NSGridView *grid=[NSGridView gridViewWithViews:@[
-            @[[NSTextField labelWithString:VIMLocalized(@"settings.processors", @"Processors:")],cpu],@[[NSTextField labelWithString:VIMLocalized(@"settings.memory", @"Memory:")],memoryColumn],
-            @[[NSTextField labelWithString:VIMLocalized(@"vimmachinesettings.cpu-backend", @"CPU Backend:")],backend]]];
+        NSMutableArray *cpuRows=[@[
+            @[[NSTextField labelWithString:VIMLocalized(@"settings.processors", @"Processors:")],cpu],
+            @[[NSTextField labelWithString:VIMLocalized(@"settings.memory", @"Memory:")],memoryColumn],
+            @[[NSTextField labelWithString:VIMLocalized(@"vimmachinesettings.cpu-backend", @"CPU Backend:")],backend]] mutableCopy];
+        if(appleSilicon&&!VIMCPUUsesEmulation(c,appleSilicon)) {
+            NSString *mode=VIMX87Mode(c);
+            NSPopUpButton *x87Mode=[NSPopUpButton new];
+            x87Mode.autoenablesItems=NO;x87Mode.identifier=@"X87Mode";
+            x87Mode.accessibilityLabel=VIMLocalized(@"settings.cpu.x87-mode.label", @"x87 floating-point mode");
+            x87Mode.target=self;x87Mode.action=@selector(x87ModeChanged:);
+            [x87Mode addItemsWithTitles:@[
+                VIMLocalized(@"settings.cpu.x87-mode.accurate", @"Accurate (Strict 80-bit)"),
+                VIMLocalized(@"settings.cpu.x87-mode.balanced", @"Balanced (Standard)"),
+                VIMLocalized(@"settings.cpu.x87-mode.fast", @"High Performance (Fast x87)")]];
+            NSInteger modeIndex=[@[@"accurate",@"balanced",@"fast"] indexOfObject:mode];
+            [x87Mode selectItemAtIndex:modeIndex==NSNotFound?1:modeIndex];
+            x87Mode.toolTip=VIMLocalized(@"settings.cpu.x87-mode.tooltip", @"Selects x87 floating-point precision and optimization level for Hybrid Hypervisor. Changes apply after restart.");
+            [x87Mode.widthAnchor constraintEqualToConstant:MAX(170,x87Mode.intrinsicContentSize.width)].active=YES;
+            NSString *helpCopy=[mode isEqual:@"accurate"]?VIMLocalized(@"settings.cpu.x87-mode.help.accurate", @"Strict 80-bit x87 precision and exact fault boundaries."):
+                ([mode isEqual:@"fast"]?VIMLocalized(@"settings.cpu.x87-mode.help.fast", @"Global 64-bit double x87 and coalesced loops for maximum speed."):
+                VIMLocalized(@"settings.cpu.x87-mode.help.balanced", @"53-bit hybrid x87 with lossless optimizations and exact fault boundaries."));
+            NSTextField *x87Help=VIMText(helpCopy,NO);
+            [x87Help.widthAnchor constraintEqualToConstant:280].active=YES;
+            NSStackView *x87Column=VIMColumn(@[x87Mode,x87Help]);x87Column.spacing=4;
+            [cpuRows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.cpu.x87-mode.title", @"x87 Mode:")],x87Column]];
+        }
+        NSGridView *grid=[NSGridView gridViewWithViews:cpuRows];
         grid.columnSpacing=12;grid.rowSpacing=22;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;[grid rowAtIndex:1].yPlacement=NSGridCellPlacementTop;
         NSMutableArray *views=[NSMutableArray arrayWithObject:grid];
         NSTextField *credit=nil;
@@ -526,6 +551,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             gpuPopup.target=self;gpuPopup.action=@selector(windowsGPUChanged:);
             NSView *dxBackendView=nil;
             NSPopUpButton *dxBackendPopup=nil;
+            NSView *vramRowView=nil;
+            NSPopUpButton *vramPopup=nil;
             if([curGPU isEqual:@"virtio-gpu"]) {
                 dxBackendPopup=[NSPopUpButton new];
                 NSArray *dxValues=@[@"auto",@"dxmt",@"d3dmetal"];
@@ -574,6 +601,51 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 NSStackView *dxCol=VIMColumn(@[dxRow,dxHint]);
                 dxCol.spacing=4;
                 dxBackendView=dxCol;
+
+                BOOL is32BitWin=VIMWindowsIs32BitGuest(self.machine.guest,c);
+                NSUInteger hostMemMiB=VIMWindowsHostPhysicalMemoryMiB();
+                NSUInteger maxVRAM=VIMWindowsMaxVRAMMiBForHostMemory(self.machine.guest,c,hostMemMiB);
+                NSUInteger effectiveVRAM=VIMWindowsEffectiveVRAMMiBForHostMemory(self.machine.guest,c,hostMemMiB,@{});
+                vramPopup=[NSPopUpButton new];
+                vramPopup.autoenablesItems=NO;
+                vramPopup.accessibilityLabel=VIMLocalized(@"settings.vram.label", @"Video Memory");
+                for(NSNumber *mib in @[@2048,@4096,@8192]) {
+                    if(mib.unsignedIntegerValue>maxVRAM)continue;
+                    [vramPopup addItemWithTitle:[NSString stringWithFormat:@"%lu GB",(unsigned long)(mib.unsignedIntegerValue/1024)]];
+                    vramPopup.lastItem.representedObject=mib;
+                }
+                BOOL selectedVRAM=NO;
+                for(NSMenuItem *item in vramPopup.itemArray) {
+                    if([item.representedObject unsignedIntegerValue]==effectiveVRAM) {
+                        [vramPopup selectItem:item];selectedVRAM=YES;break;
+                    }
+                }
+                if(!selectedVRAM&&vramPopup.numberOfItems>0) {
+                    if(effectiveVRAM>maxVRAM&&(effectiveVRAM%1024)==0) {
+                        [vramPopup addItemWithTitle:[NSString stringWithFormat:@"%lu GB",(unsigned long)(effectiveVRAM/1024)]];
+                        vramPopup.lastItem.representedObject=@(effectiveVRAM);
+                        vramPopup.lastItem.enabled=NO;
+                        [vramPopup selectItem:vramPopup.lastItem];
+                    } else {
+                        [vramPopup selectItemAtIndex:vramPopup.numberOfItems-1];
+                    }
+                }
+                vramPopup.enabled=!is32BitWin&&maxVRAM>2048;
+                vramPopup.target=self;vramPopup.action=@selector(windowsVRAMChanged:);
+                NSString *vramHintText=is32BitWin
+                    ?VIMLocalized(@"settings.vram.hint-x86", @"32-bit Windows is limited to 2 GB VRAM.")
+                    :(maxVRAM<=2048
+                        ?VIMLocalized(@"settings.vram.hint-vista", @"Windows Vista is limited to 2 GB VRAM for Aero Glass compatibility.")
+                        :(maxVRAM>=8192
+                            ?VIMLocalized(@"settings.vram.hint-x64", @"Allocated as needed; takes effect after restart. 4–8 GB recommended for 3D games.")
+                            :VIMLocalized(@"settings.vram.hint-x64-4gb", @"Allocated as needed; takes effect after restart. 4 GB recommended for 3D games.")));
+                NSTextField *vramHint=VIMText(vramHintText,NO);
+                vramHint.font=[NSFont systemFontOfSize:11];
+                vramHint.textColor=NSColor.secondaryLabelColor;
+                [vramHint.widthAnchor constraintEqualToConstant:300].active=YES;
+                NSStackView *vramCol=VIMColumn(@[vramPopup,vramHint]);
+                vramCol.spacing=4;
+                vramRowView=vramCol;
             }
             NSPopUpButton *filter=[NSPopUpButton new];
             [filter addItemsWithTitles:@[
@@ -626,6 +698,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 @[[NSTextField labelWithString:VIMLocalized(@"settings.graphics-adapter", @"Graphics Adapter:")],gpuPopup], nil];
             if(dxBackendView)
                 [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.gpu.dx-backend", @"DirectX Backend:")],dxBackendView]];
+            if(vramRowView)
+                [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.vram.title", @"Video Memory:")],vramRowView]];
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.scaling-filter", @"Scaling Filter:")],filter]];
             if([curFilter isEqual:@"fsr1"])
                 [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.fsr-sharpness", @"FSR Sharpness:")],sharpRow]];
@@ -634,6 +708,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             grid.columnSpacing=12;grid.rowSpacing=14;
             [gpuPopup.widthAnchor constraintEqualToConstant:220].active=YES;
             if(dxBackendPopup)[dxBackendPopup.widthAnchor constraintEqualToAnchor:gpuPopup.widthAnchor].active=YES;
+            if(vramPopup)[vramPopup.widthAnchor constraintEqualToAnchor:gpuPopup.widthAnchor].active=YES;
             [filter.widthAnchor constraintEqualToAnchor:gpuPopup.widthAnchor].active=YES;
             [refresh.widthAnchor constraintEqualToAnchor:gpuPopup.widthAnchor].active=YES;
             [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
@@ -1287,9 +1362,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSStackView *macRow=[NSStackView stackViewWithViews:@[mac,generate]];macRow.spacing=12;
     macRow.alignment=NSLayoutAttributeFirstBaseline;
     NSString *model=VIMNetworkDeviceModel(self.machine.guest,self.machine.editableConfiguration);
-    BOOL virtio=[model isEqual:@"virtio-net-pci"],realtek=[model isEqual:@"rtl8139"];
-    NSPopUpButton *type=[NSPopUpButton new];[type addItemWithTitle:virtio?@"VirtIO Network":realtek?@"Realtek RTL8139 Fast Ethernet":@"Intel 82545EM Gigabit Ethernet"];
-    type.toolTip=virtio?@"QEMU virtio-net-pci · PCI 1AF4:1041":realtek?@"QEMU rtl8139 · PCI 10EC:8139":@"QEMU e1000-82545em · PCI 8086:100F";
+    BOOL virtio=[model isEqual:@"virtio-net-pci"],realtek=[model isEqual:@"rtl8139"],e1000=[model isEqual:@"e1000"],e1000e=[model isEqual:@"e1000e"];
+    NSPopUpButton *type=[NSPopUpButton new];[type addItemWithTitle:virtio?@"VirtIO Network":realtek?@"Realtek RTL8139 Fast Ethernet":e1000e?@"Intel 82574L Gigabit Ethernet":(e1000?@"Intel 82540EM Gigabit Ethernet":@"Intel 82545EM Gigabit Ethernet")];
+    type.toolTip=virtio?@"QEMU virtio-net-pci · PCI 1AF4:1041":realtek?@"QEMU rtl8139 · PCI 10EC:8139":e1000e?@"QEMU e1000e · PCI 8086:10D3":(e1000?@"QEMU e1000 · PCI 8086:100E":@"QEMU e1000-82545em · PCI 8086:100F");
     NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:@"MAC:"],macRow],@[[NSTextField labelWithString:VIMLocalized(@"settings.type", @"Type:")],type]]];grid.rowSpacing=16;grid.columnSpacing=12;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
     // A stack's bounds and a popup's bezel are not text baselines. Align the
     // captions with the actual editable/control text, not their outer frames.
@@ -1620,6 +1695,13 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if(idx<0||idx>=(NSInteger)values.count)return;
     [self commitSettings:@{@"VirtIOGPUBackend":values[idx]}];
 }
+- (void)windowsVRAMChanged:(NSPopUpButton *)sender {
+    id vram=sender.selectedItem.representedObject;
+    if(![vram isKindOfClass:NSNumber.class])return;
+    NSUInteger mib=[vram unsignedIntegerValue];
+    if(mib!=2048&&mib!=4096&&mib!=8192)return;
+    [self commitSettings:@{@"WindowsVRAMMiB":@(mib)}];
+}
 - (void)openD3DMetalSetup:(id)sender {
     (void)sender;
     __weak typeof(self) weakSelf=self;
@@ -1707,6 +1789,16 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     (void)sender;
 #endif
 }
+- (void)x87ModeChanged:(NSPopUpButton *)sender {
+#if defined(__arm64__)
+    NSArray *modes=@[@"accurate",@"balanced",@"fast"];
+    NSInteger index=sender.indexOfSelectedItem;
+    if(index<0||index>=(NSInteger)modes.count)return;
+    if([self commitSettings:@{@"X87Mode":modes[index]}])[self render];
+#else
+    (void)sender;
+#endif
+}
 - (void)inputPreferenceChanged:(NSPopUpButton *)sender {
     NSArray *values=[sender.identifier isEqual:@"MouseRegionAccommodation"]?@[@"automatic",@"on",@"off"]:@[@"control-option",@"command-option"];
     if([self commitSettings:@{sender.identifier:values[sender.indexOfSelectedItem]}])
@@ -1743,7 +1835,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     BOOL retina=!isXP&&(self.machine.windowsGuest?VIMWindowsGuestSupportsLiveHiDPI(self.machine.guest):VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration));
     NSUInteger defaultCores=MIN((NSUInteger)(isXP?2:4),NSProcessInfo.processInfo.processorCount);
     NSNumber *defaultMemory=isXP?@3072:@4096;
-    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest",@"DisplayFSRSharpness":@50,@"DisplayRefreshRate":@"auto",@"DisplayAdaptiveRefresh":@NO,@"WindowsGPU":@"vmware-svga",@"VirtIOGPUBackend":@"auto"}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
+    NSUInteger defaultVRAM=self.machine.windowsGuest?VIMWindowsDefaultVRAMMiBForHostMemory(self.machine.guest,self.machine.editableConfiguration,VIMWindowsHostPhysicalMemoryMiB()):2048;
+    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(defaultCores),@"MemoryMiB":defaultMemory,@"X87Mode":@"balanced"}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":(retina||self.machine.windowsGuest)?@"linear":@"nearest",@"DisplayFSRSharpness":@50,@"DisplayRefreshRate":@"auto",@"DisplayAdaptiveRefresh":@NO,@"WindowsGPU":@"vmware-svga",@"VirtIOGPUBackend":@"auto",@"WindowsVRAMMiB":@(defaultVRAM)}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
     if([self commitSettings:settings]) {
         if(self.hardwareIndex==1){
             [VIMSession displayScalingPreferencesChangedForMachine:self.machine];

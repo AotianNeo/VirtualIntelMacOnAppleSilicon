@@ -554,7 +554,9 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
             // Background library scanning must not cover a creation/progress
             // window opened by a launch argument. An explicit Library action
             // still brings it forward, even while another window is open.
-            if(self.libraryRequestedExplicitly||!anotherWindow)[self.view.window makeKeyAndOrderFront:nil];
+            if((self.libraryRequestedExplicitly||!anotherWindow)&&
+               (self.libraryRequestedExplicitly||![NSProcessInfo.processInfo.arguments containsObject:@"--background"]))
+                [self.view.window makeKeyAndOrderFront:nil];
             self.wantsLibraryWindow=NO;self.libraryRequestedExplicitly=NO;
         }
     } else {

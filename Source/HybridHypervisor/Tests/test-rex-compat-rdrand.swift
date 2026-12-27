@@ -227,7 +227,8 @@ final class HvfRexCompatRdrandTest {
             tso: true,
             tzcnt_lzcnt: true,
             ram_below_4g: 0,
-            hybrid: false)
+            hybrid: false,
+            x87_mode: 0)
         var ops = EngineMachineOps(
             opaque: nil,
             mmio_read: { _, _, _ in 0 },
@@ -253,7 +254,8 @@ final class HvfRexCompatRdrandTest {
             apic_icr: { _, _ in },
             apic_tpr: nil,
             vmport: nil,
-            apic_fast_ipi_wake: nil)
+            apic_fast_ipi_wake: nil,
+            qos_sample: nil)
 
         guard let h = engine_create(&cfg, &ops) else {
             fputs("FAIL: engine_create returned nil\n", stderr)

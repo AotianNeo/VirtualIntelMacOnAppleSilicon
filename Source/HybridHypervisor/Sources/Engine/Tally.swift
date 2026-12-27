@@ -711,10 +711,10 @@ public final class Tally: @unchecked Sendable {
 
         if !rdmsrs.isEmpty || !wrmsrs.isEmpty {
             o += "\n== hostcall MSR accesses (count) ==\n"
-            for (msr, count) in rdmsrs.sorted(by: { $0.value > $1.value }).prefix(16) {
+            for (msr, count) in rdmsrs.sorted(by: { $0.value > $1.value }).prefix(30) {
                 o += "rdmsr \(hex(UInt64(msr)))  \(count)\n"
             }
-            for (msr, count) in wrmsrs.sorted(by: { $0.value > $1.value }).prefix(16) {
+            for (msr, count) in wrmsrs.sorted(by: { $0.value > $1.value }).prefix(30) {
                 o += "wrmsr \(hex(UInt64(msr)))  \(count)\n"
             }
         }

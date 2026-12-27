@@ -885,8 +885,9 @@ def main() -> int:
         hits_t2 = stat_val(aot_warm_out, 'hits_t2')
         reloc_fail = stat_val(aot_warm_out, 'reloc_fail')
 
-        if max(stk_vals or [0]) < 8:
-            sys.stderr.write(f'FAIL expected 8-slot WOW64 stack promotion, got stk={stk_vals}\n{t2_err}\n')
+        # With WOW64 resident x87 enabled, w8/w9 are occupied by x87 state, leaving 6 borrowed GPRs (x10..x15).
+        if max(stk_vals or [0]) < 6:
+            sys.stderr.write(f'FAIL expected 6-slot WOW64 stack promotion (with resident x87), got stk={stk_vals}\n{t2_err}\n')
             return 1
         if body_pf != 1 or ro_pf != 1 or pre_pf != 1 or irqs < 1 or hits_t1 <= 0 or hits_t2 <= 0 or reloc_fail != 0:
             sys.stderr.write(f'FAIL telemetry: body_pf={body_pf} ro_pf={ro_pf} pre_pf={pre_pf} irqs={irqs} hits_t1={hits_t1} hits_t2={hits_t2} reloc_fail={reloc_fail}\n{t2_err}\n')

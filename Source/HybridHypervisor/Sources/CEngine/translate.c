@@ -202,8 +202,9 @@ static inline void tr_refresh_isa_features(void) {
     __atomic_store_n(&tr_has_isa_dp, !tr_no_isa_dp && tr_host_dp && ((feats & ISA_FEAT_DP) != 0), __ATOMIC_RELAXED);
     __atomic_store_n(&tr_has_isa_i8mm, !tr_no_isa_i8mm && tr_host_i8mm && ((feats & ISA_FEAT_I8MM) != 0), __ATOMIC_RELAXED);
     __atomic_store_n(&tr_has_isa_cssc, !tr_no_isa_cssc && tr_host_cssc, __ATOMIC_RELAXED);
-    bool res_x87 = !tr_no_x87_res && tr_compat && ((walk_paging_flags & TR_WALK_LEGACY32) != 0);
-    // In legacy mode x87 occupies d8..d15, YMM0..7 highs occupy q16..q23.
+    u32 x87_res_dis = ctx_ptr ? __atomic_load_n(&ctx_ptr->x87_res_disabled, __ATOMIC_RELAXED) : 0;
+    bool res_x87 = !tr_no_x87_res && tr_compat && !x87_res_dis;
+    // In compat mode (legacy32 + WOW64) x87 occupies d8..d15, YMM0..7 highs occupy q16..q23.
     // Use the translating vCPU's snapshot, including on background workers.
     bool avx_cap = (walk_paging_flags & TR_WALK_AVX) != 0;
     x87_set_resident_mode(res_x87);
@@ -2313,6 +2314,64 @@ static void emit_control(const Insn *in, int idx, int live_after) {
             break;
     }
     (void)live_after;
+}
+
+static void tr_x87_jcc_cb(void *vctx, const Insn *in, int idx, int arm_cc, int test_reg, int test_nz) {
+    (void)vctx;
+    if (arm_cc < 0 && test_reg < 0) {
+        emit_control(in, idx, 0);
+        return;
+    }
+    u32 *back = internal_target(in->target, idx);
+    int fwd = back ? -1 : forward_target_idx(in->target, idx);
+    u32 *direct = (back || fwd >= 0) ? NULL : try_direct_link_target(cur_key, cur_entry_rip, cur_page, in->target, cur_single);
+    i64 dd = direct ? (direct - tr_cc) : 0;
+    if (direct && (dd < -(1 << 18) || dd >= (1 << 18)))
+        direct = NULL;
+    if (try_add_peel_fix(tr_cc, in->target, 0)) {
+        if (arm_cc >= 0) b_cond(arm_cc, 0);
+        else cbz(test_nz, 0, test_reg, 0);
+    } else if (back) {
+        if (arm_cc >= 0) b_cond(arm_cc, (int)(back - tr_cc));
+        else cbz(test_nz, 0, test_reg, (int)(back - tr_cc));
+    } else if (fwd >= 0) {
+        add_fwd(tr_cc, fwd, 0);
+        if (arm_cc >= 0) b_cond(arm_cc, 0);
+        else cbz(test_nz, 0, test_reg, 0);
+    } else if (direct) {
+        if (arm_cc >= 0) b_cond(arm_cc, (int)dd);
+        else cbz(test_nz, 0, test_reg, (int)dd);
+    } else {
+        add_pending(tr_cc, in->target, SVC_JCC, 0);
+        if (arm_cc >= 0) b_cond(arm_cc, 0);
+        else cbz(test_nz, 0, test_reg, 0);
+    }
+}
+
+static void tr_x87_call_cb(void *vctx, const Insn *in, int idx) {
+    (void)vctx;
+    emit_control(in, idx, 0);
+}
+
+static bool tr_match_fstp_cvttsd2si(const Insn *in, const Insn *next) {
+    if (in->op != OP_X87 || in->rm_reg || in->sub != 5 || ((in->opc >> 3) & 7) != 3)
+        return false;
+    // Reject RIP-relative forms: equal displacements resolve to different addresses at adjacent RIPs.
+    if (in->riprel || next->riprel)
+        return false;
+    return next->op == OP_SSE && next->sub == 0 && next->pfx == 0xF2 && next->opc == 0x2C &&
+           !next->rm_reg && next->sz == 4 &&
+           next->seg == in->seg && next->addr16 == in->addr16 && next->addr32 == in->addr32 &&
+           next->riprel == in->riprel && next->no_base == in->no_base && next->no_index == in->no_index &&
+           (in->no_base || next->base == in->base) &&
+           (in->no_index || (next->index == in->index && next->scale == in->scale)) &&
+           next->disp == in->disp;
+}
+
+static bool tr_match_same_page_ftol2_sse(const Insn *in, u64 page, u64 frame0, bool allow_fetch, u32 *out_flag_va) {
+    // Disabled until guest stack writes, stack faults, and AND ESP,-8 flags are modeled faithfully.
+    (void)in; (void)page; (void)frame0; (void)allow_fetch; (void)out_flag_va;
+    return false;
 }
 
 // Patch helper: resolves a forward reference.
@@ -5796,22 +5855,44 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
 
             if (!fused) {
                 switch (in->op) {
-                    case OP_JCC:
-                    case OP_JRCXZ:
-                    case OP_JMP:
                     case OP_CALL:
+                        if (!single) {
+                            u32 ftol_flag_va = 0;
+                            if (tr_match_same_page_ftol2_sse(in, page, frame0, false, &ftol_flag_va)) {
+                                TrX87PcMapCtx xctx = {
+                                    .dst = pcm_dst, .n = &pcm_n, .cap = pcm_cap,
+                                    .start = start, .base_rip = rip, .overflow = &out->overflow,
+                                };
+                                emit_x87_ftol2_sse_call(in, i, ftol_flag_va,
+                                                        (i > pcmap_suppress_until) ? tr_x87_pcm_cb : NULL, &xctx,
+                                                        tr_x87_call_cb, NULL);
+                                ext_ymm_cache_reset();
+                                sse_mmx_cache_reset();
+                                tr_ad_page = ~0ULL;
+                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                break;
+                            }
+                        }
+                        emit_control(in, i, live_after[i]);
+                        ext_ymm_cache_reset();
+                        sse_mmx_cache_reset();
+                        tr_ad_page = ~0ULL;
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
                     case OP_CALLI:
                     case OP_JMPI:
                     case OP_RET:
                         emit_control(in, i, live_after[i]);
-                        if (in->op == OP_CALL || in->op == OP_CALLI || in->op == OP_JMPI || in->op == OP_RET) {
-                            ext_ymm_cache_reset();
-                            sse_mmx_cache_reset();
-                            tr_ad_page = ~0ULL;
-                            tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                        } else {
-                            update_zext(in);
-                        }
+                        ext_ymm_cache_reset();
+                        sse_mmx_cache_reset();
+                        tr_ad_page = ~0ULL;
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
+                    case OP_JCC:
+                    case OP_JRCXZ:
+                    case OP_JMP:
+                        emit_control(in, i, live_after[i]);
+                        update_zext(in);
                         break;
                     case OP_BAD:
                         emit_stop(in->rip, in->why);
@@ -5841,15 +5922,61 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
                         break;
                     }
                     case OP_X87: {
+                        TrX87PcMapCtx xctx = {
+                            .dst = pcm_dst, .n = &pcm_n, .cap = pcm_cap,
+                            .start = start, .base_rip = rip, .overflow = &out->overflow,
+                        };
+                        X87PcMapFn xpcm = (i > pcmap_suppress_until) ? tr_x87_pcm_cb : NULL;
+                        if (!single && !tr_is_fp_trap()) {
+                            if (i + 3 <= ph_hi && !tr_precise_flags &&
+                                emit_x87_fcom_fnstsw_jcc(list, i, ph_hi + 1, is_target, live_after,
+                                                         xpcm, &xctx, tr_x87_jcc_cb, NULL)) {
+                                for (int k = 1; k < 4; k++) {
+                                    insn_arm[i + k] = insn_arm[i];
+                                    block_stats_add_insn(sdelta, list[i + k].op);
+                                }
+                                i += 3;
+                                tr_ad_page = ~0ULL;
+                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                break;
+                            }
+                            if (i + 2 <= ph_hi) {
+                                int bconsumed = emit_x87_fldcw_fist_bracket(list, i, ph_hi + 1, is_target, xpcm, &xctx);
+                                if (bconsumed > 0) {
+                                    for (int k = 1; k < bconsumed; k++) {
+                                        insn_arm[i + k] = insn_arm[i];
+                                        block_stats_add_insn(sdelta, list[i + k].op);
+                                    }
+                                    i += bconsumed - 1;
+                                    tr_ad_page = ~0ULL;
+                                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                    break;
+                                }
+                            }
+                            if (i + 1 <= ph_hi && !is_target[i + 1] && (tr_x87_resident || x87_nonres_fast()) &&
+                                tr_match_fstp_cvttsd2si(in, &list[i + 1])) {
+                                emit_x87_fstp_cvttsd2si(in, list[i + 1].reg);
+                                insn_arm[i + 1] = insn_arm[i];
+                                block_stats_add_insn(sdelta, list[i + 1].op);
+                                i++;
+                                tr_ad_page = ~0ULL;
+                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                break;
+                            }
+                            if (i + 1 <= ph_hi && !is_target[i + 1] &&
+                                (pcm_cap == 0 || pcm_n + 4u < pcm_cap) &&
+                                tr_try_emit_x87_fld_fstp_m80(in, &list[i + 1], xpcm, &xctx)) {
+                                insn_arm[i + 1] = insn_arm[i];
+                                block_stats_add_insn(sdelta, list[i + 1].op);
+                                i++;
+                                tr_ad_page = ~0ULL;
+                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                break;
+                            }
+                        }
                         if (!single && !tr_no_x87_fold) {
-                            TrX87PcMapCtx xctx = {
-                                .dst = pcm_dst, .n = &pcm_n, .cap = pcm_cap,
-                                .start = start, .base_rip = rip, .overflow = &out->overflow,
-                            };
                             int xconsumed = emit_x87_try_fold(list, i, ph_hi + 1, is_target, live_after,
-                                                              &tr_zext8, &tr_zext16,
-                                                              (i > pcmap_suppress_until) ? tr_x87_pcm_cb : NULL,
-                                                              &xctx);
+                                                              &tr_zext8, &tr_zext16, xpcm, &xctx);
                             if (xconsumed > 0) {
                                 for (int k = 1; k < xconsumed; k++) {
                                     insn_arm[i + k] = insn_arm[i];
@@ -8999,22 +9126,44 @@ retry_rekey:
 
             if (!fused) {
                 switch (in->op) {
-                    case OP_JCC:
-                    case OP_JRCXZ:
-                    case OP_JMP:
                     case OP_CALL:
+                        if (!single) {
+                            u32 ftol_flag_va = 0;
+                            if (tr_match_same_page_ftol2_sse(in, page, res.frames[0], true, &ftol_flag_va)) {
+                                TrX87PcMapCtx xctx = {
+                                    .dst = pc_map, .n = pcm_cursor_p, .cap = 0,
+                                    .start = start, .base_rip = rip, .overflow = NULL,
+                                };
+                                emit_x87_ftol2_sse_call(in, i, ftol_flag_va,
+                                                        (i > pcmap_suppress_until) ? tr_x87_pcm_cb : NULL, &xctx,
+                                                        tr_x87_call_cb, NULL);
+                                ext_ymm_cache_reset();
+                                sse_mmx_cache_reset();
+                                tr_ad_page = ~0ULL;
+                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                break;
+                            }
+                        }
+                        emit_control(in, i, live_after[i]);
+                        ext_ymm_cache_reset();
+                        sse_mmx_cache_reset();
+                        tr_ad_page = ~0ULL;
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
                     case OP_CALLI:
                     case OP_JMPI:
                     case OP_RET:
                         emit_control(in, i, live_after[i]);
-                        if (in->op == OP_CALL || in->op == OP_CALLI || in->op == OP_JMPI || in->op == OP_RET) {
-                            ext_ymm_cache_reset();
-                            sse_mmx_cache_reset();
-                            tr_ad_page = ~0ULL;
-                            tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
-                        } else {
-                            update_zext(in);
-                        }
+                        ext_ymm_cache_reset();
+                        sse_mmx_cache_reset();
+                        tr_ad_page = ~0ULL;
+                        tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                        break;
+                    case OP_JCC:
+                    case OP_JRCXZ:
+                    case OP_JMP:
+                        emit_control(in, i, live_after[i]);
+                        update_zext(in);
                         break;
                     case OP_BAD:
                         emit_stop(in->rip, in->why);
@@ -9044,15 +9193,64 @@ retry_rekey:
                         break;
                     }
                     case OP_X87: {
+                        TrX87PcMapCtx xctx = {
+                            .dst = pc_map, .n = pcm_cursor_p, .cap = 0,
+                            .start = start, .base_rip = rip, .overflow = NULL,
+                        };
+                        X87PcMapFn xpcm = (i > pcmap_suppress_until) ? tr_x87_pcm_cb : NULL;
+                        if (!single && !tr_is_fp_trap()) {
+                            if (i + 3 <= ph_hi && !tr_precise_flags &&
+                                emit_x87_fcom_fnstsw_jcc(list, i, ph_hi + 1, is_target, live_after,
+                                                         xpcm, &xctx, tr_x87_jcc_cb, NULL)) {
+                                for (int k = 1; k < 4; k++) {
+                                    insn_arm[i + k] = insn_arm[i];
+                                    stats.op_insns[list[i + k].op & 127]++;
+                                    stats.insns++;
+                                }
+                                i += 3;
+                                tr_ad_page = ~0ULL;
+                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                break;
+                            }
+                            if (i + 2 <= ph_hi) {
+                                int bconsumed = emit_x87_fldcw_fist_bracket(list, i, ph_hi + 1, is_target, xpcm, &xctx);
+                                if (bconsumed > 0) {
+                                    for (int k = 1; k < bconsumed; k++) {
+                                        insn_arm[i + k] = insn_arm[i];
+                                        stats.op_insns[list[i + k].op & 127]++;
+                                        stats.insns++;
+                                    }
+                                    i += bconsumed - 1;
+                                    tr_ad_page = ~0ULL;
+                                    tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                    break;
+                                }
+                            }
+                            if (i + 1 <= ph_hi && !is_target[i + 1] && (tr_x87_resident || x87_nonres_fast()) &&
+                                tr_match_fstp_cvttsd2si(in, &list[i + 1])) {
+                                emit_x87_fstp_cvttsd2si(in, list[i + 1].reg);
+                                insn_arm[i + 1] = insn_arm[i];
+                                stats.op_insns[list[i + 1].op & 127]++;
+                                stats.insns++;
+                                i++;
+                                tr_ad_page = ~0ULL;
+                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                break;
+                            }
+                            if (i + 1 <= ph_hi && !is_target[i + 1] &&
+                                tr_try_emit_x87_fld_fstp_m80(in, &list[i + 1], xpcm, &xctx)) {
+                                insn_arm[i + 1] = insn_arm[i];
+                                stats.op_insns[list[i + 1].op & 127]++;
+                                stats.insns++;
+                                i++;
+                                tr_ad_page = ~0ULL;
+                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                break;
+                            }
+                        }
                         if (!single && !tr_no_x87_fold) {
-                            TrX87PcMapCtx xctx = {
-                                .dst = pc_map, .n = pcm_cursor_p, .cap = 0,
-                                .start = start, .base_rip = rip, .overflow = NULL,
-                            };
                             int xconsumed = emit_x87_try_fold(list, i, ph_hi + 1, is_target, live_after,
-                                                              &tr_zext8, &tr_zext16,
-                                                              (i > pcmap_suppress_until) ? tr_x87_pcm_cb : NULL,
-                                                              &xctx);
+                                                              &tr_zext8, &tr_zext16, xpcm, &xctx);
                             if (xconsumed > 0) {
                                 for (int k = 1; k < xconsumed; k++) {
                                     insn_arm[i + k] = insn_arm[i];

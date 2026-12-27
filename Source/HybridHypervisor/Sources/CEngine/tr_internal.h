@@ -494,9 +494,22 @@ void emit_stmxcsr_s0(void);
 // Control-only STMXCSR (skips MRS FPSR when sticky bits [5:0] are provably dead & overwritten in-block).
 void emit_stmxcsr_ctrl_only_s0(void);
 void emit_x87(const Insn *in); // OP_X87
+typedef void (*X87JccFn)(void *ctx, const Insn *jcc, int jcc_idx, int arm_cc, int test_reg, int test_nz);
+typedef void (*X87CallFn)(void *ctx, const Insn *call_in, int call_idx);
+typedef void (*X87PcMapFn)(void *ctx, u64 rip);
+bool emit_x87_fcom_fnstsw_jcc(const Insn *list, int idx, int count, const bool *is_target,
+                              const u8 *live_after, X87PcMapFn pcm_cb, void *pcm_ctx,
+                              X87JccFn jcc_cb, void *jcc_ctx);
+int emit_x87_fldcw_fist_bracket(const Insn *list, int idx, int count, const bool *is_target,
+                                X87PcMapFn pcm_cb, void *pcm_ctx);
+void emit_x87_fstp_cvttsd2si(const Insn *in_fstp, int dst_gpr);
+void emit_x87_ftol2_sse_call(const Insn *in, int idx, u32 flag_va,
+                             X87PcMapFn pcm_cb, void *pcm_ctx,
+                             X87CallFn call_cb, void *call_ctx);
+bool tr_try_emit_x87_fld_fstp_m80(const Insn *in_fld, const Insn *in_fstp,
+                                  X87PcMapFn pcm_cb, void *pcm_ctx);
 bool tr_fx_inline_available(void);
 u32 *emit_fx_inline(bool save, bool wide); // emit_x87.c: EL0 fxsave/fxrstor, returns branch over monitor svc
-typedef void (*X87PcMapFn)(void *ctx, u64 rip);
 extern _Thread_local bool tr_x87_resident;
 typedef struct {
     PcMap *dst;
@@ -514,8 +527,8 @@ void ext_set_avx_mode(bool avx_cap, bool avx_active);
 typedef struct {
     int end;
     u8 guard_cnt;
-    u8 guard_is_tbz[3];
-    u32 *guard_sites[3];
+    u8 guard_is_tbz[6];
+    u32 *guard_sites[6];
 } X87FoldColdBail;
 int emit_x87_try_fold(const Insn *list, int idx, int count, const bool *is_target,
                       const u8 *live_after, u16 *zext8, u16 *zext16,

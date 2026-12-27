@@ -116,7 +116,7 @@ static BOOL WriteRecord(NSDictionary *record,NSURL *URL,NSError **error) {
                     @"AppArchitecture":architecture,
                     @"ExportedAt":NSDate.date,
                     @"D3DMetal":D3DMetalDiagnosticsSummary()},[folder URLByAppendingPathComponent:@"App.plist"],&error);
-                NSArray *keys=@[@"Guest",@"CPUCount",@"MemoryMiB",@"DiskGiB",@"DisplayMode",@"RetinaEnabled",@"DisplayScalingFilter",@"DisplayFSRSharpness",@"DisplayRefreshRate",@"DisplayAdaptiveRefresh",@"WindowsGPU",@"VirtIOGPUBackend",@"TPMEnabled",@"SecureBootEnabled",@"DriverSignatureCompat",@"NetworkConnected",@"NetworkMode",@"BridgeInterface",@"AudioEnabled"];
+                NSArray *keys=@[@"Guest",@"CPUCount",@"MemoryMiB",@"DiskGiB",@"X87Mode",@"DisplayMode",@"RetinaEnabled",@"DisplayScalingFilter",@"DisplayFSRSharpness",@"DisplayRefreshRate",@"DisplayAdaptiveRefresh",@"WindowsGPU",@"VirtIOGPUBackend",@"WindowsVRAMMiB",@"TPMEnabled",@"SecureBootEnabled",@"DriverSignatureCompat",@"NetworkConnected",@"NetworkMode",@"BridgeInterface",@"AudioEnabled"];
                 NSArray *records=@[@"GuestStatus.plist",@"GuestInstallation.plist",@"GuestPreparation.plist"];
                 NSArray *reportKeys=@[@"Phase",@"Guest",@"ProductVersion",@"ProductBuildVersion",@"KernelBuild",@"DesktopRunning",@"SetupComplete",@"RebootRequired",@"ProtocolVersion",@"UpdatedAt",@"Error",@"Message"];
                 NSUInteger index=0;

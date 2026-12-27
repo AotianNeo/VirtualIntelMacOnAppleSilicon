@@ -92,6 +92,9 @@ static NSMutableDictionary<NSString *,VIMPerformanceMonitorController *> *perfor
 }
 @end
 // Explicit local opt-in for unattended development; ordinary installs ask.
+static BOOL VIMLaunchedInBackground(void) {
+    return [NSProcessInfo.processInfo.arguments containsObject:@"--background"];
+}
 static BOOL VIMSkipsDevelopmentPowerConfirmation(void) {
     return [NSUserDefaults.standardUserDefaults boolForKey:@"VIMSkipPowerConfirmation"]||
         [NSProcessInfo.processInfo.arguments containsObject:@"--development-no-power-confirmation"];
@@ -318,6 +321,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property NSString *runtimeDirectory;
 @property NSButton *shutdownButton;
 @property NSTimer *resizeTimer;
+@property CFAbsoluteTime lastLiveResizeSentAt;
 @property NSSize lastRequestedSize;
 @property BOOL resizeArmed;
 @property BOOL hostAssemblyDisplayBootstrap;
@@ -355,6 +359,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property BOOL statusPending;
 @property BOOL runStateQueryFailed;
 @property NSString *lastRunState;
+@property (copy) NSString *effectiveX87Mode;
 @property BOOL pauseTransitionPending;
 @property BOOL wakePending;
 @property BOOL shutdownRequested;
@@ -682,9 +687,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
           (((win.occlusionState&NSWindowOcclusionStateVisible)!=0)||
            [NSProcessInfo.processInfo.environment[@"VIM_ASSUME_VISIBLE"] isEqual:@"1"]));
     BOOL focused=win&&!win.miniaturized&&win.visible&&(win.isKeyWindow||win.isMainWindow);
-    // Hold NSActivityUserInitiatedAllowingIdleSystemSleep whenever visible or
-    // compute_active == 1; release App Nap only when occluded/minimized AND compute == 0.
-    BOOL active=self.task.running&&!halted&&(windowVisible||focused||self.sleepActivity!=nil||self.guestComputeActive);
+    // Hold NSActivityUserInitiatedAllowingIdleSystemSleep whenever visible,
+    // compute_active == 1, or diagnostic capture is active; release App Nap
+    // only when occluded/minimized AND compute == 0 AND not running diagnostics.
+    BOOL active=self.task.running&&!halted&&(windowVisible||focused||self.sleepActivity!=nil||self.guestComputeActive||self.diagnosticDirectory.length>0);
     NSLock *lock=self.vmActivityLock;
     if(!lock){lock=[NSLock new];self.vmActivityLock=lock;}
     [lock lock];
@@ -1130,7 +1136,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(!sessions)sessions=[NSMutableDictionary dictionary];
     NSString *key=SessionKey(machine);
     VIMSession *existing=sessions[key];
-    if(existing.task.running||existing.networkStarting) { [existing showWindow:nil];[existing.window makeKeyAndOrderFront:nil];return YES; }
+    if(existing.task.running||existing.networkStarting) {
+        [existing showWindow:nil];
+        if(VIMLaunchedInBackground())[existing.window orderBack:nil];
+        else [existing.window makeKeyAndOrderFront:nil];
+        return YES;
+    }
     if(![machine prepareConfigurationForLaunch:error])return NO;
     machine=[VIMMachine loadURL:machine.URL error:error];if(!machine)return NO;
     if(![machine.configuration[@"Identifier"] isEqual:key])return VIMLaunchIdentityChanged(error);
@@ -1912,8 +1923,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // default route that can black-hole connections on IPv4-only host networks.
     NSMutableString *network=[NSMutableString stringWithString:@"user,id=net0,ipv6=off"];
     NSString *mac=VIMNetworkMACAddress(config);
-    if([config[@"SSHEnabled"] boolValue])[network appendFormat:@",hostfwd=tcp:127.0.0.1:%ld-:22",[config[@"SSHPort"] integerValue]];
-    if([config[@"FileSharingEnabled"] boolValue])[network appendFormat:@",hostfwd=tcp:127.0.0.1:%ld-:445",[config[@"FileSharingPort"] integerValue]];
+    // Windows guests have no macOS Remote Login / guest-SMB forwarding UI;
+    // skip unused hostfwd listeners so qemu-system-x86_64 does not open TCP LISTEN sockets.
+    if(!windowsGuest&&[config[@"SSHEnabled"] boolValue])[network appendFormat:@",hostfwd=tcp:127.0.0.1:%ld-:22",[config[@"SSHPort"] integerValue]];
+    if(!windowsGuest&&[config[@"FileSharingEnabled"] boolValue])[network appendFormat:@",hostfwd=tcp:127.0.0.1:%ld-:445",[config[@"FileSharingPort"] integerValue]];
     if(![VIMNetworkMode(config) isEqual:@"shared"])network=[NSMutableString stringWithString:@"socket,id=net0,fd=0"];
     NSString *cpu=VIMEmulatedCPUModel(self.machine.guest,appleSilicon);
     // Use one virtual timestamp rate on ARM. At the default 1 GHz, early
@@ -1980,6 +1993,16 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }
         cpuConfiguration[@"CPUBackend"]=value;
     }
+    NSUInteger x87ModeOption=[launchArguments indexOfObject:@"--x87-mode"];
+    if(x87ModeOption!=NSNotFound) {
+        NSString *value=x87ModeOption+1<launchArguments.count?launchArguments[x87ModeOption+1]:@"";
+        if(![@[@"accurate",@"balanced",@"fast"] containsObject:value]) {
+            if(error)*error=VIMSessionError(@"--x87-mode requires accurate, balanced, or fast.");
+            [self cleanUp];return NO;
+        }
+        cpuConfiguration[@"X87Mode"]=value;
+    }
+    self.effectiveX87Mode=VIMX87Mode(cpuConfiguration);
     BOOL emulation=developmentTCG||VIMCPUUsesEmulation(cpuConfiguration,appleSilicon);
     NSUInteger configuredCPU=MAX((NSUInteger)1,[config[@"CPUCount"] unsignedIntegerValue]);
     NSUInteger configuredMemory=MAX((NSUInteger)1024,[config[@"MemoryMiB"] unsignedIntegerValue]);
@@ -2139,13 +2162,17 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-display",@"none"]];
         [baseArguments addObjectsFromArray:[VIMSession windowsUSBArgumentsForGuest:self.machine.guest]];
         if(useVirtioGPU) {
+            NSUInteger winVRAMMiB=VIMWindowsEffectiveVRAMMiBForHostMemory(self.machine.guest,config,VIMWindowsHostPhysicalMemoryMiB(),effectiveEnv);
+            NSString *hostMemArg=VIMWindowsHostMemArgument(winVRAMMiB);
             [baseArguments addObjectsFromArray:@[
-                @"-device",[NSString stringWithFormat:@"virtio-vga-gl,id=video0,hostmem=4G,blob=true,neptune=true%@,xres=%lu,yres=%lu,refresh_rate=%u",
+                @"-device",[NSString stringWithFormat:@"virtio-vga-gl,id=video0,hostmem=%@,blob=true,neptune=true%@,xres=%lu,yres=%lu,refresh_rate=%u",
+                    hostMemArg,
                     virtioVenusActive?@",venus=true":@"",
                     (unsigned long)initialPixels.width,(unsigned long)initialPixels.height,initialRefreshMHz]]];
-            gpuLaunchLog=[NSString stringWithFormat:@"Graphics backend: VirtIO GPU 3D (Neptune%@%@; resize=%@; runtime=%@; driver=%@)",
+            gpuLaunchLog=[NSString stringWithFormat:@"Graphics backend: VirtIO GPU 3D (Neptune%@%@; vram=%@; resize=%@; runtime=%@; driver=%@)",
                 virtioVenusActive?@" + Venus/KosmicKrisp":@"",
                 [virtioDXBackend isEqual:@"auto"]?@"":([NSString stringWithFormat:@", dx=%@",virtioDXBackend]),
+                hostMemArg,
                 virtioTCLOResize?@"tclo-opt-in":@"virtio-display",
                 resolvedVirtIOBase,
                 self.launchedGuestDriverPath?:@"not bundled"];
@@ -2786,17 +2813,24 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     BOOL isVMwareSVGA=[self.launchedWindowsGPU isEqual:@"vmware-svga"]||[self.launchedWindowsGPU isEqual:@"svga"];
     // The VM preference, not a leftover research-shell variable, owns the
     // backend. Keep optional experimental modes and diagnostic polling off.
+    // Diagnostic launches (--guest-diagnostics) keep the tally and tight/cache A/B switches.
+    BOOL allowDiag=[NSProcessInfo.processInfo.arguments containsObject:@"--guest-diagnostics"];
+    NSSet *diagnosticKeys=[NSSet setWithArray:@[@"LC_HVDBT_TALLY",@"LC_HVDBT_TIGHT",@"LC_HVDBT_CC_MB"]];
     for(NSString *key in environment.allKeys)
         if(([key hasPrefix:@"LC_HVDBT"]&&![key isEqual:@"LC_HVDBT_VM3D_VSYNC_FIX"]&&
             ![key isEqual:@"LC_HVDBT_NO_TCG"]&&![key isEqual:@"LC_HVDBT_NO_TCG_LOG"]&&
-            !(isVMwareSVGA&&[key isEqual:@"LC_HVDBT_VM3D_HWVSYNC"]))||[key hasPrefix:@"ENGINE_"]||
+            !(isVMwareSVGA&&[key isEqual:@"LC_HVDBT_VM3D_HWVSYNC"])&&
+            !(allowDiag&&[diagnosticKeys containsObject:key]))||[key hasPrefix:@"ENGINE_"]||
            [key isEqual:@"VIM_HYBRID_WATCHDOG"]||[key isEqual:@"VAG_X87_MODE"])[environment removeObjectForKey:key];
     BOOL referenceTCG=NO;
     if(windowsGuest) {
         [environment addEntriesFromDictionary:VIMWindowsHybridEnvironment()];
         environment[@"VIM_Q35_IA32"]=[VIMWindowsFirmwareMode(config,self.machine.guest) isEqual:@"uefi32"]?@"1":@"0";
         environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
-        environment[@"VAG_X87_MODE"]=VIMX87Mode(config);
+        if(appleSilicon&&!emulation)
+            environment[@"VAG_X87_MODE"]=VIMX87Mode(cpuConfiguration);
+        else
+            [environment removeObjectForKey:@"VAG_X87_MODE"];
         environment[@"LC_HVDBT_DSE_COMPAT"]=VIMDriverSignatureCompatEnvValue(self.launchedDriverSignatureCompat?:@"whitelist");
         if (!environment[@"LC_HVDBT_NO_TCG"] && [config[@"HVDBTNoTCG"] isKindOfClass:NSString.class] && [config[@"HVDBTNoTCG"] length])
             environment[@"LC_HVDBT_NO_TCG"] = config[@"HVDBTNoTCG"];
@@ -3053,9 +3087,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     } else {
     [environment addEntriesFromDictionary:VIMHybridBaselineEnvironment()];
     environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";
-    environment[@"VAG_X87_MODE"]=VIMX87Mode(config);
+    if(appleSilicon&&!emulation)
+        environment[@"VAG_X87_MODE"]=VIMX87Mode(cpuConfiguration);
+    else
+        [environment removeObjectForKey:@"VAG_X87_MODE"];
     [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] CPU backend: %@\n",
         emulation?@"Emulation (TCG)":appleSilicon?@"Hybrid Hypervisor (TCG fallback)":@"Native Hypervisor"] dataUsingEncoding:NSUTF8StringEncoding]];
+    if(appleSilicon&&!emulation)
+        [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] x87 floating-point mode: %@\n",
+            environment[@"VAG_X87_MODE"]] dataUsingEncoding:NSUTF8StringEncoding]];
     if(headlessOpenGL) {
         if(![NSFileManager.defaultManager isReadableFileAtPath:inprocessLibrary]) {
             if(error)*error=VIMSessionError(VIMLocalized(@"vimsession.the-passthroughopengl-command-executor-is-missing", @"The PassthroughOpenGL command executor is missing."));
@@ -3149,7 +3189,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.log=[NSFileHandle fileHandleForWritingAtPath:logPath];
     if(!self.log) { if(error)*error=VIMSessionError(VIMLocalized(@"session.could-not-open-the-vm-session-log", @"Could not open the VM session log."));[self cleanUp];return NO; }
     [self.log seekToEndOfFile];self.task.standardOutput=self.log;self.task.standardError=self.log;
-    [self.log writeData:[@"\n[ChimeraVM] Memory ordering: normal runtime barriers\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    NSString *memoryOrdering=emulation?@"normal runtime barriers (TCG)":
+        appleSilicon?@"Apple Silicon hardware TSO (HVDBT)":
+        @"native x86-64 TSO (HVF)";
+    [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Memory ordering: %@\n",memoryOrdering] dataUsingEncoding:NSUTF8StringEncoding]];
+    if(windowsGuest&&appleSilicon&&!emulation&&[environment[@"VAG_X87_MODE"] length])
+        [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] x87 floating-point mode: %@\n",environment[@"VAG_X87_MODE"]] dataUsingEncoding:NSUTF8StringEncoding]];
     if(referenceTCG)[self.log writeData:[@"\n[ChimeraVM] Development TCG control: optional CPU fast paths disabled; graphics unchanged.\n" dataUsingEncoding:NSUTF8StringEncoding]];
     [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] %@ runtime: %@\n",
         root.length?@"Development override":@"Bundled",qemu] dataUsingEncoding:NSUTF8StringEncoding]];
@@ -3273,13 +3318,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
         }
     }
-    if([config[@"FileSharingEnabled"] boolValue]&&[VIMNetworkMode(config) isEqual:@"shared"]) {
+    if(!windowsGuest&&[config[@"FileSharingEnabled"] boolValue]&&[VIMNetworkMode(config) isEqual:@"shared"]) {
         self.smbService=[[VIMSMBService alloc] initWithMachine:self.machine port:[config[@"FileSharingPort"] unsignedShortValue]];
         NSError *sharingError=nil;
         if(![self.smbService start:&sharingError])[self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] %@\n",sharingError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
     }
     [self updateInstallationActivity];
-    [self showWindow:nil];[self.window makeKeyAndOrderFront:nil];
+    if(VIMLaunchedInBackground()){(void)self.window;[self.window orderBack:nil];}
+    else {[self showWindow:nil];[self.window makeKeyAndOrderFront:nil];}
     [self.displayView updateWindowVisibility];
     [self updateVMActivity];
     if(unavailableImages.count) {
@@ -3429,10 +3475,26 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     };
     if(stale){finish(@{@"Error":@"This diagnostic belongs to another or unknown VM session. No command was sent. Retry deliberately against the current session."});return;}
     if([command[@"Action"] isEqual:@"capture"]){
-        [self.displayView capturePNG:^(NSData *png){
-            BOOL saved=[png writeToFile:[self.diagnosticDirectory stringByAppendingPathComponent:@"Frame.png"] atomically:YES];
-            finish(@{@"Captured":@(saved)});
-        }];return;
+        BOOL occluded=![self.displayView isWindowVisiblyPresented];
+        __block BOOL captureFinished=NO;
+        void (^done)(NSData *)=^(NSData *png){
+            if(captureFinished)return;
+            captureFinished=YES;
+            BOOL saved=png?[png writeToFile:[self.diagnosticDirectory stringByAppendingPathComponent:@"Frame.png"] atomically:YES]:NO;
+            finish(@{@"Captured":@(saved),@"Occluded":@(occluded)});
+        };
+        if(occluded){
+            [self.displayView captureNextOccludedFramePNG:done];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+                if(captureFinished)return;
+                captureFinished=YES;
+                [self.displayView retirePendingOccludedCapture];
+                finish(@{@"Captured":@NO,@"Occluded":@YES,@"TimedOut":@YES});
+            });
+        } else {
+            [self.displayView capturePNG:done];
+        }
+        return;
     }
     if([command[@"Action"] isEqual:@"capture-window"]){
         [self.displayView capturePNG:^(NSData *png){
@@ -7201,7 +7263,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         @"machineName":self.machine.name?:@"",
         @"windowsGuest":@(self.machine.windowsGuest),
         @"cpuBackend":VIMCPUBackend(cfg),
-        @"x87Mode":VIMX87Mode(cfg),
+        @"x87Mode":self.effectiveX87Mode?:VIMX87Mode(cfg),
         @"aotCachePath":aotPath,
         @"priorityPagesPath":prioPagesPath,
         @"sessionLogPath":logPath,
@@ -7501,7 +7563,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     self.inputGeneration++;
     self.inputWaitingForPointer=nil;
     [self.inputCoalescer reset];self.inputCoalescer=nil;
-    self.lastRunState=nil;self.pauseTransitionPending=NO;self.statusPending=NO;self.runStateQueryFailed=NO;
+    self.lastRunState=nil;self.effectiveX87Mode=nil;self.pauseTransitionPending=NO;self.statusPending=NO;self.runStateQueryFailed=NO;
     self.pointerDeviceSynced=NO;
     self.displayView.inputHandler=nil;
     self.displayView.relativeMouseModeObserver=nil;
@@ -7576,27 +7638,43 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
 - (void)windowDidResignMain:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self updateVMActivity]; }
 - (void)windowDidMiniaturize:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self updateVMActivity]; }
 - (void)windowDidDeminiaturize:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self updateVMActivity]; }
-- (void)windowDidChangeOcclusionState:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self updateVMActivity]; }
+- (void)windowDidChangeOcclusionState:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self.displayView refreshNativeCursor];[self updateVMActivity]; }
 - (void)windowDidChangeScreen:(NSNotification *)notification {
     [self syncWindowsRefreshRate];
     [self.displayView updateWindowVisibility];
     [self scheduleResize];
 }
 - (void)windowDidResize:(NSNotification *)notification {
-    if(self.machine.windowsGuest&&self.window.inLiveResize)return;
+    if(self.machine.windowsGuest&&self.window.inLiveResize) {
+        if(!self.resizeArmed||self.displayModePending||self.hostAssemblyDisplayBootstrap||!self.dynamicResolutionEnabled)return;
+        CFTimeInterval now=CACurrentMediaTime();
+        if(now-self.lastLiveResizeSentAt>=0.12) {
+            self.lastLiveResizeSentAt=now;
+            [self.resizeTimer invalidate];
+            self.resizeTimer=nil;
+            CGFloat factor=self.windowsEffectiveBackingScale;
+            NSSize pixels=[self windowsRequestedPixelSizeForFactor:factor];
+            [self requestWindowsResolution:pixels];
+            return;
+        }
+        [self scheduleResizeWithDelay:0.12];
+        return;
+    }
     [self scheduleResize];
 }
 - (void)windowDidChangeBackingProperties:(NSNotification *)notification { [self scheduleResize]; }
-- (void)windowDidEndLiveResize:(NSNotification *)notification { [self scheduleResize]; }
+- (void)windowDidEndLiveResize:(NSNotification *)notification { self.lastLiveResizeSentAt=0;[self scheduleResize]; }
 - (NSApplicationPresentationOptions)window:(NSWindow *)window willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)options {
     return options|NSApplicationPresentationAutoHideToolbar|NSApplicationPresentationAutoHideMenuBar;
 }
 - (void)scheduleResize {
+    [self scheduleResizeWithDelay:self.machine.windowsGuest?0.20:0.15];
+}
+- (void)scheduleResizeWithDelay:(NSTimeInterval)delay {
     if(!self.resizeArmed||self.displayModePending||self.hostAssemblyDisplayBootstrap)return;
     if(self.machine.windowsGuest&&!self.dynamicResolutionEnabled)return;
     [self.resizeTimer invalidate];
     __weak VIMSession *weakSelf=self;
-    NSTimeInterval delay=self.machine.windowsGuest?0.20:0.15;
     self.resizeTimer=[NSTimer scheduledTimerWithTimeInterval:delay repeats:NO block:^(NSTimer *timer){
         VIMSession *session=weakSelf;
         if(!session.task.running)return;
@@ -7605,7 +7683,8 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
             CGFloat factor=session.windowsEffectiveBackingScale;
             NSSize pixels=[session windowsRequestedPixelSizeForFactor:factor];
             [session requestWindowsResolution:pixels];
-            [session syncWindowsDisplayScalingExplicit:NO forPixelSize:pixels factor:factor];
+            if(!session.window.inLiveResize)
+                [session syncWindowsDisplayScalingExplicit:NO forPixelSize:pixels factor:factor];
             return;
         }
         BOOL retina=[session.displayMode isEqual:@"retina"];

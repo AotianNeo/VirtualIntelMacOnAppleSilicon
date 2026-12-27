@@ -506,12 +506,13 @@ static NSError *VIMDisplayError(NSString *message) {
             frame.stride % 256 || frame.stride > (8192ULL*8192*4)/frame.height)
             return VIMDisplayError(VIMLocalized(@"displayconnection.the-guest-display-sent-an-invalid-frame", @"The guest display sent an invalid frame."));
         sequence = frame.sequence;
+        NSUInteger displayEpoch = self.view.displayEpoch;
         dispatch_semaphore_t completed = dispatch_semaphore_create(0);
         dispatch_async(dispatch_get_main_queue(), ^{
             VIMMetalView *view = self.view;
             BOOL current=frame.operation==APPLE_GFX_APP_FRAME?self.powerEpoch==0:frame.reserved==self.powerEpoch;
+            if (self.stopped || !view || !current || displayEpoch != view.displayEpoch) { dispatch_semaphore_signal(completed); return; }
             self.zcSlotActive = NO;
-            if (self.stopped || !view || !current) { dispatch_semaphore_signal(completed); return; }
             if (self.surfaceActive) {
                 if (!self.surfaceAllowsSoftwareFallback) { dispatch_semaphore_signal(completed); return; }
                 self.surfaceActive = NO;
