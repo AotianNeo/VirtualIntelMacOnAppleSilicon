@@ -1866,6 +1866,14 @@ static void hvdbt_put_state(CPUState *cs)
                     st.cfg[i] = scfg;
                     st.cnt[i] = env->msr_hv_stimer_count[i];
                     st.mask |= (1u << i);
+                    if ((scfg & (1ULL << 1)) && x86_cpu->hv_stimers[i].next_exp_ns != 0) {
+                        /* Convert QEMU_CLOCK_VIRTUAL deadline to EL1 ref-clock (cpu_get_ticks) ns. */
+                        int64_t vclk_now = MAX(0LL, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+                        int64_t ref_now = MAX(0LL, cpu_get_ticks());
+                        int64_t rem = (int64_t)x86_cpu->hv_stimers[i].next_exp_ns - vclk_now;
+                        st.next_exp_ns[i] = (uint64_t)MAX(1LL, ref_now + MAX(0LL, rem));
+                        st.next_exp_mask |= (1u << i);
+                    }
                     if (pending) {
                         st.pending_mask |= (1u << i);
                         st.pending_exp[i] =
@@ -1957,6 +1965,26 @@ static void hvdbt_get_state(CPUState *cs)
                     x86_hv_stimer_restore_bql(x86_cpu, i,
                                               st.cfg[i],
                                               st.cnt[i]);
+                    if ((st.next_exp_mask & (1u << i)) &&
+                        st.next_exp_ns[i] != 0 &&
+                        (st.cfg[i] & (1ULL << 0)) && /* HV_STIMER_CFG_ENABLE */
+                        (st.cfg[i] & (1ULL << 1)) && /* HV_STIMER_CFG_PERIODIC */
+                        st.cnt[i] != 0 &&
+                        x86_cpu->hv_stimers[i].qtimer) {
+                        /* Convert EL1 ref-clock (cpu_get_ticks) deadline back to QEMU_CLOCK_VIRTUAL ns. */
+                        int64_t vclk_now = MAX(0LL, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+                        int64_t ref_now = MAX(0LL, cpu_get_ticks());
+                        uint64_t period_ticks = MAX(st.cnt[i], 500ULL);
+                        __uint128_t p128 = (__uint128_t)period_ticks * 100ULL;
+                        uint64_t period_ns = p128 > (uint64_t)(INT64_MAX / 4)
+                            ? (uint64_t)(INT64_MAX / 4) : (uint64_t)p128;
+                        uint64_t rem = (st.next_exp_ns[i] <= (uint64_t)ref_now)
+                            ? 0ULL
+                            : MIN(st.next_exp_ns[i] - (uint64_t)ref_now, period_ns);
+                        uint64_t deadline = (uint64_t)vclk_now + rem;
+                        x86_cpu->hv_stimers[i].next_exp_ns = deadline;
+                        timer_mod_ns(x86_cpu->hv_stimers[i].qtimer, (int64_t)deadline);
+                    }
                 }
                 if (st.pending_mask & (1u << i)) {
                     x86_cpu->hv_stimers[i].msg_pending = true;
