@@ -27,6 +27,9 @@ typedef LONG NTSTATUS;
 #ifndef NT_SUCCESS
 #define NT_SUCCESS(s) (((NTSTATUS)(s)) >= 0)
 #endif
+#ifndef HRESULT_FROM_NT
+#define HRESULT_FROM_NT(x) ((HRESULT)((x) | 0x10000000))
+#endif
 
 typedef UINT D3DKMT_HANDLE;
 
@@ -130,7 +133,21 @@ static void LogDbg(const WCHAR *fmt, ...)
     OutputDebugStringW(buf);
 }
 
-static BOOL FindPrimaryDisplayName(WCHAR outName[32])
+static BOOL ContainsInsensitiveW(const WCHAR *haystack, const WCHAR *needle)
+{
+    size_t nlen = wcslen(needle);
+    if (nlen == 0) {
+        return TRUE;
+    }
+    for (const WCHAR *p = haystack; *p != L'\0'; ++p) {
+        if (_wcsnicmp(p, needle, nlen) == 0) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOL FindVioGpuDisplayName(WCHAR outName[32])
 {
     DISPLAY_DEVICEW dd;
     BOOL haveFallback = FALSE;
@@ -146,6 +163,12 @@ static BOOL FindPrimaryDisplayName(WCHAR outName[32])
             continue;
         }
         if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0) {
+            continue;
+        }
+        /* Restrict strictly to viogpu3d so private cmd=0x06 is never sent to
+         * another adapter on a dual-GPU guest. */
+        if (!ContainsInsensitiveW(dd.DeviceID, L"VEN_1AF4&DEV_1050") &&
+            _wcsnicmp(dd.DeviceString, L"VMware SVGA 3D (VirtIO GPU)", 27) != 0) {
             continue;
         }
         if ((dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0) {
@@ -168,7 +191,7 @@ static HRESULT VioGpuVm3dSetTopology(const VM3D_DISPLAY_TOPOLOGY_REQ *req)
 {
     WCHAR devName[32] = { 0 };
     UINT pick = 0;
-    UINT width, height, bpp, hz, refreshMHz;
+    UINT width, height, bpp, hz, refreshMHz, dmHz;
     VIO_D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME openArg;
     VM3D_ADD_CUSTOM_MODES_ESC esc;
     VIO_D3DKMT_ESCAPE escArg;
@@ -182,6 +205,10 @@ static HRESULT VioGpuVm3dSetTopology(const VM3D_DISPLAY_TOPOLOGY_REQ *req)
     if (req->numDisplays == 0 || req->numDisplays > VM3D_MAX_DISPLAYS) {
         return E_INVALIDARG;
     }
+    if (req->numDisplays > 1u || req->setMode == 0u) {
+        LogDbg(L"[viogpu_vm3ddevapi64] note: numDisplays=%u setMode=%u (applying primary)\n",
+               req->numDisplays, (UINT)req->setMode);
+    }
 
     for (UINT i = 0; i < req->numDisplays; ++i) {
         if (req->displays[i].x == 0 && req->displays[i].y == 0) {
@@ -192,7 +219,8 @@ static HRESULT VioGpuVm3dSetTopology(const VM3D_DISPLAY_TOPOLOGY_REQ *req)
 
     width = req->displays[pick].width;
     height = req->displays[pick].height;
-    bpp = req->displays[pick].bpp ? req->displays[pick].bpp : 32u;
+    /* WDDM 2.x desktop modes are 32bpp; keep escape and DEVMODE consistent. */
+    bpp = 32u;
     hz = req->displays[pick].refreshHz;
 
     if (width < 320u || width > VM3D_MAX_WIDTH ||
@@ -207,9 +235,10 @@ static HRESULT VioGpuVm3dSetTopology(const VM3D_DISPLAY_TOPOLOGY_REQ *req)
     } else if (hz >= 24000u && hz <= 240000u) {
         refreshMHz = hz;
     }
+    dmHz = refreshMHz ? ((refreshMHz + 500u) / 1000u) : 0u;
 
-    if (!FindPrimaryDisplayName(devName)) {
-        LogDbg(L"[viogpu_vm3ddevapi64] no active primary display found\n");
+    if (!FindVioGpuDisplayName(devName)) {
+        LogDbg(L"[viogpu_vm3ddevapi64] no active viogpu3d display found\n");
         return E_FAIL;
     }
 
@@ -254,7 +283,7 @@ static HRESULT VioGpuVm3dSetTopology(const VM3D_DISPLAY_TOPOLOGY_REQ *req)
             }
 
             if (!NT_SUCCESS(st)) {
-                return (HRESULT)st;
+                return HRESULT_FROM_NT(st);
             }
         } else {
             LogDbg(L"[viogpu_vm3ddevapi64] OpenAdapter(%s) failed st=0x%08X\n",
@@ -268,10 +297,10 @@ static HRESULT VioGpuVm3dSetTopology(const VM3D_DISPLAY_TOPOLOGY_REQ *req)
     dm.dmSize = sizeof(dm);
     dm.dmPelsWidth = width;
     dm.dmPelsHeight = height;
-    dm.dmBitsPerPel = 32u;
+    dm.dmBitsPerPel = bpp;
     dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
-    if (hz >= 24u && hz <= 240u) {
-        dm.dmDisplayFrequency = hz;
+    if (dmHz >= 24u && dmHz <= 240u) {
+        dm.dmDisplayFrequency = dmHz;
         dm.dmFields |= DM_DISPLAYFREQUENCY;
     }
 
@@ -297,7 +326,7 @@ __declspec(dllexport) HRESULT __cdecl VM3DDevApiInit(UINT *pVersion, VOID *pApiT
 {
     UCHAR *table;
 
-    if (pVersion == NULL || pApiTable == NULL || *pVersion < 1u) {
+    if (pVersion == NULL || pApiTable == NULL || *pVersion != 5u) {
         return E_INVALIDARG;
     }
 
@@ -340,9 +369,9 @@ __declspec(dllexport) VOID __cdecl VM3DDevApiCleanup(VOID)
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
 {
+    (void)hinst;
+    (void)reason;
     (void)reserved;
-    if (reason == DLL_PROCESS_ATTACH) {
-        DisableThreadLibraryCalls(hinst);
-    }
+    /* Keep thread attach/detach notifications enabled for static /MT CRT. */
     return TRUE;
 }
