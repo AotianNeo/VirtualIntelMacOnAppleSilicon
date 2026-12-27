@@ -1,0 +1,1364 @@
+--- a/common/viogpu_queue.h
++++ b/common/viogpu_queue.h
+@@ -335,7 +335,7 @@
+     void TransferToHost2D(UINT res_id, ULONG offset, UINT width, UINT height, UINT x, UINT y);
+     void TransferToHost3D(UINT res_id, GPU_BOX *box);
+ 
+-    void AttachBacking(UINT res_id, PGPU_MEM_ENTRY ents, UINT nents);
++    BOOLEAN AttachBacking(UINT res_id, PGPU_MEM_ENTRY ents, UINT nents);
+     void DetachBacking(UINT id);
+ 
+     BOOLEAN ResourceMapBlob(UINT res_id, UINT ctx_id, ULONGLONG offset, void (*complete_cb)(void *, void *, void *), void *complete_ctx);
+--- a/common/viogpu_queue.cpp
++++ b/common/viogpu_queue.cpp
+@@ -879,7 +879,7 @@
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
+ }
+ 
+-void CtrlQueue::AttachBacking(UINT res_id, PGPU_MEM_ENTRY ents, UINT nents)
++BOOLEAN CtrlQueue::AttachBacking(UINT res_id, PGPU_MEM_ENTRY ents, UINT nents)
+ {
+     PAGED_CODE();
+ 
+@@ -894,7 +894,7 @@
+         // path it is freed with the vbuf, so free it here too rather than
+         // leaking it back to a caller that has already forgotten it.
+         delete[] reinterpret_cast<PBYTE>(ents);
+-        return;
++        return FALSE;
+     }
+     RtlZeroMemory(cmd, sizeof(*cmd));
+ 
+@@ -905,9 +905,10 @@
+     vbuf->data_buf = ents;
+     vbuf->data_size = sizeof(*ents) * nents;
+ 
+-    QueueBuffer(vbuf);
++    UINT ret = QueueBuffer(vbuf);
+ 
+-    DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
++    DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s ret=%u\n", __FUNCTION__, ret));
++    return (ret != (UINT)-1) ? TRUE : FALSE;
+ }
+ 
+ void CtrlQueue::CtxResource(bool attach, UINT ctx_id, UINT res_id)
+@@ -1465,7 +1466,7 @@
+         // A previously deferred (kick=FALSE) buffer must not be stranded by
+         // this one's failure.
+         FlushKick();
+-        return 0;
++        return (UINT)-1;
+     }
+ 
+     int rc = 0;
+--- a/viogpu3d/viogpu_vidpn.h
++++ b/viogpu3d/viogpu_vidpn.h
+@@ -52,6 +52,10 @@
+     UpdateActiveVidPnPresentPath(_In_ CONST DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *CONST pUpdateActiveVidPnPresentPath);
+ 
+     NTSTATUS SetCurrentMode(ULONG Mode, CURRENT_MODE *pCurrentMode);
++    NTSTATUS SetCurrentModeSnapshot(ULONG Mode,
++                                    CONST VIDEO_MODE_INFORMATION *pModeInfo,
++                                    BOOLEAN isCustom,
++                                    CURRENT_MODE *pCurrentMode);
+     // Read back the committed mode: a runtime-created primary allocation has no
+     // UMD private data, so its geometry has to come from here.
+     VOID GetCurrentMode(UINT Idx, CURRENT_MODE *pMode) const
+@@ -69,7 +73,7 @@
+ 
+     NTSTATUS GetModeList(DXGK_DISPLAY_INFORMATION *pDispInfo);
+ 
+-    void CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURRENT_MODE *pCurrentMode);
++    BOOLEAN CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURRENT_MODE *pCurrentMode);
+     void DestroyFrameBufferObj(BOOLEAN bReset);
+ 
+     BOOLEAN GpuObjectAttach(UINT res_id, VioGpuObj *obj);
+@@ -93,7 +97,23 @@
+     int AddEdidModes(void);
+     BOOLEAN UpdateModes(USHORT xres, USHORT yres, int &cnt);
+     void SetCustomDisplay(_In_ USHORT xres, _In_ USHORT yres);
+-    void AddCustomMonitorMode(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId);
++    BOOLEAN SetCustomDisplayMode(_In_ USHORT xres,
++                                 _In_ USHORT yres,
++                                 _In_ ULONG refreshMHz,
++                                 _In_ BOOLEAN fromEscape);
++    BOOLEAN GetCustomDisplayMode(_Out_ USHORT *pXres,
++                                 _Out_ USHORT *pYres,
++                                 _Out_opt_ D3DDDI_RATIONAL *pRefresh);
++    BOOLEAN IsCustomModeFromEscape(void) const
++    {
++        return m_CustomModeFromEscape;
++    }
++    void ClearCustomModeFromEscape(void)
++    {
++        InterlockedExchange(&m_CustomModeFromEscape, FALSE);
++    }
++    D3DDDI_RATIONAL GetCurrentRefreshRate(void);
++    NTSTATUS AddCustomMonitorMode(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId);
+ 
+     NTSTATUS EscapeCustomResoulution(VIOGPU_DISP_MODE *resolution);
+ 
+@@ -175,7 +195,9 @@
+                                  _In_opt_ CONST D3DKMDT_VIDPN_SOURCE_MODE *pVidPnPinnedSourceModeInfo,
+                                  D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId);
+     D3DDDI_VIDEO_PRESENT_SOURCE_ID FindSourceForTarget(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId, BOOLEAN DefaultToZero);
+-    VOID BuildVideoSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *pVideoSignalInfo, PVIDEO_MODE_INFORMATION pModeInfo);
++    VOID BuildVideoSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *pVideoSignalInfo,
++                              PVIDEO_MODE_INFORMATION pModeInfo,
++                              _In_opt_ CONST D3DDDI_RATIONAL *pOverrideRefresh = NULL);
+ 
+     // m_sourceLock is taken from PASSIVE/DISPATCH (mode set, FlipThread) and
+     // also from DIRQL: with FlipCaps.FlipOnVSyncMmIo set, dxgkrnl runs
+@@ -218,6 +240,11 @@
+     PUSHORT m_ModeNumbers;
+     USHORT m_CurrentModeIndex;
+     USHORT m_CustomModeIndex;
++    FAST_MUTEX m_ModeLock;
++    D3DDDI_RATIONAL m_CustomRefresh;
++    volatile LONG m_CustomModeFromEscape;
++    USHORT m_LastEscapeCustomW;
++    USHORT m_LastEscapeCustomH;
+     BYTE m_EDIDs[MAX_CHILDREN][EDID_RAW_BLOCK_SIZE];
+     // Bytes the host transferred into m_EDIDs[i]; 0 when that scanout has
+     // no host EDID and the built-in one stands in.
+--- a/viogpu3d/viogpu_vidpn.cpp
++++ b/viogpu3d/viogpu_vidpn.cpp
+@@ -44,6 +44,12 @@
+     m_ModeNumbers = NULL;
+     m_CurrentModeIndex = 0;
+     m_CustomModeIndex = 0;
++    ExInitializeFastMutex(&m_ModeLock);
++    m_CustomRefresh.Numerator = 0;
++    m_CustomRefresh.Denominator = 0;
++    m_CustomModeFromEscape = FALSE;
++    m_LastEscapeCustomW = 0;
++    m_LastEscapeCustomH = 0;
+     m_pFrameBuf = NULL;
+     RtlZeroMemory(m_EDIDs, sizeof(m_EDIDs));
+     RtlZeroMemory(m_EdidSize, sizeof(m_EdidSize));
+@@ -556,6 +562,7 @@
+     NTSTATUS Status = STATUS_SUCCESS;
+ 
+     CURRENT_MODE *pCurrentMode = &m_CurrentModes[pPath->VidPnSourceId];
++    CURRENT_MODE prevMode = *pCurrentMode;
+     DbgPrint(TRACE_LEVEL_FATAL,
+              ("---> %s (%dx%d)\n",
+               __FUNCTION__,
+@@ -579,13 +586,27 @@
+         Status = STATUS_GRAPHICS_INVALID_VIDPN_SOURCEMODESET;
+ 
+         pCurrentMode->Flags.FullscreenPresent = TRUE;
+-        for (USHORT ModeIndex = 0; ModeIndex < GetModeCount(); ++ModeIndex)
++        ULONG modeCount = GetModeCount();
++        for (USHORT ModeIndex = 0; ModeIndex < modeCount; ++ModeIndex)
+         {
+-            PVIDEO_MODE_INFORMATION pModeInfo = &m_ModeInfo[ModeIndex];
+-            if (pCurrentMode->DispInfo.Width == pModeInfo->VisScreenWidth &&
+-                pCurrentMode->DispInfo.Height == pModeInfo->VisScreenHeight)
++            VIDEO_MODE_INFORMATION modeCopy = {};
++            USHORT modeNum = 0;
++            BOOLEAN isCustom = FALSE;
++            BOOLEAN valid = FALSE;
++            ExAcquireFastMutex(&m_ModeLock);
++            if (m_ModeInfo != NULL && m_ModeNumbers != NULL && ModeIndex < m_ModeCount)
+             {
+-                Status = SetCurrentMode(m_ModeNumbers[ModeIndex], pCurrentMode);
++                modeCopy = m_ModeInfo[ModeIndex];
++                modeNum = m_ModeNumbers[ModeIndex];
++                isCustom = (ModeIndex == m_CustomModeIndex);
++                valid = TRUE;
++            }
++            ExReleaseFastMutex(&m_ModeLock);
++            if (valid &&
++                pCurrentMode->DispInfo.Width == modeCopy.VisScreenWidth &&
++                pCurrentMode->DispInfo.Height == modeCopy.VisScreenHeight)
++            {
++                Status = SetCurrentModeSnapshot(modeNum, &modeCopy, isCustom, pCurrentMode);
+                 if (NT_SUCCESS(Status))
+                 {
+                     m_CurrentModeIndex = ModeIndex;
+@@ -608,22 +629,70 @@
+                       __FUNCTION__,
+                       pCurrentMode->DispInfo.Width,
+                       pCurrentMode->DispInfo.Height));
++
++            // Save custom slot state so a failed pinned commit rolls it back.
++            BOOLEAN havePrevCustom = FALSE;
++            USHORT prevCustomIdx = 0;
++            VIDEO_MODE_INFORMATION prevCustomMode = {};
++            D3DDDI_RATIONAL prevCustomRefresh = {0, 0};
++            LONG prevFromEscape = FALSE;
++            USHORT prevLastW = 0, prevLastH = 0;
++            ExAcquireFastMutex(&m_ModeLock);
++            if (m_ModeInfo != NULL && m_ModeCount != 0 && m_CustomModeIndex < m_ModeCount)
++            {
++                havePrevCustom = TRUE;
++                prevCustomIdx = m_CustomModeIndex;
++                prevCustomMode = m_ModeInfo[m_CustomModeIndex];
++                prevCustomRefresh = m_CustomRefresh;
++                prevFromEscape = m_CustomModeFromEscape;
++                prevLastW = m_LastEscapeCustomW;
++                prevLastH = m_LastEscapeCustomH;
++            }
++            ExReleaseFastMutex(&m_ModeLock);
++
+             SetCustomDisplay((USHORT)pCurrentMode->DispInfo.Width, (USHORT)pCurrentMode->DispInfo.Height);
+             // SetCustomDisplay clamps to the minimum size unless the adapter
+             // reports flexible resolutions, so confirm the slot really holds
+             // the pinned mode before claiming the commit took effect.
+-            const PVIDEO_MODE_INFORMATION pCustom = &m_ModeInfo[m_CustomModeIndex];
+-            if (pCustom->VisScreenWidth == pCurrentMode->DispInfo.Width &&
+-                pCustom->VisScreenHeight == pCurrentMode->DispInfo.Height)
++            VIDEO_MODE_INFORMATION customCopy = {};
++            USHORT customModeNum = 0;
++            USHORT customIdx = 0;
++            BOOLEAN haveCustom = FALSE;
++            ExAcquireFastMutex(&m_ModeLock);
++            if (m_ModeInfo != NULL && m_ModeNumbers != NULL && m_ModeCount != 0 && m_CustomModeIndex < m_ModeCount)
+             {
+-                Status = SetCurrentMode(m_ModeNumbers[m_CustomModeIndex], pCurrentMode);
++                customIdx = m_CustomModeIndex;
++                customCopy = m_ModeInfo[customIdx];
++                customModeNum = m_ModeNumbers[customIdx];
++                haveCustom = TRUE;
++            }
++            ExReleaseFastMutex(&m_ModeLock);
++            if (haveCustom &&
++                customCopy.VisScreenWidth == pCurrentMode->DispInfo.Width &&
++                customCopy.VisScreenHeight == pCurrentMode->DispInfo.Height)
++            {
++                Status = SetCurrentModeSnapshot(customModeNum, &customCopy, TRUE, pCurrentMode);
+                 if (NT_SUCCESS(Status))
+                 {
+-                    m_CurrentModeIndex = m_CustomModeIndex;
++                    m_CurrentModeIndex = customIdx;
+                 }
+             }
+             if (!NT_SUCCESS(Status))
+             {
++                if (havePrevCustom)
++                {
++                    ExAcquireFastMutex(&m_ModeLock);
++                    if (m_ModeInfo != NULL && prevCustomIdx < m_ModeCount)
++                    {
++                        m_CustomModeIndex = prevCustomIdx;
++                        m_ModeInfo[prevCustomIdx] = prevCustomMode;
++                        m_CustomRefresh = prevCustomRefresh;
++                        m_LastEscapeCustomW = prevLastW;
++                        m_LastEscapeCustomH = prevLastH;
++                        InterlockedExchange(&m_CustomModeFromEscape, prevFromEscape);
++                    }
++                    ExReleaseFastMutex(&m_ModeLock);
++                }
+                 DbgPrint(TRACE_LEVEL_ERROR,
+                          ("<--- %s cannot program pinned %dx%d (0x%X)\n",
+                           __FUNCTION__,
+@@ -634,6 +703,11 @@
+         }
+     }
+ 
++    if (!NT_SUCCESS(Status))
++    {
++        *pCurrentMode = prevMode;
++    }
++
+     return Status;
+ }
+ 
+@@ -849,78 +923,152 @@
+ 
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
+     return Status;
++}
++
++NTSTATUS VioGpuVidPN::SetCurrentModeSnapshot(ULONG Mode,
++                                               CONST VIDEO_MODE_INFORMATION *pModeInfo,
++                                               BOOLEAN isCustom,
++                                               CURRENT_MODE *pCurrentMode)
++{
++    PAGED_CODE();
++
++    if (pModeInfo == NULL || pCurrentMode == NULL)
++    {
++        return STATUS_INVALID_PARAMETER;
++    }
++
++    VIDEO_MODE_INFORMATION modeCopy = *pModeInfo;
++    if (!CreateFrameBufferObj(&modeCopy, pCurrentMode))
++    {
++        DbgPrint(TRACE_LEVEL_ERROR,
++                 ("%s CreateFrameBufferObj failed for mode %d (%d x %d)\n",
++                  __FUNCTION__,
++                  Mode,
++                  modeCopy.VisScreenWidth,
++                  modeCopy.VisScreenHeight));
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++
++    if (!isCustom)
++    {
++        InterlockedExchange(&m_CustomModeFromEscape, FALSE);
++    }
++
++    DbgPrint(TRACE_LEVEL_ERROR,
++             ("%s device: setting current mode %d (%d x %d)\n",
++              __FUNCTION__,
++              Mode,
++              modeCopy.VisScreenWidth,
++              modeCopy.VisScreenHeight));
++    return STATUS_SUCCESS;
+ }
+ 
+ NTSTATUS VioGpuVidPN::SetCurrentMode(ULONG Mode, CURRENT_MODE *pCurrentMode)
+ {
+     PAGED_CODE();
+     DbgPrint(TRACE_LEVEL_ERROR, ("---> %s: Mode = %d\n", __FUNCTION__, Mode));
+-    for (ULONG idx = 0; idx < GetModeCount(); idx++)
++
++    VIDEO_MODE_INFORMATION modeCopy = {};
++    BOOLEAN found = FALSE;
++    BOOLEAN isCustom = FALSE;
++
++    ExAcquireFastMutex(&m_ModeLock);
++    if (m_ModeInfo != NULL && m_ModeNumbers != NULL)
+     {
+-        if (Mode == m_ModeNumbers[idx])
++        for (ULONG idx = 0; idx < m_ModeCount; idx++)
+         {
+-            if (pCurrentMode->Flags.FrameBufferIsActive)
++            if (Mode == m_ModeNumbers[idx])
+             {
+-                DestroyFrameBufferObj(FALSE);
+-                pCurrentMode->Flags.FrameBufferIsActive = FALSE;
++                modeCopy = m_ModeInfo[idx];
++                isCustom = (idx == m_CustomModeIndex);
++                found = TRUE;
++                break;
+             }
+-            CreateFrameBufferObj(&m_ModeInfo[idx], pCurrentMode);
+-            DbgPrint(TRACE_LEVEL_ERROR,
+-                     ("%s device: setting current mode %d (%d x %d)\n",
+-                      __FUNCTION__,
+-                      Mode,
+-                      m_ModeInfo[idx].VisScreenWidth,
+-                      m_ModeInfo[idx].VisScreenHeight));
+-            return STATUS_SUCCESS;
+         }
+     }
+-    DbgPrint(TRACE_LEVEL_ERROR, ("<--- %s failed\n", __FUNCTION__));
+-    return STATUS_UNSUCCESSFUL;
++    ExReleaseFastMutex(&m_ModeLock);
++
++    if (!found)
++    {
++        DbgPrint(TRACE_LEVEL_ERROR, ("<--- %s failed (mode %d not found)\n", __FUNCTION__, Mode));
++        return STATUS_UNSUCCESSFUL;
++    }
++
++    return SetCurrentModeSnapshot(Mode, &modeCopy, isCustom, pCurrentMode);
+ }
+ 
+-void VioGpuVidPN::CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURRENT_MODE *pCurrentMode)
++BOOLEAN VioGpuVidPN::CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURRENT_MODE *pCurrentMode)
+ {
+-    UINT resid, format, size;
+-    VioGpuObj *obj;
++    UINT resid, format;
++    ULONG64 size64;
++    UINT size;
++    VioGpuObj *newObj;
++    VioGpuObj *oldObj;
+     PAGED_CODE();
+     DbgPrint(TRACE_LEVEL_INFORMATION,
+              ("---> %s : (%d x %d)\n", __FUNCTION__, pModeInfo->VisScreenWidth, pModeInfo->VisScreenHeight));
+-    ASSERT(m_pFrameBuf == NULL);
+-    size = pModeInfo->ScreenStride * pModeInfo->VisScreenHeight;
++    size64 = (ULONG64)pModeInfo->ScreenStride * (ULONG64)pModeInfo->VisScreenHeight;
++    if (size64 == 0 || size64 > MAXULONG || size64 > m_pAdapter->frameSegment.GetSize())
++    {
++        DbgPrint(TRACE_LEVEL_FATAL,
++                 ("<--- %s mode %ux%u (stride %u, %llu bytes) exceeds frameSegment (%llu bytes)\n",
++                  __FUNCTION__,
++                  pModeInfo->VisScreenWidth,
++                  pModeInfo->VisScreenHeight,
++                  pModeInfo->ScreenStride,
++                  size64,
++                  (ULONG64)m_pAdapter->frameSegment.GetSize()));
++        return FALSE;
++    }
++    size = (UINT)size64;
+     format = ColorFormat(pCurrentMode->DispInfo.ColorFormat);
+     DbgPrint(TRACE_LEVEL_INFORMATION,
+              ("---> %s - (%d -> %d)\n", __FUNCTION__, pCurrentMode->DispInfo.ColorFormat, format));
+     resid = m_pAdapter->resourceIdr.GetId();
+     m_pAdapter->ctrlQueue.CreateResource(resid, format, pModeInfo->VisScreenWidth, pModeInfo->VisScreenHeight);
+-    obj = new (NonPagedPoolNx) VioGpuObj();
+-    if (!obj)
++    newObj = new (NonPagedPoolNx) VioGpuObj();
++    if (!newObj)
+     {
+         DbgPrint(TRACE_LEVEL_FATAL, ("<--- %s Failed to allocate frame buffer object\n", __FUNCTION__));
+         m_pAdapter->ctrlQueue.DestroyResource(resid, NotifyResourceDestroyed, &m_pAdapter->resourceIdr);
+-        return;
++        return FALSE;
+     }
+-    if (!obj->Init(size, &m_pAdapter->frameSegment))
++    if (!newObj->Init(size, &m_pAdapter->frameSegment))
+     {
+         DbgPrint(TRACE_LEVEL_FATAL, ("<--- %s Failed to init obj size = %d\n", __FUNCTION__, size));
+-        delete obj;
++        delete newObj;
+         // The resource already exists on the host and nothing else frees one
+         // the mode set never adopted; every mode too large for the frame
+         // segment comes through here.
+         m_pAdapter->ctrlQueue.DestroyResource(resid, NotifyResourceDestroyed, &m_pAdapter->resourceIdr);
+-        return;
++        return FALSE;
+     }
+ 
+-    GpuObjectAttach(resid, obj);
+-    // long* pvAddr = (long*)m_FrameSegment.GetVirtualAddress();
+-    // for (int i = 0; i < 0x8000 / 4; i += 1) {
+-    //     pvAddr[i] = 0x00ff8800;
+-    // };
+-    resid = 1;
++    if (!GpuObjectAttach(resid, newObj))
++    {
++        DbgPrint(TRACE_LEVEL_FATAL, ("<--- %s GpuObjectAttach failed for resid=%u\n", __FUNCTION__, resid));
++        delete newObj;
++        m_pAdapter->ctrlQueue.DestroyResource(resid, NotifyResourceDestroyed, &m_pAdapter->resourceIdr);
++        return FALSE;
++    }
+ 
+-    m_pFrameBuf = obj;
+-    pCurrentMode->FrameBuffer.Ptr = obj->GetVirtualAddress();
++    // Swap in the new framebuffer only after allocation & backing attach succeed,
++    // so a failed modeset keeps the previous active framebuffer intact.
++    oldObj = m_pFrameBuf;
++    m_pFrameBuf = newObj;
++    pCurrentMode->FrameBuffer.Ptr = newObj->GetVirtualAddress();
+     pCurrentMode->Flags.FrameBufferIsActive = TRUE;
++
++    if (oldObj != NULL)
++    {
++        UINT oldResid = (UINT)oldObj->GetId();
++        m_pAdapter->ctrlQueue.DetachBacking(oldResid);
++        m_pAdapter->ctrlQueue.DestroyResource(oldResid, NotifyResourceDestroyed, &m_pAdapter->resourceIdr);
++        delete oldObj;
++    }
++
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
++    return TRUE;
+ }
+ 
+ void VioGpuVidPN::DestroyFrameBufferObj(BOOLEAN bReset)
+@@ -986,7 +1134,11 @@
+         ents[i].padding = 0;
+     }
+ 
+-    m_pAdapter->ctrlQueue.AttachBacking(res_id, ents, sgl->NumberOfElements);
++    if (!m_pAdapter->ctrlQueue.AttachBacking(res_id, ents, sgl->NumberOfElements))
++    {
++        DbgPrint(TRACE_LEVEL_FATAL, ("<--- %s AttachBacking failed for res_id=%u\n", __FUNCTION__, res_id));
++        return FALSE;
++    }
+     obj->SetId(res_id);
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
+     return TRUE;
+@@ -996,8 +1148,19 @@
+ {
+     PAGED_CODE();
+ 
+-    resolution->XResolution = (USHORT)m_ModeInfo[m_CustomModeIndex].VisScreenWidth;
+-    resolution->YResolution = (USHORT)m_ModeInfo[m_CustomModeIndex].VisScreenHeight;
++    if (resolution == NULL)
++    {
++        return STATUS_INVALID_PARAMETER;
++    }
++
++    USHORT xres = 0;
++    USHORT yres = 0;
++    if (!GetCustomDisplayMode(&xres, &yres, NULL))
++    {
++        return STATUS_DEVICE_NOT_READY;
++    }
++    resolution->XResolution = xres;
++    resolution->YResolution = yres;
+ 
+     return STATUS_SUCCESS;
+ }
+@@ -1139,10 +1302,19 @@
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
+     UNREFERENCED_PARAMETER(SourceId);
+ 
++    if (m_ModeInfo == NULL || m_ModeCount == 0)
++    {
++        return STATUS_DEVICE_NOT_READY;
++    }
++
+     for (ULONG idx = 0; idx < GetModeCount(); ++idx)
+     {
++        VIDEO_MODE_INFORMATION modeCopy = {};
++        ExAcquireFastMutex(&m_ModeLock);
++        modeCopy = m_ModeInfo[idx];
++        ExReleaseFastMutex(&m_ModeLock);
+         D3DKMDT_VIDPN_SOURCE_MODE *pVidPnSourceModeInfo = NULL;
+-        PVIDEO_MODE_INFORMATION pModeInfo = &m_ModeInfo[idx];
++        PVIDEO_MODE_INFORMATION pModeInfo = &modeCopy;
+         NTSTATUS Status = pVidPnSourceModeSetInterface->pfnCreateNewModeInfo(hVidPnSourceModeSet,
+                                                                              &pVidPnSourceModeInfo);
+         if (!NT_SUCCESS(Status))
+@@ -1267,7 +1439,9 @@
+     return STATUS_SUCCESS;
+ }
+ 
+-VOID VioGpuVidPN::BuildVideoSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *pVideoSignalInfo, PVIDEO_MODE_INFORMATION pModeInfo)
++VOID VioGpuVidPN::BuildVideoSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *pVideoSignalInfo,
++                                       PVIDEO_MODE_INFORMATION pModeInfo,
++                                       _In_opt_ CONST D3DDDI_RATIONAL *pOverrideRefresh)
+ {
+     PAGED_CODE();
+ 
+@@ -1277,9 +1451,13 @@
+     pVideoSignalInfo->ActiveSize = pVideoSignalInfo->TotalSize;
+ 
+     // Every mode runs at the host display's refresh rate (from the EDID's
+-    // preferred timing; 60 Hz when the host gave none). The raster has no
++    // preferred timing; 60 Hz when the host gave none) unless a caller-supplied
++    // custom mode requested a specific refresh rate. The raster has no
+     // blanking, so the line and pixel rates follow from the visible size.
+-    D3DDDI_RATIONAL rate = GetActiveRefreshRate();
++    D3DDDI_RATIONAL rate = (pOverrideRefresh != NULL && pOverrideRefresh->Numerator != 0 &&
++                            pOverrideRefresh->Denominator != 0)
++                               ? *pOverrideRefresh
++                               : GetActiveRefreshRate();
+     pVideoSignalInfo->VSyncFreq = rate;
+     pVideoSignalInfo->HSyncFreq.Numerator =
+         (UINT)(((ULONGLONG)rate.Numerator * pModeInfo->VisScreenHeight) / rate.Denominator);
+@@ -1325,9 +1503,40 @@
+         ModeCount = 1;
+     }
+ 
++    if (m_ModeInfo == NULL || m_ModeCount == 0)
++    {
++        return STATUS_DEVICE_NOT_READY;
++    }
++
+     for (UINT ModeIndex = 0; ModeIndex < ModeCount; ++ModeIndex)
+     {
+-        PVIDEO_MODE_INFORMATION pModeInfo = HavePinnedSource ? &PinnedMode : &m_ModeInfo[ModeIndex];
++        VIDEO_MODE_INFORMATION modeCopy = {};
++        D3DDDI_RATIONAL overrideRefresh = {0, 0};
++        PVIDEO_MODE_INFORMATION pModeInfo = &PinnedMode;
++        if (!HavePinnedSource)
++        {
++            ExAcquireFastMutex(&m_ModeLock);
++            modeCopy = m_ModeInfo[ModeIndex];
++            if (ModeIndex == m_CustomModeIndex && m_CustomRefresh.Numerator != 0 && m_CustomRefresh.Denominator != 0)
++            {
++                overrideRefresh = m_CustomRefresh;
++            }
++            ExReleaseFastMutex(&m_ModeLock);
++            pModeInfo = &modeCopy;
++        }
++        else
++        {
++            ExAcquireFastMutex(&m_ModeLock);
++            if ((m_CustomModeFromEscape || m_CurrentModeIndex == m_CustomModeIndex) &&
++                m_CustomRefresh.Numerator != 0 && m_CustomRefresh.Denominator != 0 &&
++                m_CustomModeIndex < m_ModeCount &&
++                m_ModeInfo[m_CustomModeIndex].VisScreenWidth == PinnedMode.VisScreenWidth &&
++                m_ModeInfo[m_CustomModeIndex].VisScreenHeight == PinnedMode.VisScreenHeight)
++            {
++                overrideRefresh = m_CustomRefresh;
++            }
++            ExReleaseFastMutex(&m_ModeLock);
++        }
+         pVidPnTargetModeInfo = NULL;
+         Status = pVidPnTargetModeSetInterface->pfnCreateNewModeInfo(hVidPnTargetModeSet, &pVidPnTargetModeInfo);
+         if (!NT_SUCCESS(Status))
+@@ -1338,7 +1547,9 @@
+                       LONG_PTR(hVidPnTargetModeSet)));
+             return Status;
+         }
+-        BuildVideoSignalInfo(&pVidPnTargetModeInfo->VideoSignalInfo, pModeInfo);
++        BuildVideoSignalInfo(&pVidPnTargetModeInfo->VideoSignalInfo,
++                             pModeInfo,
++                             overrideRefresh.Numerator ? &overrideRefresh : NULL);
+ 
+         pVidPnTargetModeInfo->Preference = D3DKMDT_MP_NOTPREFERRED; // TODO: another logic for prefferred mode. Maybe
+                                                                     // the pinned source mode
+@@ -1374,6 +1585,22 @@
+ 
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
+ 
++    if (m_ModeInfo == NULL || m_ModeCount == 0)
++    {
++        return STATUS_DEVICE_NOT_READY;
++    }
++
++    VIDEO_MODE_INFORMATION prefCopy = {};
++    D3DDDI_RATIONAL prefRefresh = {0, 0};
++    ExAcquireFastMutex(&m_ModeLock);
++    USHORT curIdx = (m_CurrentModeIndex < m_ModeCount) ? m_CurrentModeIndex : 0;
++    prefCopy = m_ModeInfo[curIdx];
++    if (curIdx == m_CustomModeIndex && m_CustomRefresh.Numerator != 0 && m_CustomRefresh.Denominator != 0)
++    {
++        prefRefresh = m_CustomRefresh;
++    }
++    ExReleaseFastMutex(&m_ModeLock);
++
+     Status = pRecommendMonitorModes->pMonitorSourceModeSetInterface->pfnCreateNewModeInfo(pRecommendMonitorModes->hMonitorSourceModeSet,
+                                                                                           &pMonitorSourceMode);
+     if (!NT_SUCCESS(Status))
+@@ -1385,9 +1612,11 @@
+         return Status;
+     }
+ 
+-    pVbeModeInfo = &m_ModeInfo[m_CurrentModeIndex];
++    pVbeModeInfo = &prefCopy;
+ 
+-    BuildVideoSignalInfo(&pMonitorSourceMode->VideoSignalInfo, pVbeModeInfo);
++    BuildVideoSignalInfo(&pMonitorSourceMode->VideoSignalInfo,
++                         pVbeModeInfo,
++                         prefRefresh.Numerator ? &prefRefresh : NULL);
+ 
+     pMonitorSourceMode->Origin = D3DKMDT_MCO_DRIVER;
+     pMonitorSourceMode->Preference = D3DKMDT_MP_PREFERRED;
+@@ -1434,7 +1663,16 @@
+ 
+     for (UINT Idx = 0; Idx < GetModeCount(); ++Idx)
+     {
+-        pVbeModeInfo = &m_ModeInfo[Idx];
++        VIDEO_MODE_INFORMATION modeCopy = {};
++        D3DDDI_RATIONAL overrideRefresh = {0, 0};
++        ExAcquireFastMutex(&m_ModeLock);
++        modeCopy = m_ModeInfo[Idx];
++        if (Idx == m_CustomModeIndex && m_CustomRefresh.Numerator != 0 && m_CustomRefresh.Denominator != 0)
++        {
++            overrideRefresh = m_CustomRefresh;
++        }
++        ExReleaseFastMutex(&m_ModeLock);
++        pVbeModeInfo = &modeCopy;
+ 
+         Status = pRecommendMonitorModes->pMonitorSourceModeSetInterface->pfnCreateNewModeInfo(pRecommendMonitorModes->hMonitorSourceModeSet,
+                                                                                               &pMonitorSourceMode);
+@@ -1453,7 +1691,9 @@
+                   pVbeModeInfo->VisScreenWidth,
+                   pVbeModeInfo->VisScreenHeight));
+ 
+-        BuildVideoSignalInfo(&pMonitorSourceMode->VideoSignalInfo, pVbeModeInfo);
++        BuildVideoSignalInfo(&pMonitorSourceMode->VideoSignalInfo,
++                             pVbeModeInfo,
++                             overrideRefresh.Numerator ? &overrideRefresh : NULL);
+ 
+         pMonitorSourceMode->Origin = D3DKMDT_MCO_DRIVER;
+         pMonitorSourceMode->Preference = D3DKMDT_MP_NOTPREFERRED;
+@@ -2540,7 +2780,21 @@
+ void VioGpuVidPN::SetCustomDisplay(_In_ USHORT xres, _In_ USHORT yres)
+ {
+     PAGED_CODE();
++    SetCustomDisplayMode(xres, yres, 0, FALSE);
++}
+ 
++BOOLEAN VioGpuVidPN::SetCustomDisplayMode(_In_ USHORT xres,
++                                          _In_ USHORT yres,
++                                          _In_ ULONG refreshMHz,
++                                          _In_ BOOLEAN fromEscape)
++{
++    PAGED_CODE();
++
++    if (m_ModeInfo == NULL || m_ModeCount == 0)
++    {
++        return FALSE;
++    }
++
+     VIOGPU_DISP_MODE tmpModeInfo = {0};
+ 
+     if (xres < MIN_WIDTH_SIZE || yres < MIN_HEIGHT_SIZE)
+@@ -2551,22 +2805,127 @@
+     tmpModeInfo.XResolution = m_pAdapter->IsFlexResolution() ? xres : max(MIN_WIDTH_SIZE, xres);
+     tmpModeInfo.YResolution = m_pAdapter->IsFlexResolution() ? yres : max(MIN_HEIGHT_SIZE, yres);
+ 
+-    m_CustomModeIndex = (USHORT)(m_ModeCount - 1);
+-
+-    DbgPrint(TRACE_LEVEL_FATAL,
+-             ("%s - %d (%dx%d)\n", __FUNCTION__, m_CustomModeIndex, tmpModeInfo.XResolution, tmpModeInfo.YResolution));
++    D3DDDI_RATIONAL newRefresh = {0, 0};
++    if (refreshMHz >= 24000 && refreshMHz <= 240000)
++    {
++        // Keep exact fractional rates (e.g. 29970 -> 29970/1000, 47952 -> 47952/1000);
++        // only reduce exact integer Hz.
++        if ((refreshMHz % 1000u) == 0u)
++        {
++            newRefresh.Numerator = refreshMHz / 1000u;
++            newRefresh.Denominator = 1u;
++        }
++        else
++        {
++            newRefresh.Numerator = refreshMHz;
++            newRefresh.Denominator = 1000u;
++        }
++    }
+ 
++    ExAcquireFastMutex(&m_ModeLock);
++    USHORT customIdx = (USHORT)(m_ModeCount - 1);
++    BOOLEAN sameSize = (m_ModeInfo[customIdx].VisScreenWidth == tmpModeInfo.XResolution &&
++                        m_ModeInfo[customIdx].VisScreenHeight == tmpModeInfo.YResolution);
++    m_CustomModeIndex = customIdx;
+     SetVideoModeInfo(m_CustomModeIndex, &tmpModeInfo);
++    if (fromEscape)
++    {
++        m_CustomRefresh = newRefresh;
++        m_LastEscapeCustomW = tmpModeInfo.XResolution;
++        m_LastEscapeCustomH = tmpModeInfo.YResolution;
++        InterlockedExchange(&m_CustomModeFromEscape, TRUE);
++    }
++    else if (!sameSize)
++    {
++        // A host-initiated resize supersedes any earlier escape custom mode.
++        m_CustomRefresh.Numerator = 0;
++        m_CustomRefresh.Denominator = 0;
++        m_LastEscapeCustomW = 0;
++        m_LastEscapeCustomH = 0;
++        InterlockedExchange(&m_CustomModeFromEscape, FALSE);
++    }
++    ExReleaseFastMutex(&m_ModeLock);
++
++    DbgPrint(TRACE_LEVEL_FATAL,
++             ("%s - %d (%dx%d @ %u/%u, fromEsc=%d)\n",
++              __FUNCTION__,
++              customIdx,
++              tmpModeInfo.XResolution,
++              tmpModeInfo.YResolution,
++              newRefresh.Numerator,
++              newRefresh.Denominator,
++              fromEscape));
++    return TRUE;
++}
++
++BOOLEAN VioGpuVidPN::GetCustomDisplayMode(_Out_ USHORT *pXres,
++                                          _Out_ USHORT *pYres,
++                                          _Out_opt_ D3DDDI_RATIONAL *pRefresh)
++{
++    PAGED_CODE();
++
++    if (m_ModeInfo == NULL || m_ModeCount == 0 || pXres == NULL || pYres == NULL)
++    {
++        return FALSE;
++    }
++
++    ExAcquireFastMutex(&m_ModeLock);
++    *pXres = (USHORT)m_ModeInfo[m_CustomModeIndex].VisScreenWidth;
++    *pYres = (USHORT)m_ModeInfo[m_CustomModeIndex].VisScreenHeight;
++    if (pRefresh != NULL)
++    {
++        *pRefresh = (m_CustomRefresh.Numerator != 0 && m_CustomRefresh.Denominator != 0)
++                        ? m_CustomRefresh
++                        : GetActiveRefreshRate();
++    }
++    ExReleaseFastMutex(&m_ModeLock);
++    return TRUE;
+ }
+ 
++D3DDDI_RATIONAL VioGpuVidPN::GetCurrentRefreshRate(void)
++{
++    PAGED_CODE();
++
++    D3DDDI_RATIONAL rate = {0, 0};
++    ExAcquireFastMutex(&m_ModeLock);
++    if (m_CurrentModeIndex == m_CustomModeIndex &&
++        m_CustomRefresh.Numerator != 0 && m_CustomRefresh.Denominator != 0)
++    {
++        rate = m_CustomRefresh;
++    }
++    ExReleaseFastMutex(&m_ModeLock);
++    if (rate.Numerator != 0 && rate.Denominator != 0)
++    {
++        return rate;
++    }
++    return GetActiveRefreshRate();
++}
++
+ // dxgkrnl builds a monitor's source mode set from RecommendMonitorModes once,
+ // when the monitor arrives, and accepts no target mode outside it.  A host
+ // size that arrives later only reaches the custom slot, so add it to the set
+ // of the monitor that is already there.
+-void VioGpuVidPN::AddCustomMonitorMode(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId)
++NTSTATUS VioGpuVidPN::AddCustomMonitorMode(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId)
+ {
+     PAGED_CODE();
++
++    if (m_ModeInfo == NULL || m_ModeCount == 0)
++    {
++        return STATUS_DEVICE_NOT_READY;
++    }
+ 
++    VIDEO_MODE_INFORMATION modeCopy = {};
++    D3DDDI_RATIONAL refreshCopy = {0, 0};
++    ExAcquireFastMutex(&m_ModeLock);
++    modeCopy = m_ModeInfo[m_CustomModeIndex];
++    refreshCopy = m_CustomRefresh;
++    ExReleaseFastMutex(&m_ModeLock);
++
++    if (modeCopy.VisScreenWidth == 0 || modeCopy.VisScreenHeight == 0)
++    {
++        return STATUS_INVALID_PARAMETER;
++    }
++
+     CONST DXGK_MONITOR_INTERFACE *pMonitorInterface;
+     NTSTATUS Status = m_pDxgkInterface->DxgkCbQueryMonitorInterface(m_pDxgkInterface->DeviceHandle,
+                                                                     DXGK_MONITOR_INTERFACE_VERSION_V1,
+@@ -2574,7 +2933,7 @@
+     if (!NT_SUCCESS(Status))
+     {
+         DbgPrint(TRACE_LEVEL_ERROR, ("%s DxgkCbQueryMonitorInterface failed with Status = 0x%X\n", __FUNCTION__, Status));
+-        return;
++        return Status;
+     }
+ 
+     D3DKMDT_HMONITORSOURCEMODESET hMonitorSourceModeSet;
+@@ -2587,12 +2946,12 @@
+     {
+         // No monitor yet: RecommendMonitorModes will offer the slot when it arrives.
+         DbgPrint(TRACE_LEVEL_WARNING, ("%s pfnAcquireMonitorSourceModeSet failed with Status = 0x%X\n", __FUNCTION__, Status));
+-        return;
++        return STATUS_SUCCESS;
+     }
+ 
+-    PVIDEO_MODE_INFORMATION pModeInfo = &m_ModeInfo[m_CustomModeIndex];
++    PVIDEO_MODE_INFORMATION pModeInfo = &modeCopy;
+     D3DKMDT_VIDEO_SIGNAL_INFO desiredSignal = {};
+-    BuildVideoSignalInfo(&desiredSignal, pModeInfo);
++    BuildVideoSignalInfo(&desiredSignal, pModeInfo, refreshCopy.Numerator ? &refreshCopy : NULL);
+ 
+     // Deduplicate: skip adding if the monitor source mode set already contains
+     // a mode matching the requested active size and VSync frequency.
+@@ -2629,7 +2988,7 @@
+                   pModeInfo->VisScreenWidth,
+                   pModeInfo->VisScreenHeight));
+         pMonitorInterface->pfnReleaseMonitorSourceModeSet(m_pDxgkInterface->DeviceHandle, hMonitorSourceModeSet);
+-        return;
++        return STATUS_SUCCESS;
+     }
+ 
+     D3DKMDT_MONITOR_SOURCE_MODE *pMonitorSourceMode = NULL;
+@@ -2652,12 +3011,17 @@
+                                                                                      pMonitorSourceMode);
+             UNREFERENCED_PARAMETER(TempStatus);
+             NT_ASSERT(NT_SUCCESS(TempStatus));
++            if (Status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET)
++            {
++                Status = STATUS_SUCCESS;
++            }
+         }
+     }
+     DbgPrint(TRACE_LEVEL_FATAL,
+              ("%s %dx%d Status = 0x%X\n", __FUNCTION__, pModeInfo->VisScreenWidth, pModeInfo->VisScreenHeight, Status));
+ 
+     pMonitorInterface->pfnReleaseMonitorSourceModeSet(m_pDxgkInterface->DeviceHandle, hMonitorSourceModeSet);
++    return Status;
+ }
+ 
+ PAGED_CODE_SEG_END
+--- a/viogpu3d/viogpu_adapter.h
++++ b/viogpu3d/viogpu_adapter.h
+@@ -210,6 +210,7 @@
+     NTSTATUS QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo);
+     template <typename DESC> void FillShmemSegment(DESC *pDesc);
+     NTSTATUS Escape(_In_ CONST DXGKARG_ESCAPE *pEscape);
++    BOOLEAN TryHandleVm3dEscape(_In_ CONST DXGKARG_ESCAPE *pEscape, _Out_ NTSTATUS *pStatus);
+     NTSTATUS QueryInterface(_In_ CONST PQUERY_INTERFACE QueryInterface);
+     NTSTATUS StopDeviceAndReleasePostDisplayOwnership(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+                                                       _Out_ DXGK_DISPLAY_INFORMATION *pDisplayInfo);
+@@ -862,7 +863,7 @@
+     void static ThreadWork(_In_ PVOID Context);
+     void ThreadWorkRoutine(void);
+ 
+-    void ConfigChanged(void);
++    BOOLEAN ConfigChanged(void);
+ 
+     VOID CreateResolutionEvent(VOID);
+     VOID NotifyResolutionEvent(VOID);
+--- a/viogpu3d/viogpu_adapter.cpp
++++ b/viogpu3d/viogpu_adapter.cpp
+@@ -1438,7 +1438,319 @@
+ 
+ // Defined in the non-paged section below; runs at DISPATCH from the completion DPC.
+ static void PresentFenceCb(void *ctx, void *unused1, void *unused2);
++
++// VMware SVGA WDDM D3DKMTEscape protocol compatibility (verified from VMware Tools
++// 13.1.10 / vm3ddevapi64-debug.dll).  All commands carry an 8-byte header
++// { ULONG cmd; ULONG payloadSize; } with PrivateDriverDataSize == 8 + payloadSize.
++// None of these command IDs collide with VIOGPU_ESCAPE (which uses USHORT Type
++// 0x000..0x004, 0x100..0x103, 0x200, 0x300, 0x400..0x403 with non-zero DataLength
++// and PrivateDriverDataSize >= sizeof(VIOGPU_ESCAPE) == 124).
++#define VM3D_ESCAPE_SET_DISPLAY_TOPOLOGY 0x02u
++#define VM3D_ESCAPE_ADD_CUSTOM_MODES     0x06u
++#define VM3D_ESCAPE_CHECK_KMD_TOPOLOGY   0x14u
++#define VM3D_ESCAPE_NOTIFY_KMD_TOPO      0x17u
++#define VM3D_ESCAPE_VALIDATE_TOPOLOGY2   0x18u
++#define VM3D_ESCAPE_QUERY_KMD_TOPO       0x1Fu
++#define VM3D_ESCAPE_CHANGE_TOPO_TR_NOTIF 0x20u
++#define VM3D_ESCAPE_TOPO_ACK_21          0x21u
++#define VM3D_ESCAPE_TOPO_ACK_24          0x24u
++#define VM3D_MAX_DISPLAYS                8u
++#define VM3D_MAX_CUSTOM_WIDTH            7680u
++#define VM3D_MAX_CUSTOM_HEIGHT           4320u
++
++#pragma pack(push, 1)
++typedef struct _VM3D_ESCAPE_HDR
++{
++    ULONG cmd;
++    ULONG payloadSize;
++} VM3D_ESCAPE_HDR, *PVM3D_ESCAPE_HDR;
++
++typedef struct _VM3D_CUSTOM_MODE_ENTRY
++{
++    ULONG screenId;
++    ULONG width;
++    ULONG height;
++    ULONG refreshMHz;
++    ULONG bpp;
++} VM3D_CUSTOM_MODE_ENTRY, *PVM3D_CUSTOM_MODE_ENTRY;
++
++typedef struct _VM3D_VALIDATE_TOPO2_REQ
++{
++    VM3D_ESCAPE_HDR hdr;     // cmd=0x18, payloadSize=0x160
++    UCHAR body[0x158];       // +0x08..+0x15F (numDisplays at +0x3C, 8x36B entries at +0x40)
++    ULONG result;            // +0x160 out: 1=valid, 2=failed, 3=bad numDisplays, 4=mem limit, 5=bad size
++    UCHAR locked;            // +0x164 out: 0=unlocked
++    UCHAR pad[3];
++} VM3D_VALIDATE_TOPO2_REQ;
++#pragma pack(pop)
++C_ASSERT(sizeof(VM3D_ESCAPE_HDR) == 8);
++C_ASSERT(sizeof(VM3D_CUSTOM_MODE_ENTRY) == 20);
++C_ASSERT(sizeof(VM3D_VALIDATE_TOPO2_REQ) == 0x168);
++
++static VOID FillVm3dTopoRecord(_Out_writes_bytes_(0x13C) PUCHAR topo,
++                               ULONG width,
++                               ULONG height,
++                               ULONG refreshHz)
++{
++    // Verified from vm3ddevapi64-debug.dll (0x18000c3ac):
++    //   +0x18 numDisplays, entry[0] at +0x1C (stride 0x24):
++    //   +0x1C enabled(1B), +0x20 screenId, +0x24 flags,
++    //   +0x28 width, +0x2C height, +0x30 x, +0x34 y, +0x38 bpp, +0x3C refreshHz
++    RtlZeroMemory(topo, 0x13C);
++    *(ULONG *)(topo + 0x18) = 1u;
++    *(UCHAR *)(topo + 0x1C) = 1u;
++    *(ULONG *)(topo + 0x20) = 0u;
++    *(ULONG *)(topo + 0x24) = 1u;
++    *(ULONG *)(topo + 0x28) = width;
++    *(ULONG *)(topo + 0x2C) = height;
++    *(ULONG *)(topo + 0x30) = 0u;
++    *(ULONG *)(topo + 0x34) = 0u;
++    *(ULONG *)(topo + 0x38) = 32u;
++    *(ULONG *)(topo + 0x3C) = refreshHz;
++}
++
++BOOLEAN VioGpuAdapter::TryHandleVm3dEscape(_In_ CONST DXGKARG_ESCAPE *pEscape, _Out_ NTSTATUS *pStatus)
++{
++    PAGED_CODE();
++
++    *pStatus = STATUS_SUCCESS;
++    if (pEscape->pPrivateDriverData == NULL || pEscape->PrivateDriverDataSize < sizeof(VM3D_ESCAPE_HDR))
++    {
++        return FALSE;
++    }
++
++    const UINT totalSize = pEscape->PrivateDriverDataSize;
++    PVM3D_ESCAPE_HDR hdr = (PVM3D_ESCAPE_HDR)pEscape->pPrivateDriverData;
++    const ULONG cmd = hdr->cmd;
++    const ULONG payloadSize = hdr->payloadSize;
++
++    // Require exact framing and upper-16-bit zero (VIOGPU_ESCAPE packs DataLength in +2).
++    if ((cmd & 0xFFFF0000u) != 0 || payloadSize > totalSize - sizeof(VM3D_ESCAPE_HDR) ||
++        totalSize != sizeof(VM3D_ESCAPE_HDR) + payloadSize)
++    {
++        return FALSE;
++    }
++
++    PUCHAR base = (PUCHAR)pEscape->pPrivateDriverData;
++
++    switch (cmd)
++    {
++        case VM3D_ESCAPE_ADD_CUSTOM_MODES:
++            {
++                if (payloadSize < sizeof(ULONG))
++                {
++                    *pStatus = STATUS_INVALID_BUFFER_SIZE;
++                    return TRUE;
++                }
++                const ULONG count = *(const ULONG *)(base + sizeof(VM3D_ESCAPE_HDR));
++                if (count == 0 || count > VM3D_MAX_DISPLAYS ||
++                    payloadSize != sizeof(ULONG) + count * sizeof(VM3D_CUSTOM_MODE_ENTRY))
++                {
++                    *pStatus = STATUS_INVALID_PARAMETER;
++                    return TRUE;
++                }
++
++                const VM3D_CUSTOM_MODE_ENTRY *entries =
++                    (const VM3D_CUSTOM_MODE_ENTRY *)(base + sizeof(VM3D_ESCAPE_HDR) + sizeof(ULONG));
++                const ULONGLONG fbLimit = (ULONGLONG)frameSegment.GetSize();
++                const ULONG minW = IsFlexResolution() ? 320u : (ULONG)MIN_WIDTH_SIZE;
++                const ULONG minH = IsFlexResolution() ? 200u : (ULONG)MIN_HEIGHT_SIZE;
++
++                // Pass 1: validate every entry before mutating driver state.
++                for (ULONG i = 0; i < count; ++i)
++                {
++                    const VM3D_CUSTOM_MODE_ENTRY &e = entries[i];
++                    if (e.screenId >= VM3D_MAX_DISPLAYS)
++                    {
++                        *pStatus = STATUS_INVALID_PARAMETER;
++                        return TRUE;
++                    }
++                    if (e.screenId >= MAX_CHILDREN)
++                    {
++                        continue;
++                    }
++                    if (e.width < minW || e.width > VM3D_MAX_CUSTOM_WIDTH ||
++                        e.height < minH || e.height > VM3D_MAX_CUSTOM_HEIGHT)
++                    {
++                        *pStatus = STATUS_INVALID_PARAMETER;
++                        return TRUE;
++                    }
++                    if (e.bpp != 0u && e.bpp != 8u && e.bpp != 16u && e.bpp != 32u)
++                    {
++                        *pStatus = STATUS_INVALID_PARAMETER;
++                        return TRUE;
++                    }
++                    if (e.refreshMHz != 0u && (e.refreshMHz < 24000u || e.refreshMHz > 240000u))
++                    {
++                        *pStatus = STATUS_INVALID_PARAMETER;
++                        return TRUE;
++                    }
++                    const ULONGLONG stride = (((ULONGLONG)e.width * 4ull) + 3ull) & ~3ull;
++                    if (fbLimit != 0 && stride * (ULONGLONG)e.height > fbLimit)
++                    {
++                        DbgPrint(TRACE_LEVEL_ERROR,
++                                 ("%s VM3D cmd=6 %ux%u (%llu B) exceeds frameSegment (%llu B)\n",
++                                  __FUNCTION__,
++                                  e.width,
++                                  e.height,
++                                  stride * (ULONGLONG)e.height,
++                                  fbLimit));
++                        *pStatus = STATUS_INSUFFICIENT_RESOURCES;
++                        return TRUE;
++                    }
++                }
++
++                // Pass 2: apply primary head custom mode(s).
++                BOOLEAN updatedPrimary = FALSE;
++                for (ULONG i = 0; i < count; ++i)
++                {
++                    const VM3D_CUSTOM_MODE_ENTRY &e = entries[i];
++                    if (e.screenId >= MAX_CHILDREN)
++                    {
++                        continue;
++                    }
++                    if (!vidpn.SetCustomDisplayMode((USHORT)e.width, (USHORT)e.height, e.refreshMHz, TRUE))
++                    {
++                        *pStatus = STATUS_DEVICE_NOT_READY;
++                        return TRUE;
++                    }
++                    updatedPrimary = TRUE;
++                }
++
++                if (updatedPrimary)
++                {
++                    // Push the new mode into the live monitor source mode set without
++                    // toggling child hotplug status (avoids black-screen flicker) and
++                    // without firing NotifyResolutionEvent (avoids fighting the caller's
++                    // D3DKMTInvalidateActiveVidPn + ChangeDisplaySettingsExW/SetDisplayConfig).
++                    NTSTATUS addStatus = vidpn.AddCustomMonitorMode(0);
++                    if (!NT_SUCCESS(addStatus))
++                    {
++                        vidpn.ClearCustomModeFromEscape();
++                    }
++                    *pStatus = addStatus;
++                    return TRUE;
++                }
++                *pStatus = STATUS_SUCCESS;
++                return TRUE;
++            }
++
++        case VM3D_ESCAPE_CHECK_KMD_TOPOLOGY:
++            {
++                if (payloadSize != 0xC4u)
++                {
++                    *pStatus = STATUS_INVALID_BUFFER_SIZE;
++                    return TRUE;
++                }
++                CURRENT_MODE cur = {};
++                vidpn.GetCurrentMode(0, &cur);
++                RtlZeroMemory(base + sizeof(VM3D_ESCAPE_HDR), payloadSize);
++                *(ULONG *)(base + 0x08) = 1u;
++                // Verified from vm3ddevapi64-debug.dll (0x180009b50 / 0x180009d2c):
++                // entry[0] at +0x10 (stride 24B) is { width, height, x, y, ... }.
++                *(ULONG *)(base + 0x10) = cur.DispInfo.Width;
++                *(ULONG *)(base + 0x14) = cur.DispInfo.Height;
++                *(ULONG *)(base + 0x18) = 0u;
++                *(ULONG *)(base + 0x1C) = 0u;
++                *pStatus = STATUS_SUCCESS;
++                return TRUE;
++            }
++
++        case VM3D_ESCAPE_VALIDATE_TOPOLOGY2:
++            {
++                if (payloadSize != 0x160u)
++                {
++                    *pStatus = STATUS_INVALID_BUFFER_SIZE;
++                    return TRUE;
++                }
++                VM3D_VALIDATE_TOPO2_REQ *req = (VM3D_VALIDATE_TOPO2_REQ *)base;
++                const ULONG numDisplays = *(const ULONG *)(base + 0x3C);
++                ULONG result = 1u; // verified: 1 = validated topology
++                if (numDisplays == 0u || numDisplays > MAX_CHILDREN)
++                {
++                    result = 3u; // bad number of displays
++                }
++                else
++                {
++                    const ULONGLONG fbLimit = (ULONGLONG)frameSegment.GetSize();
++                    const ULONG minW = IsFlexResolution() ? 320u : (ULONG)MIN_WIDTH_SIZE;
++                    const ULONG minH = IsFlexResolution() ? 200u : (ULONG)MIN_HEIGHT_SIZE;
++                    for (ULONG i = 0; i < numDisplays; ++i)
++                    {
++                        const ULONG entOff = 0x40u + i * 0x24u;
++                        const ULONG width = *(const ULONG *)(base + entOff + 0x0Cu);
++                        const ULONG height = *(const ULONG *)(base + entOff + 0x10u);
++                        const ULONGLONG stride = (((ULONGLONG)width * 4ull) + 3ull) & ~3ull;
++                        if (width < minW || width > VM3D_MAX_CUSTOM_WIDTH ||
++                            height < minH || height > VM3D_MAX_CUSTOM_HEIGHT)
++                        {
++                            result = 5u; // bad screen size
++                            break;
++                        }
++                        if (fbLimit != 0 && stride * (ULONGLONG)height > fbLimit)
++                        {
++                            result = 4u; // screen memory limits exceeded
++                            break;
++                        }
++                    }
++                }
++                req->result = result;
++                req->locked = 0u;
++                *pStatus = STATUS_SUCCESS;
++                return TRUE;
++            }
++
++        case VM3D_ESCAPE_QUERY_KMD_TOPO:
++            {
++                if (payloadSize != 0x278u)
++                {
++                    *pStatus = STATUS_INVALID_BUFFER_SIZE;
++                    return TRUE;
++                }
++                CURRENT_MODE cur = {};
++                vidpn.GetCurrentMode(0, &cur);
++                D3DDDI_RATIONAL rate = vidpn.GetCurrentRefreshRate();
++                ULONG hz = (rate.Denominator != 0)
++                               ? ((rate.Numerator + rate.Denominator / 2u) / rate.Denominator)
++                               : 60u;
++                RtlZeroMemory(base + sizeof(VM3D_ESCAPE_HDR), payloadSize);
++                // Populate both KMD topology snapshots (+0x08 and +0x144, 0x13C each)
++                // so rollback never sees zero active heads.
++                FillVm3dTopoRecord(base + 0x08, cur.DispInfo.Width, cur.DispInfo.Height, hz);
++                FillVm3dTopoRecord(base + 0x144, cur.DispInfo.Width, cur.DispInfo.Height, hz);
++                *pStatus = STATUS_SUCCESS;
++                return TRUE;
++            }
++
++        case VM3D_ESCAPE_SET_DISPLAY_TOPOLOGY:
++            *pStatus = (payloadSize == 0x124u) ? STATUS_SUCCESS : STATUS_INVALID_BUFFER_SIZE;
++            return TRUE;
++
++        case VM3D_ESCAPE_NOTIFY_KMD_TOPO:
++            *pStatus = (payloadSize == 0x158u) ? STATUS_SUCCESS : STATUS_INVALID_BUFFER_SIZE;
++            return TRUE;
++
++        case VM3D_ESCAPE_CHANGE_TOPO_TR_NOTIF:
++            if (payloadSize != 0x08u)
++            {
++                *pStatus = STATUS_INVALID_BUFFER_SIZE;
++                return TRUE;
++            }
++            // Verified from vm3ddevapi64-debug.dll (0x18000b911): checks byte at +0x0C != 0.
++            *(UCHAR *)(base + 0x0Cu) = 1u;
++            *pStatus = STATUS_SUCCESS;
++            return TRUE;
++
++        case VM3D_ESCAPE_TOPO_ACK_21:
++        case VM3D_ESCAPE_TOPO_ACK_24:
++            *pStatus = (payloadSize == 0x08u) ? STATUS_SUCCESS : STATUS_INVALID_BUFFER_SIZE;
++            return TRUE;
+ 
++        default:
++            return FALSE;
++    }
++}
++
+ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
+ {
+     PAGED_CODE();
+@@ -1446,9 +1758,15 @@
+     VIOGPU_ASSERT(pEscape != NULL);
+ 
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s Flags = %d\n", __FUNCTION__, pEscape->Flags.Value));
+-    PVIOGPU_ESCAPE pVioGpuEscape = (PVIOGPU_ESCAPE)pEscape->pPrivateDriverData;
+     NTSTATUS status = STATUS_SUCCESS;
+ 
++    if (TryHandleVm3dEscape(pEscape, &status))
++    {
++        return status;
++    }
++
++    PVIOGPU_ESCAPE pVioGpuEscape = (PVIOGPU_ESCAPE)pEscape->pPrivateDriverData;
++
+     // The guard must cover the whole VIOGPU_ESCAPE, not a pointer to one:
+     // every case below reads and several write union members that extend far
+     // past 8 bytes, and the per-case DataLength checks validate the caller's
+@@ -3501,20 +3819,53 @@
+ 
+     DbgPrint(TRACE_LEVEL_INFORMATION, ("%s framebuffer %p +0x%x\n", __FUNCTION__, fb_pa.QuadPart, fb_size));
+ 
+-    // FIXME
++    // Allocate enough NonPagedPoolNx for up to 5K (5120x2880x4 = 56.25 MiB)
++    // modesets when using virtual system-memory scanout, bounded by the
++    // ctrlQueue descriptor capacity for AttachBacking (1 cmd + 1 resp +
++    // ceil(ents / 4096) + 1 alignment slop; each 4KB ents page covers 1 MiB)
++    // and falling back cleanly on memory-constrained guests.
++    static const UINT kFbFallbackSizes[] = {
++        0x4000000u, // 64 MiB (5K 5120x2880x4; 67 SG descs, fits 256-entry 3D ctrlq)
++        0x3C00000u, // 60 MiB (5K 5120x2880x4; 63 SG descs, fits 64-entry 2D ctrlq)
++        0x2000000u, // 32 MiB (4K 3840x2160x4)
++        0x1000000u, // 16 MiB (QHD 2560x1440x4)
++        0x0800000u, //  8 MiB (1080p 1920x1080x4)
++    };
+ #if NTDDI_VERSION > NTDDI_WINBLUE
+     UINT req_size = 0x1000000;
+ #else
+     UINT req_size = 0x800000;
+ #endif
++    UINT qsz = ctrlQueue.GetQueueSize();
++    UINT maxEntPages = (qsz > 4u) ? (qsz - 3u) : 60u;
++    ULONGLONG maxFbByQueue = (ULONGLONG)maxEntPages * (PAGE_SIZE / sizeof(GPU_MEM_ENTRY)) * PAGE_SIZE;
+ 
+-    if (!IsUsePhysicalMemory() || fb_pa.QuadPart == 0 || fb_size < req_size)
++    BOOLEAN fbOk = FALSE;
++    if (IsUsePhysicalMemory() && fb_pa.QuadPart != 0 && fb_size >= req_size)
+     {
++        UINT physTry = (fb_size > maxFbByQueue) ? (UINT)maxFbByQueue : fb_size;
++        fbOk = frameSegment.Init(physTry, &fb_pa);
++    }
++    if (!fbOk)
++    {
+         fb_pa.QuadPart = 0LL;
+-        fb_size = max(req_size, fb_size);
++        fb_size = 0u;
++        for (ULONG i = 0; i < RTL_NUMBER_OF(kFbFallbackSizes); ++i)
++        {
++            if ((ULONGLONG)kFbFallbackSizes[i] > maxFbByQueue)
++            {
++                continue;
++            }
++            if (frameSegment.Init(kFbFallbackSizes[i], &fb_pa))
++            {
++                fb_size = kFbFallbackSizes[i];
++                fbOk = TRUE;
++                break;
++            }
++        }
+     }
+ 
+-    if (!frameSegment.Init(fb_size, &fb_pa))
++    if (!fbOk)
+     {
+         DbgPrint(TRACE_LEVEL_FATAL, ("%s failed to allocate FB memory segment\n", __FUNCTION__));
+         status = STATUS_INSUFFICIENT_RESOURCES;
+@@ -3757,28 +4108,57 @@
+             break;
+         }
+ 
+-        ConfigChanged();
+-        NotifyResolutionEvent();
++        if (ConfigChanged())
++        {
++            NotifyResolutionEvent();
++        }
+     }
+ }
+ 
+-void VioGpuAdapter::ConfigChanged(void)
++BOOLEAN VioGpuAdapter::ConfigChanged(void)
+ {
+     DbgPrint(TRACE_LEVEL_FATAL, ("<--> %s\n", __FUNCTION__));
++    BOOLEAN needNotify = FALSE;
+     UINT32 events_read, events_clear = 0;
+     virtio_get_config(&m_VioDev, FIELD_OFFSET(GPU_CONFIG, events_read), &events_read, sizeof(events_read));
+     if (events_read & VIRTIO_GPU_EVENT_DISPLAY)
+     {
++        USHORT prevW = 0, prevH = 0, newW = 0, newH = 0;
++        BOOLEAN wasEscapeCustom = vidpn.IsCustomModeFromEscape();
++        vidpn.GetCustomDisplayMode(&prevW, &prevH, NULL);
++
+         BOOLEAN refreshChanged = FALSE;
+         if (virtio_is_feature_enabled(m_u64HostFeatures, VIRTIO_GPU_F_EDID))
+         {
+             refreshChanged = vidpn.RefreshEdidTiming();
+         }
+         vidpn.GetDisplayInfo();
++        vidpn.GetCustomDisplayMode(&newW, &newH, NULL);
+         vidpn.AddCustomMonitorMode(0);
+         events_clear |= VIRTIO_GPU_EVENT_DISPLAY;
+         virtio_set_config(&m_VioDev, FIELD_OFFSET(GPU_CONFIG, events_clear), &events_clear, sizeof(events_clear));
+ 
++        // Probe per-scanout enable state before suppressing any escape echo so a
++        // real monitor disconnect (connected == FALSE) is never swallowed.
++        PGPU_VBUFFER vbuf = NULL;
++        BOOLEAN haveDisplayInfo = ctrlQueue.AskDisplayInfo(&vbuf);
++        if (haveDisplayInfo)
++        {
++            ULONG dispW = 0, dispH = 0;
++            BOOLEAN connected = ctrlQueue.GetDisplayInfo(vbuf, 0, &dispW, &dispH);
++            if (!connected)
++            {
++                vidpn.ClearCustomModeFromEscape();
++            }
++            else if (wasEscapeCustom && !refreshChanged && m_scanoutConnected[0] &&
++                     dispW == prevW && dispH == prevH && dispW != 0 && dispH != 0)
++            {
++                ctrlQueue.ReleaseBuffer(vbuf);
++                return FALSE;
++            }
++        }
++        needNotify = TRUE;
++
+         if (refreshChanged)
+         {
+             D3DDDI_RATIONAL rate = vidpn.GetActiveRefreshRate();
+@@ -3796,12 +4176,9 @@
+             KeDelayExecutionThread(KernelMode, FALSE, &delay);
+         }
+ 
+-        // Probe per-scanout enable state and emit child-status
+-        // transitions in both directions. With MAX_CHILDREN==1 this
+-        // only walks scanout 0, but the pattern survives a future
+-        // multi-monitor refactor.
+-        PGPU_VBUFFER vbuf = NULL;
+-        if (ctrlQueue.AskDisplayInfo(&vbuf))
++        // Emit child-status transitions in both directions using the display info
++        // snapshot fetched above.
++        if (haveDisplayInfo)
+         {
+             for (UINT i = 0; i < MAX_CHILDREN && i < m_u32NumScanouts; i++)
+             {
+@@ -3826,6 +4203,7 @@
+             vidpn.AddCustomMonitorMode(0);
+         }
+     }
++    return needNotify;
+ }
+ 
+ VOID VioGpuAdapter::PendingCreatePush(VioGpuAllocation *allocation)
