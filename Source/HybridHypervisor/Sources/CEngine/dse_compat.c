@@ -58,15 +58,23 @@ const uint8_t DSE_VIOGPU_TEST_CERT_SHA256[32] = {
     0x15, 0x95, 0x9A, 0x03, 0xB9, 0xDC, 0x47, 0x72,
 };
 
-// win2022-pkg/viogpu3d.sys whole-file SHA-256 (current VM3D-capable build in Source/drivers/viogpu3d, #111).
+// win2022-pkg/viogpu3d.sys whole-file SHA-256 (current VM3D-capable build in Source/drivers/viogpu3d, #114).
 const uint8_t DSE_VIOGPU_WIN2022_SYS_SHA256[32] = {
+    0xBE, 0xDF, 0x78, 0x8C, 0x8C, 0x92, 0x6D, 0xF2,
+    0xF0, 0x65, 0x19, 0x20, 0x9B, 0x8C, 0x93, 0xB0,
+    0x59, 0x29, 0xB8, 0xF3, 0xBD, 0x88, 0xFC, 0xA4,
+    0x0A, 0x26, 0xE6, 0x90, 0x9D, 0xD8, 0x3C, 0x54,
+};
+
+// Previous win2022-pkg/viogpu3d.sys whole-file SHA-256 (#111, retained for existing guest installs).
+static const uint8_t DSE_VIOGPU_WIN2022_SYS_PREV_SHA256[32] = {
     0xA7, 0x0F, 0x69, 0x28, 0x9A, 0x06, 0x0B, 0x87,
     0x6E, 0xFB, 0x2F, 0xB1, 0x15, 0xB4, 0x24, 0x41,
     0x33, 0x1E, 0x81, 0x06, 0xBA, 0x70, 0x2A, 0xFA,
     0x57, 0x83, 0x17, 0xB8, 0x30, 0x4F, 0x98, 0xAA,
 };
 
-// Previous win2022-pkg/viogpu3d.sys whole-file SHA-256 (retained for existing guest installs).
+// Earlier win2022-pkg/viogpu3d.sys whole-file SHA-256 (retained for existing guest installs).
 static const uint8_t DSE_VIOGPU_WIN2022_SYS_LEGACY_SHA256[32] = {
     0x42, 0x5D, 0xC5, 0x8E, 0xAB, 0x75, 0x26, 0xD8,
     0x66, 0x04, 0x24, 0x24, 0x6B, 0xBA, 0x8F, 0xF3,
@@ -298,6 +306,7 @@ static void seed_defaults_locked(void) {
     g_image_hash_count = 0;
     memcpy(g_cert_hashes[g_cert_hash_count++], DSE_VIOGPU_TEST_CERT_SHA256, 32);
     memcpy(g_image_hashes[g_image_hash_count++], DSE_VIOGPU_WIN2022_SYS_SHA256, 32);
+    memcpy(g_image_hashes[g_image_hash_count++], DSE_VIOGPU_WIN2022_SYS_PREV_SHA256, 32);
     memcpy(g_image_hashes[g_image_hash_count++], DSE_VIOGPU_WIN2022_SYS_LEGACY_SHA256, 32);
 }
 
