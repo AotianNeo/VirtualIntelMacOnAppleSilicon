@@ -127,8 +127,10 @@
             }
         }
         NSMenuItem *filter=[self.viewMenu addItemWithTitle:VIMLocalized(@"menu.scaling-filter", @"Scaling Filter") action:nil keyEquivalent:@""];filter.submenu=[NSMenu new];
-        for(NSString *value in @[@"nearest",@"linear"]) {
-            NSMenuItem *item=[self add:[value isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):VIMLocalized(@"ui.linear", @"Linear") action:@selector(changeDisplayScalingFilter:) key:@"" to:filter.submenu target:session];
+        for(NSString *value in @[@"nearest",@"linear",@"fsr1"]) {
+            NSString *title=[value isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):
+                ([value isEqual:@"fsr1"]?VIMLocalized(@"settings.fsr1", @"AMD FSR 1.0 (EASU + RCAS)"):VIMLocalized(@"ui.linear", @"Linear"));
+            NSMenuItem *item=[self add:title action:@selector(changeDisplayScalingFilter:) key:@"" to:filter.submenu target:session];
             item.representedObject=value;item.state=[session.displayScalingFilter isEqual:value]?NSControlStateValueOn:NSControlStateValueOff;
         }
         [self.viewMenu addItem:NSMenuItem.separatorItem];

@@ -2,6 +2,16 @@
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 NS_ASSUME_NONNULL_BEGIN
+typedef NS_ENUM(NSInteger, VIMMetalScalingFilter) {
+    VIMMetalScalingFilterLinear = 0,
+    VIMMetalScalingFilterNearest = 1,
+    VIMMetalScalingFilterFSR1 = 2,
+};
+static inline VIMMetalScalingFilter VIMScalingFilterFromString(NSString * _Nullable name) {
+    if ([name isEqual:@"nearest"]) return VIMMetalScalingFilterNearest;
+    if ([name isEqual:@"fsr1"]) return VIMMetalScalingFilterFSR1;
+    return VIMMetalScalingFilterLinear;
+}
 /// Shared PVG / IOSurface frame consumer. Caller retains frame ownership until completion.
 @interface VIMMetalView : NSView <NSDraggingDestination>
 @property(nonatomic, readonly, nullable) id<MTLDevice> device;
@@ -45,6 +55,14 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy, nullable) void (^relativeMouseModeObserver)(void);
 /// Compositor sampling only; no guest mode, pixel copy or extra render pass.
 @property(nonatomic) BOOL nearestNeighborScaling;
+/// Active presentation scaling filter (Linear, Nearest Neighbor, or AMD FSR 1.0).
+@property(nonatomic) VIMMetalScalingFilter scalingFilter;
+/// AMD FSR 1.0 RCAS sharpening strength in [0.0, 1.0] (default 0.50).
+@property(nonatomic) float fsrSharpness;
+/// When YES, allows ProMotion/VRR display link to ramp down to 24 Hz while idle.
+@property(nonatomic) BOOL adaptiveRefresh;
+/// When YES (default), Relative Mouse mode reads raw unaccelerated mouse deltas via GCMouse.
+@property(nonatomic) BOOL relativeMouseRawInput;
 @property(nonatomic,readonly) BOOL inputCaptured;
 @property(nonatomic) BOOL releaseWithControlOption;
 /// The boot's virtual ISO identity uses Apple's USB-to-ADB position swap.
