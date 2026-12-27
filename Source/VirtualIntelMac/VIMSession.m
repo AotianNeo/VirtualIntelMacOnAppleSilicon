@@ -2763,7 +2763,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // The VM preference, not a leftover research-shell variable, owns the
     // backend. Keep optional experimental modes and diagnostic polling off.
     for(NSString *key in environment.allKeys)
-        if([key hasPrefix:@"LC_HVDBT"]||[key hasPrefix:@"ENGINE_"]||
+        if(([key hasPrefix:@"LC_HVDBT"]&&![key isEqual:@"LC_HVDBT_VM3D_VSYNC_FIX"])||[key hasPrefix:@"ENGINE_"]||
            [key isEqual:@"VIM_HYBRID_WATCHDOG"])[environment removeObjectForKey:key];
     BOOL referenceTCG=NO;
     if(windowsGuest) {
@@ -2923,8 +2923,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         environment[@"VMVGA_PRESERVE_ON_RECREATE"]=@"1";
         environment[@"VMVGA_CLEAR_PRESERVE"]=@"1";
         environment[@"VMVGA_DYNAMIC_RES"]=self.dynamicResolutionEnabled?@"1":@"0";
-        environment[@"VMVGA_VSYNC_THREAD"]=@"FALSE";
-        environment[@"VMVGA_HOST_VSYNC_IRQ"]=@"1";
+        if(![environment[@"VMVGA_VSYNC_THREAD"] length])environment[@"VMVGA_VSYNC_THREAD"]=@"FALSE";
+        if(![environment[@"VMVGA_HOST_VSYNC_IRQ"] length])environment[@"VMVGA_HOST_VSYNC_IRQ"]=@"1";
         environment[@"VMVGA_D3D9_EXTRA_CAPS"]=@"1";
         if(![self.displayRefreshRate isEqual:@"auto"])
             environment[@"VMVGA_VSYNC_HZ"]=self.displayRefreshRate;
