@@ -683,3 +683,98 @@ typedef struct {
     uint16_t arm_word;
     uint16_t rip_off;
 } PcMap;
+
+// ---- Hyper-V Enlightenments shared block (OFF_MON_DATA + 0x81000, 16 KiB) ----
+// Shared across Monitor/monitor.c (EL1), CEngine/api_atomics.c, Engine.swift, and Tally.swift.
+#define HV_SHARED_OFF (OFF_MON_DATA + 0x81000ULL)
+#define HV_SHARED_SIZE 16384u
+#define HV_SHARED_MAGIC 0x4856454E4C494748ULL // "HVENLIGH"
+#define HV_SHARED_VERSION 1u
+
+#define HV_FEAT_VP_RUNTIME        (1u << 0)
+#define HV_FEAT_TIME_REF_COUNT    (1u << 1)
+#define HV_FEAT_SYNIC             (1u << 2)
+#define HV_FEAT_SYNTIMERS         (1u << 3)
+#define HV_FEAT_APIC_ACCESS       (1u << 4)
+#define HV_FEAT_HYPERCALL         (1u << 5)
+#define HV_FEAT_VP_INDEX          (1u << 6)
+#define HV_FEAT_REFERENCE_TSC     (1u << 9)
+#define HV_FEAT_ACCESS_FREQ_MSRS  (1u << 11)
+#define HV_FEAT_STIMER_DIRECT_EDX (1u << 19)
+
+typedef struct {
+    uint64_t apic_assist_msr;
+    uint64_t stat_msr_time_ref;
+    uint64_t stat_msr_ref_tsc_w;
+    uint64_t stat_msr_eoi;
+    uint64_t stat_msr_eoi_fast;
+    uint64_t stat_msr_tpr_r;
+    uint64_t stat_msr_tpr_w;
+    uint64_t stat_msr_icr_r;
+    uint64_t stat_msr_icr_w;
+    uint64_t stat_msr_apic_assist_w;
+    uint64_t stat_msr_vp_index;
+    uint64_t stat_msr_guest_os_id_w;
+    uint64_t stat_msr_hypercall_w;
+    uint64_t stat_hc_spinwait;
+    uint64_t stat_hc_flush_space;
+    uint64_t stat_hc_flush_list;
+    uint64_t stat_hc_flush_space_ex;
+    uint64_t stat_hc_flush_list_ex;
+    uint64_t stat_hc_flush_gva_reps;
+    uint64_t stat_hc_unknown;
+    uint64_t last_unknown_code;
+    uint64_t pending_apic_assist_val;
+    uint32_t pending_apic_assist;
+    uint32_t pad_u32;
+    uint64_t pad_u64;
+} HvCpuShared __attribute__((aligned(64)));
+
+typedef struct {
+    uint64_t handoff_cfg[4];
+    uint64_t handoff_cnt[4];
+    uint64_t handoff_pending_exp[4];
+    uint64_t adopt_cfg[4];
+    uint64_t adopt_cnt[4];
+    uint64_t adopt_pending_exp[4];
+    uint64_t synic_simp;
+    uint64_t synic_sint[16];
+    uint32_t handoff_mask;
+    uint32_t handoff_pending_mask;
+    uint32_t adopt_mask;
+    uint32_t adopt_pending_mask;
+    uint32_t synic_valid;
+    uint32_t pad_u32;
+} HvStimerHandoff __attribute__((aligned(64)));
+
+typedef struct {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t enabled;
+    uint32_t feat_eax;
+    uint32_t feat_edx;
+    uint32_t enlighten_eax;
+    uint32_t spinlock_attempts;
+    uint64_t guest_os_id;
+    uint64_t hypercall_msr;
+    uint64_t ref_tsc_msr;
+    uint32_t tsc_seq;
+    uint32_t fast_stimer_ctl; // bit 0: EL1 direct-mode/msg-mode STIMER enabled; bits 31:1: VM reset generation
+    HvCpuShared cpu[MAX_VCPUS];
+    // Partition-wide host->EL1 sync mailbox (host writes under gate.hvSyncLock; EL1 drains under mon_lock).
+    uint64_t part_sync_seq;
+    uint64_t part_sync_done_gen;
+    uint64_t part_sync_gen_os_id;
+    uint64_t part_sync_gen_hypercall;
+    uint64_t part_sync_gen_ref_tsc;
+    uint64_t pending_guest_os_id;
+    uint64_t pending_hypercall_msr;
+    uint64_t pending_ref_tsc_msr;
+    // Per-vCPU STIMER0..3 & SynIC handoff/adoption mailbox (keeps EngineCtx small).
+    HvStimerHandoff stimer_handoff[MAX_VCPUS];
+} HvSharedBlock;
+
+_Static_assert(sizeof(HvCpuShared) == 192, "HvCpuShared must be 192 bytes (3 cache lines) to match Swift");
+_Static_assert(__builtin_offsetof(HvSharedBlock, cpu) == 64, "HvSharedBlock.cpu offset must be 64 to match Swift");
+_Static_assert(sizeof(HvSharedBlock) <= HV_SHARED_SIZE, "HvSharedBlock must fit within 16 KiB reservation");
+_Static_assert(HV_SHARED_OFF + HV_SHARED_SIZE <= OFF_MON_CPU, "HvSharedBlock overlaps OFF_MON_CPU");

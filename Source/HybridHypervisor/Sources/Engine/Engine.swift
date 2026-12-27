@@ -77,6 +77,8 @@ final class CodeCacheGate: @unchecked Sendable {
     let vcpuRegistered = UnsafeMutablePointer<UInt8>.allocate(capacity: Int(kMaxVcpus))
     var lastBackendPath = ""
     var lastBackendCheckTicks: UInt64 = 0
+    /// Serializes host->EL1 Hyper-V partition MSR sync mailbox writes across vCPUs.
+    let hvSyncLock = NSLock()
 
     init() {
         vcpuHandles.initialize(repeating: 0, count: Int(kMaxVcpus))
@@ -578,7 +580,7 @@ public final class Engine {
         ctx.pointee.dr.7 = 0x400
     }
 
-    // ---- Hyper-V Enlightenments shared block at OFF_MON_DATA + 0x81000 ----
+    // ---- Hyper-V Enlightenments shared block at OFF_MON_DATA + 0x81000 (16 KiB) ----
     static let hvSharedOffset = Int(kOffMonData) + 0x81000
     static let hvSharedMagic: UInt64 = 0x4856_454E_4C49_4748 // "HVENLIGH"
     static let hvSharedVersion: UInt32 = 1
@@ -590,40 +592,28 @@ public final class Engine {
         if base.load(fromByteOffset: 0, as: UInt64.self) == Self.hvSharedMagic { return }
         guard let machine else { return }
         let iface = machine.cpuid(leaf: 0x4000_0001, subleaf: 0)
-        memset(base, 0, 4096)
         if iface.eax == 0x3123_7648 { // "Hv#1"
             let feat = machine.cpuid(leaf: 0x4000_0003, subleaf: 0)
             let enl = machine.cpuid(leaf: 0x4000_0004, subleaf: 0)
             let env = ProcessInfo.processInfo.environment
             let fastStimer = options.hybrid && env["LC_HVDBT_FAST_STIMER"] != "0" && env["LC_HVDBT_HC_HLT"] != "0"
-            base.storeBytes(of: Self.hvSharedVersion, toByteOffset: 0x08, as: UInt32.self)
-            base.storeBytes(of: feat.eax, toByteOffset: 0x10, as: UInt32.self)
-            base.storeBytes(of: feat.edx, toByteOffset: 0x14, as: UInt32.self)
-            base.storeBytes(of: enl.eax, toByteOffset: 0x18, as: UInt32.self)
-            base.storeBytes(of: enl.ebx, toByteOffset: 0x1C, as: UInt32.self)
-            base.storeBytes(of: UInt32(fastStimer ? 1 : 0), toByteOffset: 0x3C, as: UInt32.self)
-            base.storeBytes(of: UInt32(1), toByteOffset: 0x0C, as: UInt32.self)
-            base.storeBytes(of: Self.hvSharedMagic, toByteOffset: 0x00, as: UInt64.self)
+            engine_hv_init_block(priv, true, feat.eax, feat.edx, enl.eax, enl.ebx, fastStimer)
         } else {
-            base.storeBytes(of: Self.hvSharedVersion, toByteOffset: 0x08, as: UInt32.self)
-            base.storeBytes(of: UInt32(0), toByteOffset: 0x0C, as: UInt32.self)
-            base.storeBytes(of: Self.hvSharedMagic, toByteOffset: 0x00, as: UInt64.self)
+            engine_hv_init_block(priv, false, 0, 0, 0, 0, false)
         }
     }
 
     private func resetHyperVSharedState() {
-        let base = priv + Self.hvSharedOffset
-        guard base.load(fromByteOffset: 0, as: UInt64.self) == Self.hvSharedMagic else { return }
-        base.storeBytes(of: UInt64(0), toByteOffset: 0x20, as: UInt64.self) // guest_os_id
-        base.storeBytes(of: UInt64(0), toByteOffset: 0x28, as: UInt64.self) // hypercall_msr
-        base.storeBytes(of: UInt64(0), toByteOffset: 0x30, as: UInt64.self) // ref_tsc_msr
-        base.storeBytes(of: UInt32(0), toByteOffset: 0x38, as: UInt32.self) // tsc_seq
-        let prevCtl = base.load(fromByteOffset: 0x3C, as: UInt32.self)
-        let nextCtl = (((prevCtl >> 1) &+ 1) << 1) | (prevCtl & 1)
-        base.storeBytes(of: nextCtl, toByteOffset: 0x3C, as: UInt32.self) // bump reset_gen, preserve fast_stimer enable
-        for cpu in 0..<Int(MAX_VCPUS) {
-            base.storeBytes(of: UInt64(0), toByteOffset: Self.hvCpuBaseOffset + cpu * Self.hvCpuStride, as: UInt64.self)
-        }
+        gate.hvSyncLock.lock()
+        engine_hv_reset_state(priv)
+        gate.hvSyncLock.unlock()
+    }
+
+    func syncHyperVFromHost(_ state: EngineHyperVState, mask: UInt32) {
+        gate.hvSyncLock.lock()
+        var s = state
+        engine_hv_sync_from_host(priv, cpuIndex, &s, mask)
+        gate.hvSyncLock.unlock()
     }
 
     // ---- Running ----
@@ -1054,12 +1044,15 @@ public final class Engine {
             }
             if requestStop { return .exited(code: exitCode ?? 0) }
         case Int(HC_RDMSR):
-            let v = machine?.readMSR(UInt32(truncatingIfNeeded: c.pointee.req_a.0))
+            let msr = UInt32(truncatingIfNeeded: c.pointee.req_a.0)
+            tally?.rdmsr(msr)
+            let v = machine?.readMSR(msr)
             c.pointee.req_r.0 = v ?? 0
             c.pointee.req_r.1 = v == nil ? 1 : 0
         case Int(HC_WRMSR):
-            let ok =
-                machine?.writeMSR(UInt32(truncatingIfNeeded: c.pointee.req_a.0), value: c.pointee.req_a.1) ?? false
+            let msr = UInt32(truncatingIfNeeded: c.pointee.req_a.0)
+            tally?.wrmsr(msr)
+            let ok = machine?.writeMSR(msr, value: c.pointee.req_a.1) ?? false
             c.pointee.req_r.1 = ok ? 0 : 1
         case Int(HC_CPUID):
             let v =

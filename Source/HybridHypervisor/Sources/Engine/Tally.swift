@@ -28,6 +28,8 @@ public final class Tally: @unchecked Sendable {
     }
     private var coldByDirectory: [UInt64: SharedFrame] = [:], coldByTable: [UInt64: SharedFrame] = [:]
     private var ports: [UInt16: UInt64] = [:]
+    private var rdmsrs: [UInt32: UInt64] = [:]
+    private var wrmsrs: [UInt32: UInt64] = [:]
     private var boundaries: UInt64 = 0
     private var samples: [String] = []
     private var timeline: [String] = []
@@ -230,6 +232,18 @@ public final class Tally: @unchecked Sendable {
             String(format: "%8.1f ", seconds(mach_absolute_time() &- startTicks))
                 + "\(place) \(hex(rip)) cpl \(cpl) cr3 \(hex(cr3))")
         if samples.count > 64 { samples.removeFirst() }
+        lock.unlock()
+    }
+
+    func rdmsr(_ msr: UInt32) {
+        lock.lock()
+        rdmsrs[msr, default: 0] += 1
+        lock.unlock()
+    }
+
+    func wrmsr(_ msr: UInt32) {
+        lock.lock()
+        wrmsrs[msr, default: 0] += 1
         lock.unlock()
     }
 
@@ -692,6 +706,16 @@ public final class Tally: @unchecked Sendable {
             }
             if hvStat(19) != 0 {
                 o += "hv_hc_last_unknown_rcx \(hex(hvStat(20)))\n"
+            }
+        }
+
+        if !rdmsrs.isEmpty || !wrmsrs.isEmpty {
+            o += "\n== hostcall MSR accesses (count) ==\n"
+            for (msr, count) in rdmsrs.sorted(by: { $0.value > $1.value }).prefix(16) {
+                o += "rdmsr \(hex(UInt64(msr)))  \(count)\n"
+            }
+            for (msr, count) in wrmsrs.sorted(by: { $0.value > $1.value }).prefix(16) {
+                o += "wrmsr \(hex(UInt64(msr)))  \(count)\n"
             }
         }
 
