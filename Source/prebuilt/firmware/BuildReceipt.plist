@@ -6,12 +6,60 @@
 	<string>RELEASE</string>
 	<key>EDKRevision</key>
 	<string>2970e5699ba6267f3384ffab20f96647578aebc8</string>
+	<key>Freshness</key>
+	<dict>
+		<key>Component</key>
+		<string>firmware</string>
+		<key>Fingerprint</key>
+		<string>c107aaee60367317d80518be99a8684ddf62891334294df509a36bc1dcba7510</string>
+		<key>InputsSHA256</key>
+		<string>ec050c267fd5b14facaf5d0730edf63302a066f47eaf3762e0eedd18b935a6e3</string>
+		<key>Outputs</key>
+		<dict>
+			<key>OVMF_CODE.fd</key>
+			<dict>
+				<key>Executable</key>
+				<false/>
+				<key>SHA256</key>
+				<string>43ced54cb28cffa2cab987f0ff567ff00bd3342a987ac7a62f4135dada4710bd</string>
+			</dict>
+			<key>OVMF_VARS.fd</key>
+			<dict>
+				<key>Executable</key>
+				<false/>
+				<key>SHA256</key>
+				<string>5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e</string>
+			</dict>
+		</dict>
+		<key>Schema</key>
+		<integer>1</integer>
+		<key>Toolchain</key>
+		<dict>
+			<key>BuildEnvironmentSHA256</key>
+			<string>22f15f15abf5f41c07f1f68692a5baacfa18f4ceff69a765869dc3401a55ea7b</string>
+			<key>BuilderArchitecture</key>
+			<string>arm64</string>
+			<key>Clang</key>
+			<string>Apple clang version 21.0.0 (clang-2100.5.3.3)
+Target: arm64-apple-darwin27.2.0
+Thread model: posix</string>
+			<key>Python</key>
+			<string>3.15.3</string>
+			<key>SDK</key>
+			<string>27.3</string>
+			<key>SDKBuild</key>
+			<string>26C57</string>
+			<key>Xcode</key>
+			<string>Xcode 27.3
+Build version 27C47</string>
+		</dict>
+	</dict>
 	<key>GuestArchitecture</key>
 	<string>x86_64</string>
 	<key>Hashes</key>
 	<dict>
 		<key>OVMF_CODE.fd</key>
-		<string>ef8d11e9b6caed4b1cfc80fe405cb36092214898804dc241282711fc45b41e18</string>
+		<string>43ced54cb28cffa2cab987f0ff567ff00bd3342a987ac7a62f4135dada4710bd</string>
 		<key>OVMF_VARS.fd</key>
 		<string>5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e</string>
 	</dict>
@@ -19,6 +67,90 @@
 	<true/>
 	<key>S3MemoryBinGuard</key>
 	<true/>
+	<key>SecureBootEnable</key>
+	<true/>
+	<key>SmmRequire</key>
+	<false/>
+	<key>SourceReceipt</key>
+	<dict>
+		<key>ArchiveSHA256</key>
+		<string>1192c4d26a65789c2dfce9aa311c9a539763a2954e07aadd58344f8b649853f5</string>
+		<key>Dependencies</key>
+		<dict>
+			<key>BaseTools/Source/C/BrotliCompress/brotli</key>
+			<dict>
+				<key>Revision</key>
+				<string>e230f474b87134e8c6c85b630084c612057f253e</string>
+				<key>URL</key>
+				<string>https://github.com/google/brotli</string>
+			</dict>
+			<key>CryptoPkg/Library/MbedTlsLib/mbedtls</key>
+			<dict>
+				<key>Revision</key>
+				<string>0bebf8b8c7f07abe3571ded48a11aa907a1ffb20</string>
+				<key>URL</key>
+				<string>https://github.com/ARMmbed/mbedtls</string>
+			</dict>
+			<key>CryptoPkg/Library/OpensslLib/openssl</key>
+			<dict>
+				<key>Revision</key>
+				<string>8cf17aaeb4599f8af87fefd810b5b5fee90fe69e</string>
+				<key>URL</key>
+				<string>https://github.com/openssl/openssl</string>
+			</dict>
+			<key>MdeModulePkg/Library/BrotliCustomDecompressLib/brotli</key>
+			<dict>
+				<key>Revision</key>
+				<string>e230f474b87134e8c6c85b630084c612057f253e</string>
+				<key>URL</key>
+				<string>https://github.com/google/brotli</string>
+			</dict>
+			<key>MdeModulePkg/Universal/RegularExpressionDxe/oniguruma</key>
+			<dict>
+				<key>Revision</key>
+				<string>4ef89209a239c1aea328cf13c05a2807e5c146d1</string>
+				<key>URL</key>
+				<string>https://github.com/kkos/oniguruma</string>
+			</dict>
+			<key>MdePkg/Library/BaseFdtLib/libfdt</key>
+			<dict>
+				<key>Revision</key>
+				<string>cfff805481bdea27f900c32698171286542b8d3c</string>
+				<key>URL</key>
+				<string>https://github.com/devicetree-org/pylibfdt.git</string>
+			</dict>
+			<key>MdePkg/Library/MipiSysTLib/mipisyst</key>
+			<dict>
+				<key>Revision</key>
+				<string>370b5944c046bab043dd8b133727b2135af7747a</string>
+				<key>URL</key>
+				<string>https://github.com/MIPI-Alliance/public-mipi-sys-t.git</string>
+			</dict>
+			<key>SecurityPkg/DeviceSecurity/SpdmLib/libspdm</key>
+			<dict>
+				<key>Revision</key>
+				<string>f55cf6d48ec69b4ac60a63903e9c6a2cb0fd155d</string>
+				<key>URL</key>
+				<string>https://github.com/DMTF/libspdm.git</string>
+			</dict>
+			<key>TcgTpmPkg/Library/TpmLib/TPM</key>
+			<dict>
+				<key>Revision</key>
+				<string>bc29a21d44b01396223c152a4834e52318591770</string>
+				<key>URL</key>
+				<string>https://github.com/TrustedComputingGroup/TPM</string>
+			</dict>
+		</dict>
+		<key>OmittedNonBuildSymlinks</key>
+		<dict>
+			<key>EmulatorPkg/Unix/Host/X11IncludeHack</key>
+			<string>/opt/X11/include</string>
+		</dict>
+		<key>Revision</key>
+		<string>2970e5699ba6267f3384ffab20f96647578aebc8</string>
+		<key>URL</key>
+		<string>https://github.com/tianocore/edk2.git</string>
+	</dict>
 	<key>Tools</key>
 	<dict>
 		<key>acpica-unix2-20260408.tar.gz</key>
@@ -28,6 +160,8 @@
 		<key>nasm-3.02.tar.xz</key>
 		<string>87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d</string>
 	</dict>
+	<key>Tpm2Enable</key>
+	<true/>
 	<key>VerboseDiagnostics</key>
 	<false/>
 </dict>

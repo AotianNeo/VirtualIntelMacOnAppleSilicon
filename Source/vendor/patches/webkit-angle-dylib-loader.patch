@@ -1,0 +1,27 @@
+diff --git a/Source/ThirdParty/ANGLE/src/common/system_utils.cpp b/Source/ThirdParty/ANGLE/src/common/system_utils.cpp
+index 83beb4aff2e..bd814571f20 100644
+--- a/Source/ThirdParty/ANGLE/src/common/system_utils.cpp
++++ b/Source/ThirdParty/ANGLE/src/common/system_utils.cpp
+@@ -220,7 +220,21 @@ void *OpenSystemLibraryAndGetError(const char *libraryName,
+ {
+ #if defined(ANGLE_PLATFORM_MACOS)
+     std::string frameworkPath = std::string(libraryName) + ".framework/Versions/Current/" + std::string(libraryName);
+-    return OpenSystemLibraryWithExtensionAndGetError(frameworkPath.c_str(), SearchType::SystemDir, errorOut);
++    if (void *handle = OpenSystemLibraryWithExtensionAndGetError(frameworkPath.c_str(), SearchType::SystemDir, errorOut))
++    {
++        return handle;
++    }
++    std::string dylibName = std::string(libraryName);
++    std::string dotExtension = std::string(".") + GetSharedLibraryExtension();
++    if (dylibName.find(dotExtension) == std::string::npos)
++    {
++        if (dylibName.rfind("lib", 0) != 0)
++        {
++            dylibName = "lib" + dylibName;
++        }
++        dylibName += dotExtension;
++    }
++    return OpenSystemLibraryWithExtensionAndGetError(dylibName.c_str(), searchType, errorOut);
+ #elif defined(ANGLE_PLATFORM_IOS_FAMILY)
+     std::string frameworkPath = std::string(libraryName) + ".framework/" + std::string(libraryName);
+     return OpenSystemLibraryWithExtensionAndGetError(frameworkPath.c_str(), SearchType::SystemDir, errorOut);

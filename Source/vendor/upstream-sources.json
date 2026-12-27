@@ -1,0 +1,129 @@
+{
+  "webkit_angle": {
+    "url": "https://github.com/utmapp/WebKit.git",
+    "commit": "ed78ab6e1a37f4f11583a0bd038f22ec91f3ff10",
+    "branch": "main",
+    "sparse_paths": [
+      "Configurations",
+      "Source/ThirdParty/ANGLE",
+      "Tools/ccache"
+    ],
+    "patch": "Source/vendor/patches/webkit-angle-dylib-loader.patch"
+  },
+  "libepoxy": {
+    "url": "https://github.com/utmapp/libepoxy.git",
+    "commit": "15d904dcb1d5a8d626ffe11e8f3339499d6f7b09",
+    "branch": "macos-venus",
+    "patch": null
+  },
+  "dxmt": {
+    "url": "https://github.com/HongyuS/dxmt.git",
+    "commit": "2c2ebf19cd02d405d7bd72c88c76216425544155",
+    "branch": "neptune",
+    "patch": null
+  },
+  "d3dmetal_native": {
+    "url": "https://github.com/utmapp/d3dmetal-native.git",
+    "commit": "f799d73b73c3617b0dc400c06a8aafb325d351c8",
+    "branch": "main",
+    "patch": "Source/vendor/patches/d3dmetal-native-arm64-d3dm4.patch"
+  },
+  "virglrenderer": {
+    "url": "https://github.com/utmapp/virglrenderer.git",
+    "commit": "dd0652b13e589c4c124ea79123a3adcd85173f4f",
+    "branch": "macos-next",
+    "patch": "Source/vendor/patches/virglrenderer-metal-shared-shm.patch"
+  },
+  "viogpu_wddm": {
+    "url": "https://github.com/utmapp/viogpu-wddm.git",
+    "commit": "d25bb08c4a9cfb034f4db9ea9e2982a8be02e86b",
+    "branch": "neptune",
+    "patch": "Source/vendor/patches/viogpu-wddm-win7-wddm11.patch"
+  },
+  "mesa": {
+    "url": "https://github.com/utmapp/mesa.git",
+    "commit": "68b837cda82b83e4778f60dc40b471b0545ea9c3",
+    "branch": "neptune",
+    "patch": "Source/vendor/patches/mesa-triton-win7-ddi.patch"
+  },
+  "zydis": {
+    "url": "https://github.com/zyantific/zydis.git",
+    "commit": "a2278f1d254e492f6a6b39f6cb5d1f5d515659dc",
+    "branch": "v4.1.1",
+    "tag": "v4.1.1",
+    "patch": null
+  },
+  "libtpms": {
+    "url": "https://github.com/stefanberger/libtpms.git",
+    "commit": "e09759c53e2184f5a4865f21aa03ef7036e29bbb",
+    "branch": "v0.10.3",
+    "tag": "v0.10.3",
+    "patch": null
+  },
+  "swtpm": {
+    "url": "https://github.com/stefanberger/swtpm.git",
+    "commit": "32b5a0575991a73398de9749d63cafd847008af2",
+    "branch": "v0.10.2",
+    "tag": "v0.10.2",
+    "patch": null
+  },
+  "wine_tests": {
+    "url": "https://github.com/wine-mirror/wine.git",
+    "commit": "db11d0fe6a169c457e23d007e20404643d067aa8",
+    "branch": "wine-11.0",
+    "tag": "wine-11.0",
+    "sparse_paths": [
+      "include",
+      "dlls/winecrt0",
+      "dlls/d3d10_1/d3d10_1.spec",
+      "dlls/d3dcompiler_43/tests",
+      "dlls/d3d8/tests",
+      "dlls/d3d9/tests",
+      "dlls/d3d10core/tests",
+      "dlls/d3d10_1/tests",
+      "dlls/d3d11/tests",
+      "dlls/dxgi/tests"
+    ],
+    "patch": null
+  },
+  "kvm_guest_drivers": {
+    "url": "https://github.com/virtio-win/kvm-guest-drivers-windows.git",
+    "commit": "df5e16eb708f1424824d147de2f79a59490abaeb",
+    "branch": "master",
+    "sparse_paths": [
+      "VirtIO",
+      "viofs",
+      "build"
+    ],
+    "patch": "Source/vendor/patches/kvm-guest-drivers-viofs-win7.patch"
+  },
+  "kosmickrisp_sdk": {
+    "version": "1.4.370.0",
+    "url": "https://github.com/LunarG/KosmicKrisp.git",
+    "commit": "adad2398e9916187715a8e79e698ad8d1da69eb6",
+    "dylib": "libvulkan_kosmickrisp.dylib",
+    "sha256": "ea86832e87331e83d0f9b96a2cc1d65426e927906b46e437fea4ae02fb454631",
+    "license": "MIT",
+    "license_file": "Source/vendor/licenses/Mesa-LICENSE.txt"
+  },
+  "vulkan_headers": {
+    "url": "https://github.com/KhronosGroup/Vulkan-Headers.git",
+    "commit": "ca4ece43971296ea761ab4d80425b2bdc142db71",
+    "branch": "vulkan-sdk-1.4.370.0",
+    "tag": "vulkan-sdk-1.4.370.0",
+    "patch": null
+  },
+  "vulkan_loader": {
+    "url": "https://github.com/KhronosGroup/Vulkan-Loader.git",
+    "commit": "664d675319b3b59671709f9af46563ac65a51e6b",
+    "branch": "vulkan-sdk-1.4.370.0",
+    "tag": "vulkan-sdk-1.4.370.0",
+    "patch": null
+  },
+  "winfsp_msi": {
+    "url": "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi",
+    "version": "2.2.26323",
+    "filename": "winfsp-2.2.26323.msi",
+    "sha256": "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19"
+  }
+}

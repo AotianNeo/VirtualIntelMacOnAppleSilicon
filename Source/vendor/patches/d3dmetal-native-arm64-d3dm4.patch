@@ -1,0 +1,1267 @@
+diff --git a/include/native/windows/windows_base.h b/include/native/windows/windows_base.h
+index 5e11eef..d9916cb 100644
+--- a/include/native/windows/windows_base.h
++++ b/include/native/windows/windows_base.h
+@@ -219,8 +219,13 @@ typedef struct RGNDATA {
+  * arguments in %rcx/%rdx and every method saves xmm6-15 (MS callee-saved).
+  * All COM methods and D3D entry points must therefore be ms_abi. The GFXT
+  * host interface is plain SysV and unaffected. */
++#if defined(__x86_64__)
+ #define STDMETHODCALLTYPE __attribute__((ms_abi))
+ #define __stdcall __attribute__((ms_abi))
++#else
++#define STDMETHODCALLTYPE
++#define __stdcall
++#endif
+ 
+ #define CONST const
+ #define CONST_VTBL const
+@@ -307,7 +312,11 @@ typedef struct RGNDATA {
+ 
+ #define D3D11_ERROR_DEFERRED_CONTEXT_MAP_WITHOUT_INITIAL_DISCARD ((HRESULT)0x887C0004)
+ 
++#if defined(__x86_64__)
+ #define WINAPI __attribute__((ms_abi))
++#else
++#define WINAPI
++#endif
+ #define WINUSERAPI
+ 
+ #define RGB(r,g,b)          ((COLORREF)(((BYTE)(r)|((WORD)((BYTE)(g))<<8))|(((DWORD)(BYTE)(b))<<16)))
+diff --git a/meson.build b/meson.build
+index fc7ddbc..38643e1 100644
+--- a/meson.build
++++ b/meson.build
+@@ -11,9 +11,8 @@ project('d3dmetal-native', ['c', 'cpp', 'objcpp'],
+ if host_machine.system() != 'darwin'
+   error('d3dmetal-native targets macOS only')
+ endif
+-if host_machine.cpu_family() != 'x86_64'
+-  error('D3DMetal.framework is x86_64-only; configure with ' +
+-        '--cross-file build-macos-x86_64.txt')
++if host_machine.cpu_family() not in ['x86_64', 'aarch64']
++  error('d3dmetal-native targets x86_64 or aarch64 macOS only')
+ endif
+ 
+ add_project_arguments('-std=gnu++17', '-fno-objc-arc', language: 'objcpp')
+diff --git a/src/dmn_com_hooks.cpp b/src/dmn_com_hooks.cpp
+index a82904d..07447b1 100644
+--- a/src/dmn_com_hooks.cpp
++++ b/src/dmn_com_hooks.cpp
+@@ -254,7 +254,16 @@ HRESULT vend_pod_owned(Pod pod, HANDLE* out) {
+  * is validated by the evict-contract meson test against the vendored
+  * framework, not re-probed at runtime. */
+ 
+-enum EvictKind { EV_TEX, EV_BUF, EV_FENCE, EV_UNSHARED, EV_SPARSE };
++enum EvictKind { EV_TEX, EV_BUF, EV_FENCE, EV_UNSHARED, EV_SPARSE, EV_CTX_IB };
++
++/* Per-context index-buffer presence tracking (defense-in-depth for D3DMetal
++ * 4.0b4 SIGSEGV in EncodeDrawIndexedInstanced when DrawIndexed* runs without a
++ * valid bound index buffer). Keyed by ID3D11DeviceContext* identity; cleared on
++ * context creation, IASetIndexBuffer(NULL/invalid), ClearState,
++ * FinishCommandList(FALSE), ExecuteCommandList(FALSE), and context destruction. */
++std::mutex g_ctx_ib_mtx;
++std::unordered_set<void*> g_ctx_has_ib;
++std::unordered_set<void*> g_ctx_ib_watched;
+ 
+ /* {7D3A1F7B-9C44-4A6E-8F21-5D0E6B3CA942} — private-data slot for the sentinel. */
+ const GUID kDmnEvictGuid = {0x7d3a1f7b, 0x9c44, 0x4a6e,
+@@ -267,6 +276,7 @@ const char* evict_kind_name(int kind) {
+     case EV_FENCE: return "fence";
+     case EV_UNSHARED: return "unshareable";
+     case EV_SPARSE: return "sparse-reserved";
++    case EV_CTX_IB: return "context-ib";
+     default:       return "?";
+     }
+ }
+@@ -299,6 +309,13 @@ void evict_identity(void* id, int kind) {
+     case EV_SPARSE:
+         dmn_sparse_unregister(id);
+         break;
++    case EV_CTX_IB:
++        {
++            std::lock_guard<std::mutex> lk(g_ctx_ib_mtx);
++            g_ctx_has_ib.erase(id);
++            g_ctx_ib_watched.erase(id);
++        }
++        return;
+     }
+     close_owned_fd(id);
+     free_pod(id);
+@@ -708,6 +725,15 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CheckFeatureSupport(ID3D11Device*, D3D11_FE
+     UINT);
+ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateBlendState1(ID3D11Device1*,
+     const D3D11_BLEND_DESC1*, ID3D11BlendState1**);
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateShaderResourceView(ID3D11Device*,
++    ID3D11Resource*, const D3D11_SHADER_RESOURCE_VIEW_DESC*,
++    ID3D11ShaderResourceView**);
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateRenderTargetView(ID3D11Device*,
++    ID3D11Resource*, const D3D11_RENDER_TARGET_VIEW_DESC*,
++    ID3D11RenderTargetView**);
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDepthStencilView(ID3D11Device*,
++    ID3D11Resource*, const D3D11_DEPTH_STENCIL_VIEW_DESC*,
++    ID3D11DepthStencilView**);
+ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateShaderResourceView1(ID3D11Device3*,
+     ID3D11Resource*, const D3D11_SHADER_RESOURCE_VIEW_DESC1*,
+     ID3D11ShaderResourceView1**);
+@@ -720,6 +746,14 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView1(ID3D11Device3*,
+ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView(ID3D11Device*,
+     ID3D11Resource*, const D3D11_UNORDERED_ACCESS_VIEW_DESC*,
+     ID3D11UnorderedAccessView**);
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext(ID3D11Device*,
++    UINT, ID3D11DeviceContext**);
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext1(ID3D11Device1*,
++    UINT, ID3D11DeviceContext1**);
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext2(ID3D11Device2*,
++    UINT, ID3D11DeviceContext2**);
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext3(ID3D11Device3*,
++    UINT, ID3D11DeviceContext3**);
+ HRESULT STDMETHODCALLTYPE hook_d3d11_OpenSharedResource(ID3D11Device*, HANDLE, REFIID, void**);
+ HRESULT STDMETHODCALLTYPE hook_d3d11_OpenSharedResource1(ID3D11Device1*, HANDLE, REFIID, void**);
+ HRESULT STDMETHODCALLTYPE hook_d3d11_OpenSharedResourceByName(ID3D11Device1*, LPCWSTR, DWORD,
+@@ -729,6 +763,38 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateFence(ID3D11Device5*, UINT64, D3D11_F
+ HRESULT STDMETHODCALLTYPE hook_d3d11_OpenSharedFence(ID3D11Device5*, HANDLE, REFIID, void**);
+ HRESULT STDMETHODCALLTYPE hook_ctx_Signal(ID3D11DeviceContext4*, ID3D11Fence*, UINT64);
+ HRESULT STDMETHODCALLTYPE hook_ctx_Wait(ID3D11DeviceContext4*, ID3D11Fence*, UINT64);
++void STDMETHODCALLTYPE hook_ctx_IASetIndexBuffer(ID3D11DeviceContext*,
++    ID3D11Buffer*, DXGI_FORMAT, UINT);
++void STDMETHODCALLTYPE hook_ctx_ClearState(ID3D11DeviceContext*);
++HRESULT STDMETHODCALLTYPE hook_ctx_FinishCommandList(ID3D11DeviceContext*,
++    WINBOOL, ID3D11CommandList**);
++void STDMETHODCALLTYPE hook_ctx_ExecuteCommandList(ID3D11DeviceContext*,
++    ID3D11CommandList*, WINBOOL);
++void STDMETHODCALLTYPE hook_ctx_DrawIndexed(ID3D11DeviceContext*, UINT, UINT, INT);
++void STDMETHODCALLTYPE hook_ctx_DrawIndexedInstanced(ID3D11DeviceContext*,
++    UINT, UINT, UINT, INT, UINT);
++void STDMETHODCALLTYPE hook_ctx_DrawIndexedInstancedIndirect(ID3D11DeviceContext*,
++    ID3D11Buffer*, UINT);
++void STDMETHODCALLTYPE hook_ctx_DrawInstancedIndirect(ID3D11DeviceContext*,
++    ID3D11Buffer*, UINT);
++void STDMETHODCALLTYPE hook_ctx_DispatchIndirect(ID3D11DeviceContext*,
++    ID3D11Buffer*, UINT);
++void STDMETHODCALLTYPE hook_ctx_ClearRenderTargetView(ID3D11DeviceContext*,
++    ID3D11RenderTargetView*, const FLOAT[4]);
++void STDMETHODCALLTYPE hook_ctx_ClearDepthStencilView(ID3D11DeviceContext*,
++    ID3D11DepthStencilView*, UINT, FLOAT, UINT8);
++void STDMETHODCALLTYPE hook_ctx_ClearUnorderedAccessViewUint(ID3D11DeviceContext*,
++    ID3D11UnorderedAccessView*, const UINT[4]);
++void STDMETHODCALLTYPE hook_ctx_ClearUnorderedAccessViewFloat(ID3D11DeviceContext*,
++    ID3D11UnorderedAccessView*, const FLOAT[4]);
++void STDMETHODCALLTYPE hook_ctx_UpdateSubresource(ID3D11DeviceContext*,
++    ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT);
++void STDMETHODCALLTYPE hook_ctx_UpdateSubresource1(ID3D11DeviceContext1*,
++    ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT, UINT);
++void STDMETHODCALLTYPE hook_ctx_ResolveSubresource(ID3D11DeviceContext*,
++    ID3D11Resource*, UINT, ID3D11Resource*, UINT, DXGI_FORMAT);
++void STDMETHODCALLTYPE hook_ctx_CopyStructureCount(ID3D11DeviceContext*,
++    ID3D11Buffer*, UINT, ID3D11UnorderedAccessView*);
+ 
+ /* DXGI resource exports + keyed-mutex QI (patched per shared resource). */
+ HRESULT STDMETHODCALLTYPE hook_GetSharedHandle(IDXGIResource*, HANDLE*);
+@@ -873,10 +939,17 @@ DMN_HOOK_STATE(d3d11_CheckFeatureSupport);
+ DMN_HOOK_STATE(d3d11_CheckMultisampleQualityLevels);
+ DMN_HOOK_STATE(d3d11_CheckMultisampleQualityLevels1);
+ DMN_HOOK_STATE(d3d11_CreateBlendState1);
++DMN_HOOK_STATE(d3d11_CreateShaderResourceView);
++DMN_HOOK_STATE(d3d11_CreateRenderTargetView);
++DMN_HOOK_STATE(d3d11_CreateDepthStencilView);
+ DMN_HOOK_STATE(d3d11_CreateShaderResourceView1);
+ DMN_HOOK_STATE(d3d11_CreateRenderTargetView1);
+ DMN_HOOK_STATE(d3d11_CreateUnorderedAccessView1);
+ DMN_HOOK_STATE(d3d11_CreateUnorderedAccessView);
++DMN_HOOK_STATE(d3d11_CreateDeferredContext);
++DMN_HOOK_STATE(d3d11_CreateDeferredContext1);
++DMN_HOOK_STATE(d3d11_CreateDeferredContext2);
++DMN_HOOK_STATE(d3d11_CreateDeferredContext3);
+ DMN_HOOK_STATE(d3d11_OpenSharedResource);
+ DMN_HOOK_STATE(d3d11_OpenSharedResource1);
+ DMN_HOOK_STATE(d3d11_OpenSharedResourceByName);
+@@ -884,6 +957,23 @@ DMN_HOOK_STATE(d3d11_CreateFence);
+ DMN_HOOK_STATE(d3d11_OpenSharedFence);
+ DMN_HOOK_STATE(ctx_Signal);
+ DMN_HOOK_STATE(ctx_Wait);
++DMN_HOOK_STATE(ctx_IASetIndexBuffer);
++DMN_HOOK_STATE(ctx_ClearState);
++DMN_HOOK_STATE(ctx_FinishCommandList);
++DMN_HOOK_STATE(ctx_ExecuteCommandList);
++DMN_HOOK_STATE(ctx_DrawIndexed);
++DMN_HOOK_STATE(ctx_DrawIndexedInstanced);
++DMN_HOOK_STATE(ctx_DrawIndexedInstancedIndirect);
++DMN_HOOK_STATE(ctx_DrawInstancedIndirect);
++DMN_HOOK_STATE(ctx_DispatchIndirect);
++DMN_HOOK_STATE(ctx_ClearRenderTargetView);
++DMN_HOOK_STATE(ctx_ClearDepthStencilView);
++DMN_HOOK_STATE(ctx_ClearUnorderedAccessViewUint);
++DMN_HOOK_STATE(ctx_ClearUnorderedAccessViewFloat);
++DMN_HOOK_STATE(ctx_UpdateSubresource);
++DMN_HOOK_STATE(ctx_UpdateSubresource1);
++DMN_HOOK_STATE(ctx_ResolveSubresource);
++DMN_HOOK_STATE(ctx_CopyStructureCount);
+ DMN_HOOK_STATE(GetSharedHandle);
+ DMN_HOOK_STATE(res_CreateSharedHandle);
+ DMN_HOOK_STATE(res_QueryInterface);
+@@ -1094,6 +1184,7 @@ void record_texture_pod(IUnknown* tex, const dxn_shared_texture& pod,
+                         bool init_kmtx) {
+     void* id = dmn_com_identity(tex);
+     dxn_shared_texture rec = pod;
++    rec.meta.misc_flags &= ~DXN_MISC_LINEAR_EXPORT;
+     rec.fd = register_owned_fd(id, pod.fd);
+     {
+         std::lock_guard<std::mutex> lk(g_reg_mtx);
+@@ -1311,7 +1402,7 @@ HRESULT import_texture_d3d11(ID3D11Device* dev, const dxn_shared_texture* pod,
+                        ? pod->meta.bind_flags
+                        : (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+     td.CPUAccessFlags = pod->meta.cpu_access_flags;
+-    td.MiscFlags = pod->meta.misc_flags;
++    td.MiscFlags = pod->meta.misc_flags & ~DXN_MISC_LINEAR_EXPORT;
+ 
+     /* Initial data, pointing at the sentinel. Creating the texture with none
+      * leaves D3DMetal treating it as undefined, and the first render pass that
+@@ -1576,6 +1667,15 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateTexture2D(
+         return E_FAIL;
+     if (desc && !d3d11_format_ok(desc->Format))
+         return E_INVALIDARG;
++    /* Strip the vendor linear-export bit before forwarding to D3DMetal and
++     * before recording the public texture description (dxn_shared.h); all
++     * d3dmetal-native shared textures are already exported linear. */
++    D3D11_TEXTURE2D_DESC clean_desc;
++    if (desc && (desc->MiscFlags & DXN_MISC_LINEAR_EXPORT)) {
++        clean_desc = *desc;
++        clean_desc.MiscFlags &= ~DXN_MISC_LINEAR_EXPORT;
++        desc = &clean_desc;
++    }
+     /* is_armed: a consumer reconstruct is mid-flight; pass straight to the
+      * swizzle instead of re-detecting a producer create. */
+     if (!desc || dmn_share_is_armed() || !is_shared_misc(desc->MiscFlags))
+@@ -1612,6 +1712,12 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateTexture2D1(
+         return E_FAIL;
+     if (desc && !d3d11_format_ok(desc->Format))
+         return E_INVALIDARG;
++    D3D11_TEXTURE2D_DESC1 clean_desc;
++    if (desc && (desc->MiscFlags & DXN_MISC_LINEAR_EXPORT)) {
++        clean_desc = *desc;
++        clean_desc.MiscFlags &= ~DXN_MISC_LINEAR_EXPORT;
++        desc = &clean_desc;
++    }
+     if (!desc || dmn_share_is_armed() || !is_shared_misc(desc->MiscFlags))
+         return orig(This, desc, init, out);
+     if (!share_shape_ok(desc->MipLevels, desc->ArraySize, desc->SampleDesc.Count,
+@@ -1798,6 +1904,54 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateBlendState1(
+     return S_OK;
+ }
+ 
++/* == View creation crash guards ============================================
++ * D3DMetal 4.0b4 casts ID3D11Resource* to D3D11Texture* without null-checking
++ * in CreateRenderTargetView/CreateDepthStencilView (SIGSEGV at this+0x40 on an
++ * ID3D11Buffer or NULL resource) and dereferences NULL resources in SRV/UAV
++ * creates. Validate resource presence and dimension before forwarding. */
++
++static D3D11_RESOURCE_DIMENSION resource_dim(ID3D11Resource* res) {
++    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
++    if (res)
++        res->GetType(&dim);
++    return dim;
++}
++
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateShaderResourceView(
++        ID3D11Device* This, ID3D11Resource* res,
++        const D3D11_SHADER_RESOURCE_VIEW_DESC* desc,
++        ID3D11ShaderResourceView** out) {
++    if (!res)
++        return E_INVALIDARG;
++    auto orig = DMN_ORIG(d3d11_CreateShaderResourceView, This);
++    return orig ? orig(This, res, desc, out) : E_FAIL;
++}
++
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateRenderTargetView(
++        ID3D11Device* This, ID3D11Resource* res,
++        const D3D11_RENDER_TARGET_VIEW_DESC* desc,
++        ID3D11RenderTargetView** out) {
++    if (!res || resource_dim(res) == D3D11_RESOURCE_DIMENSION_BUFFER ||
++        (desc && desc->ViewDimension == D3D11_RTV_DIMENSION_BUFFER))
++        return E_INVALIDARG;
++    auto orig = DMN_ORIG(d3d11_CreateRenderTargetView, This);
++    return orig ? orig(This, res, desc, out) : E_FAIL;
++}
++
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDepthStencilView(
++        ID3D11Device* This, ID3D11Resource* res,
++        const D3D11_DEPTH_STENCIL_VIEW_DESC* desc,
++        ID3D11DepthStencilView** out) {
++    if (!res)
++        return E_INVALIDARG;
++    const D3D11_RESOURCE_DIMENSION dim = resource_dim(res);
++    if (dim == D3D11_RESOURCE_DIMENSION_BUFFER ||
++        dim == D3D11_RESOURCE_DIMENSION_TEXTURE3D)
++        return E_INVALIDARG;
++    auto orig = DMN_ORIG(d3d11_CreateDepthStencilView, This);
++    return orig ? orig(This, res, desc, out) : E_FAIL;
++}
++
+ /* == Create*View1 repair ===================================================
+  * D3DMetal answers E_NOTIMPL for the ID3D11Device3 view creates
+  * (CreateShaderResourceView1 / CreateRenderTargetView1 /
+@@ -1817,6 +1971,8 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateShaderResourceView1(
+         ID3D11Device3* This, ID3D11Resource* res,
+         const D3D11_SHADER_RESOURCE_VIEW_DESC1* desc1,
+         ID3D11ShaderResourceView1** out) {
++    if (!res)
++        return E_INVALIDARG;
+     auto orig = DMN_ORIG(d3d11_CreateShaderResourceView1, This);
+     if (!orig)
+         return E_FAIL;
+@@ -1853,6 +2009,9 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateRenderTargetView1(
+         ID3D11Device3* This, ID3D11Resource* res,
+         const D3D11_RENDER_TARGET_VIEW_DESC1* desc1,
+         ID3D11RenderTargetView1** out) {
++    if (!res || resource_dim(res) == D3D11_RESOURCE_DIMENSION_BUFFER ||
++        (desc1 && desc1->ViewDimension == D3D11_RTV_DIMENSION_BUFFER))
++        return E_INVALIDARG;
+     auto orig = DMN_ORIG(d3d11_CreateRenderTargetView1, This);
+     if (!orig)
+         return E_FAIL;
+@@ -1906,12 +2065,15 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView(
+         ID3D11Device* This, ID3D11Resource* res,
+         const D3D11_UNORDERED_ACCESS_VIEW_DESC* desc,
+         ID3D11UnorderedAccessView** out) {
++    if (!res || (desc && !d3d11_buffer_uav_ok(desc->ViewDimension, desc->Format,
++                                              desc->Buffer.Flags))) {
++        if (out)
++            *out = nullptr;
++        return E_INVALIDARG;
++    }
+     auto orig = DMN_ORIG(d3d11_CreateUnorderedAccessView, This);
+     if (!orig)
+         return E_FAIL;
+-    if (desc && !d3d11_buffer_uav_ok(desc->ViewDimension, desc->Format,
+-                                     desc->Buffer.Flags))
+-        return E_INVALIDARG;
+     return orig(This, res, desc, out);
+ }
+ 
+@@ -1919,12 +2081,15 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView1(
+         ID3D11Device3* This, ID3D11Resource* res,
+         const D3D11_UNORDERED_ACCESS_VIEW_DESC1* desc1,
+         ID3D11UnorderedAccessView1** out) {
++    if (!res || (desc1 && !d3d11_buffer_uav_ok(desc1->ViewDimension, desc1->Format,
++                                               desc1->Buffer.Flags))) {
++        if (out)
++            *out = nullptr;
++        return E_INVALIDARG;
++    }
+     auto orig = DMN_ORIG(d3d11_CreateUnorderedAccessView1, This);
+     if (!orig)
+         return E_FAIL;
+-    if (desc1 && !d3d11_buffer_uav_ok(desc1->ViewDimension, desc1->Format,
+-                                      desc1->Buffer.Flags))
+-        return E_INVALIDARG;
+     HRESULT hr = orig(This, res, desc1, out);
+     if (hr != E_NOTIMPL)
+         return hr;
+@@ -1954,6 +2119,254 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView1(
+     return hr;
+ }
+ 
++/* == D3D11 context safety & NULL-IB guards ================================= */
++static void ctx_ib_set(ID3D11DeviceContext* ctx, bool bound) {
++    bool need_watch = false;
++    {
++        std::lock_guard<std::mutex> lk(g_ctx_ib_mtx);
++        if (bound) {
++            g_ctx_has_ib.insert((void*)ctx);
++            need_watch = g_ctx_ib_watched.insert((void*)ctx).second;
++        } else {
++            g_ctx_has_ib.erase((void*)ctx);
++        }
++    }
++    if (need_watch)
++        attach_evict_sentinel(ctx, (void*)ctx, EV_CTX_IB);
++}
++
++static bool ctx_ib_bound(ID3D11DeviceContext* ctx) {
++    std::lock_guard<std::mutex> lk(g_ctx_ib_mtx);
++    return g_ctx_has_ib.count((void*)ctx) != 0;
++}
++
++static void patch_d3d11_context(ID3D11DeviceContext* ctx) {
++    if (!ctx)
++        return;
++    {
++        std::lock_guard<std::mutex> lk(g_ctx_ib_mtx);
++        g_ctx_has_ib.erase((void*)ctx);
++    }
++    DMN_PATCH(ctx, ID3D11DeviceContext, IASetIndexBuffer, ctx_IASetIndexBuffer);
++    DMN_PATCH(ctx, ID3D11DeviceContext, ClearState, ctx_ClearState);
++    DMN_PATCH(ctx, ID3D11DeviceContext, FinishCommandList, ctx_FinishCommandList);
++    DMN_PATCH(ctx, ID3D11DeviceContext, ExecuteCommandList, ctx_ExecuteCommandList);
++    DMN_PATCH(ctx, ID3D11DeviceContext, DrawIndexed, ctx_DrawIndexed);
++    DMN_PATCH(ctx, ID3D11DeviceContext, DrawIndexedInstanced, ctx_DrawIndexedInstanced);
++    DMN_PATCH(ctx, ID3D11DeviceContext, DrawIndexedInstancedIndirect, ctx_DrawIndexedInstancedIndirect);
++    DMN_PATCH(ctx, ID3D11DeviceContext, DrawInstancedIndirect, ctx_DrawInstancedIndirect);
++    DMN_PATCH(ctx, ID3D11DeviceContext, DispatchIndirect, ctx_DispatchIndirect);
++    DMN_PATCH(ctx, ID3D11DeviceContext, ClearRenderTargetView, ctx_ClearRenderTargetView);
++    DMN_PATCH(ctx, ID3D11DeviceContext, ClearDepthStencilView, ctx_ClearDepthStencilView);
++    DMN_PATCH(ctx, ID3D11DeviceContext, ClearUnorderedAccessViewUint, ctx_ClearUnorderedAccessViewUint);
++    DMN_PATCH(ctx, ID3D11DeviceContext, ClearUnorderedAccessViewFloat, ctx_ClearUnorderedAccessViewFloat);
++    DMN_PATCH(ctx, ID3D11DeviceContext, UpdateSubresource, ctx_UpdateSubresource);
++    DMN_PATCH(ctx, ID3D11DeviceContext, ResolveSubresource, ctx_ResolveSubresource);
++    DMN_PATCH(ctx, ID3D11DeviceContext, CopyStructureCount, ctx_CopyStructureCount);
++
++    ID3D11DeviceContext1* c1 = nullptr;
++    if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1),
++                                      reinterpret_cast<void**>(&c1))) && c1) {
++        DMN_PATCH(c1, ID3D11DeviceContext1, UpdateSubresource1, ctx_UpdateSubresource1);
++        c1->Release();
++    }
++}
++
++void STDMETHODCALLTYPE hook_ctx_IASetIndexBuffer(
++        ID3D11DeviceContext* This, ID3D11Buffer* buf, DXGI_FORMAT fmt, UINT offset) {
++    const bool valid_ib = (buf != nullptr &&
++                           (fmt == DXGI_FORMAT_R16_UINT || fmt == DXGI_FORMAT_R32_UINT));
++    ctx_ib_set(This, valid_ib);
++    if (auto orig = DMN_ORIG(ctx_IASetIndexBuffer, This))
++        orig(This, buf, fmt, offset);
++}
++
++void STDMETHODCALLTYPE hook_ctx_ClearState(ID3D11DeviceContext* This) {
++    ctx_ib_set(This, false);
++    if (auto orig = DMN_ORIG(ctx_ClearState, This))
++        orig(This);
++}
++
++HRESULT STDMETHODCALLTYPE hook_ctx_FinishCommandList(
++        ID3D11DeviceContext* This, WINBOOL restore, ID3D11CommandList** out) {
++    auto orig = DMN_ORIG(ctx_FinishCommandList, This);
++    if (!orig)
++        return E_FAIL;
++    HRESULT hr = orig(This, restore, out);
++    if (SUCCEEDED(hr) && !restore)
++        ctx_ib_set(This, false);
++    return hr;
++}
++
++void STDMETHODCALLTYPE hook_ctx_ExecuteCommandList(
++        ID3D11DeviceContext* This, ID3D11CommandList* cl, WINBOOL restore) {
++    if (!cl) {
++        if (!restore)
++            ctx_ib_set(This, false);
++        return;
++    }
++    if (auto orig = DMN_ORIG(ctx_ExecuteCommandList, This))
++        orig(This, cl, restore);
++    if (!restore)
++        ctx_ib_set(This, false);
++}
++
++void STDMETHODCALLTYPE hook_ctx_DrawIndexed(
++        ID3D11DeviceContext* This, UINT index_count, UINT start_index, INT base_vertex) {
++    if (!ctx_ib_bound(This) || index_count == 0)
++        return;
++    if (auto orig = DMN_ORIG(ctx_DrawIndexed, This))
++        orig(This, index_count, start_index, base_vertex);
++}
++
++void STDMETHODCALLTYPE hook_ctx_DrawIndexedInstanced(
++        ID3D11DeviceContext* This, UINT index_count, UINT instance_count,
++        UINT start_index, INT base_vertex, UINT start_instance) {
++    if (!ctx_ib_bound(This) || index_count == 0 || instance_count == 0)
++        return;
++    if (auto orig = DMN_ORIG(ctx_DrawIndexedInstanced, This))
++        orig(This, index_count, instance_count, start_index, base_vertex, start_instance);
++}
++
++void STDMETHODCALLTYPE hook_ctx_DrawIndexedInstancedIndirect(
++        ID3D11DeviceContext* This, ID3D11Buffer* args_buf, UINT offset) {
++    if (!ctx_ib_bound(This) || !args_buf)
++        return;
++    if (auto orig = DMN_ORIG(ctx_DrawIndexedInstancedIndirect, This))
++        orig(This, args_buf, offset);
++}
++
++void STDMETHODCALLTYPE hook_ctx_DrawInstancedIndirect(
++        ID3D11DeviceContext* This, ID3D11Buffer* args_buf, UINT offset) {
++    if (!args_buf)
++        return;
++    if (auto orig = DMN_ORIG(ctx_DrawInstancedIndirect, This))
++        orig(This, args_buf, offset);
++}
++
++void STDMETHODCALLTYPE hook_ctx_DispatchIndirect(
++        ID3D11DeviceContext* This, ID3D11Buffer* args_buf, UINT offset) {
++    if (!args_buf)
++        return;
++    if (auto orig = DMN_ORIG(ctx_DispatchIndirect, This))
++        orig(This, args_buf, offset);
++}
++
++void STDMETHODCALLTYPE hook_ctx_ClearRenderTargetView(
++        ID3D11DeviceContext* This, ID3D11RenderTargetView* rtv, const FLOAT color[4]) {
++    if (!rtv || !color)
++        return;
++    if (auto orig = DMN_ORIG(ctx_ClearRenderTargetView, This))
++        orig(This, rtv, color);
++}
++
++void STDMETHODCALLTYPE hook_ctx_ClearDepthStencilView(
++        ID3D11DeviceContext* This, ID3D11DepthStencilView* dsv,
++        UINT flags, FLOAT depth, UINT8 stencil) {
++    if (!dsv)
++        return;
++    if (auto orig = DMN_ORIG(ctx_ClearDepthStencilView, This))
++        orig(This, dsv, flags, depth, stencil);
++}
++
++void STDMETHODCALLTYPE hook_ctx_ClearUnorderedAccessViewUint(
++        ID3D11DeviceContext* This, ID3D11UnorderedAccessView* uav, const UINT values[4]) {
++    if (!uav || !values)
++        return;
++    if (auto orig = DMN_ORIG(ctx_ClearUnorderedAccessViewUint, This))
++        orig(This, uav, values);
++}
++
++void STDMETHODCALLTYPE hook_ctx_ClearUnorderedAccessViewFloat(
++        ID3D11DeviceContext* This, ID3D11UnorderedAccessView* uav, const FLOAT values[4]) {
++    if (!uav || !values)
++        return;
++    if (auto orig = DMN_ORIG(ctx_ClearUnorderedAccessViewFloat, This))
++        orig(This, uav, values);
++}
++
++void STDMETHODCALLTYPE hook_ctx_UpdateSubresource(
++        ID3D11DeviceContext* This, ID3D11Resource* dst, UINT dst_sub,
++        const D3D11_BOX* dst_box, const void* src_data,
++        UINT src_row_pitch, UINT src_depth_pitch) {
++    if (!dst || !src_data)
++        return;
++    if (auto orig = DMN_ORIG(ctx_UpdateSubresource, This))
++        orig(This, dst, dst_sub, dst_box, src_data, src_row_pitch, src_depth_pitch);
++}
++
++void STDMETHODCALLTYPE hook_ctx_UpdateSubresource1(
++        ID3D11DeviceContext1* This, ID3D11Resource* dst, UINT dst_sub,
++        const D3D11_BOX* dst_box, const void* src_data,
++        UINT src_row_pitch, UINT src_depth_pitch, UINT copy_flags) {
++    if (!dst || !src_data)
++        return;
++    if (auto orig = DMN_ORIG(ctx_UpdateSubresource1, This))
++        orig(This, dst, dst_sub, dst_box, src_data, src_row_pitch, src_depth_pitch, copy_flags);
++}
++
++void STDMETHODCALLTYPE hook_ctx_ResolveSubresource(
++        ID3D11DeviceContext* This, ID3D11Resource* dst, UINT dst_sub,
++        ID3D11Resource* src, UINT src_sub, DXGI_FORMAT fmt) {
++    if (!dst || !src)
++        return;
++    if (auto orig = DMN_ORIG(ctx_ResolveSubresource, This))
++        orig(This, dst, dst_sub, src, src_sub, fmt);
++}
++
++void STDMETHODCALLTYPE hook_ctx_CopyStructureCount(
++        ID3D11DeviceContext* This, ID3D11Buffer* dst, UINT dst_offset,
++        ID3D11UnorderedAccessView* src_uav) {
++    if (!dst || !src_uav)
++        return;
++    if (auto orig = DMN_ORIG(ctx_CopyStructureCount, This))
++        orig(This, dst, dst_offset, src_uav);
++}
++
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext(
++        ID3D11Device* This, UINT flags, ID3D11DeviceContext** out) {
++    auto orig = DMN_ORIG(d3d11_CreateDeferredContext, This);
++    if (!orig)
++        return E_FAIL;
++    HRESULT hr = orig(This, flags, out);
++    if (SUCCEEDED(hr) && out && *out)
++        patch_d3d11_context(*out);
++    return hr;
++}
++
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext1(
++        ID3D11Device1* This, UINT flags, ID3D11DeviceContext1** out) {
++    auto orig = DMN_ORIG(d3d11_CreateDeferredContext1, This);
++    if (!orig)
++        return E_FAIL;
++    HRESULT hr = orig(This, flags, out);
++    if (SUCCEEDED(hr) && out && *out)
++        patch_d3d11_context(*out);
++    return hr;
++}
++
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext2(
++        ID3D11Device2* This, UINT flags, ID3D11DeviceContext2** out) {
++    auto orig = DMN_ORIG(d3d11_CreateDeferredContext2, This);
++    if (!orig)
++        return E_FAIL;
++    HRESULT hr = orig(This, flags, out);
++    if (SUCCEEDED(hr) && out && *out)
++        patch_d3d11_context(*out);
++    return hr;
++}
++
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext3(
++        ID3D11Device3* This, UINT flags, ID3D11DeviceContext3** out) {
++    auto orig = DMN_ORIG(d3d11_CreateDeferredContext3, This);
++    if (!orig)
++        return E_FAIL;
++    HRESULT hr = orig(This, flags, out);
++    if (SUCCEEDED(hr) && out && *out)
++        patch_d3d11_context(*out);
++    return hr;
++}
++
+ /* D3D11 shares only 2D textures (D3D11_RESOURCE_MISC_SHARED: "The only
+  * resources that can be shared are 2D non-mipmapped textures"). */
+ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateTexture1D(
+@@ -4177,6 +4590,41 @@ bool dev_parkable(ID3D11Device* dev) {
+     return ctx->Release() <= 1; /* the device's own reference */
+ }
+ 
++} // namespace
++
++ULONG STDMETHODCALLTYPE hook_d3d11_Release(ID3D11Device* This);
++DMN_HOOK_STATE(d3d11_Release);
++
++namespace {
++/* Query IDXGIDevice1 and release it without leaking a device reference on
++ * D3DMetal 4.0b4 ARM64, where QueryInterface(IDXGIDevice1) increments the
++ * ID3D11Device refcount while IDXGIDevice1::Release only decrements the
++ * wrapper's separate counter. */
++static ULONG dev_raw_refs(ID3D11Device* dev) {
++    dev->AddRef();
++    auto orig = DMN_ORIG(d3d11_Release, dev);
++    return orig ? orig(dev) : dev->Release();
++}
++
++static void dev_release_dxgi1(ID3D11Device* dev, IDXGIDevice1* dx,
++                              ULONG dev_before) {
++    const ULONG dev_after = dev_raw_refs(dev);
++    if (dev_after == dev_before + 1 && (void*)dx != (void*)dev) {
++        dx->AddRef();
++        const ULONG dev_after_dx = dev_raw_refs(dev);
++        dx->Release();
++        if (dev_after_dx == dev_after) {
++            auto orig = DMN_ORIG(d3d11_Release, dev);
++            if (orig)
++                orig(dev);
++            else
++                dev->Release();
++            return;
++        }
++    }
++    dx->Release();
++}
++
+ DevState dev_state_of(ID3D11Device* dev) {
+     DevState st;
+     st.exception_mode = dev->GetExceptionMode();
+@@ -4191,12 +4639,13 @@ DevState dev_state_of(ID3D11Device* dev) {
+     }
+     if (ctx)
+         ctx->Release();
++    const ULONG dev_before = dev_raw_refs(dev);
+     IDXGIDevice1* dx = nullptr;
+     if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dx)) &&
+         dx) {
+         st.has_latency = SUCCEEDED(dx->GetMaximumFrameLatency(&st.latency));
+         st.has_priority = SUCCEEDED(dx->GetGPUThreadPriority(&st.priority));
+-        dx->Release();
++        dev_release_dxgi1(dev, dx, dev_before);
+     }
+     return st;
+ }
+@@ -4230,8 +4679,6 @@ bool dev_reset_context(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+ }
+ } // namespace
+ 
+-ULONG STDMETHODCALLTYPE hook_d3d11_Release(ID3D11Device* This);
+-DMN_HOOK_STATE(d3d11_Release);
+ HRESULT STDMETHODCALLTYPE hook_d3d11_SetPrivateData(ID3D11Device* This,
+                                                     REFGUID guid, UINT size,
+                                                     const void* data);
+@@ -4296,14 +4743,16 @@ void dev_restore(ID3D11Device* dev, ID3D11DeviceContext* ctx,
+         mt->Release();
+     }
+     IDXGIDevice1* dx = nullptr;
+-    if ((st.has_latency || st.has_priority) &&
+-        SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dx)) &&
+-        dx) {
+-        if (st.has_latency)
+-            dx->SetMaximumFrameLatency(st.latency);
+-        if (st.has_priority)
+-            dx->SetGPUThreadPriority(st.priority);
+-        dx->Release();
++    if (st.has_latency || st.has_priority) {
++        const ULONG dev_before = dev_raw_refs(dev);
++        if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice1),
++                                          (void**)&dx)) && dx) {
++            if (st.has_latency)
++                dx->SetMaximumFrameLatency(st.latency);
++            if (st.has_priority)
++                dx->SetGPUThreadPriority(st.priority);
++            dev_release_dxgi1(dev, dx, dev_before);
++        }
+     }
+ }
+ 
+@@ -4433,6 +4882,10 @@ extern "C" void dmn_hooks_after_d3d11_device(
+         DMN_PATCH(d0, ID3D11Device, CreateTexture1D, d3d11_CreateTexture1D);
+         DMN_PATCH(d0, ID3D11Device, CreateTexture3D, d3d11_CreateTexture3D);
+         DMN_PATCH(d0, ID3D11Device, CreateBuffer, d3d11_CreateBuffer);
++        DMN_PATCH(d0, ID3D11Device, CreateShaderResourceView, d3d11_CreateShaderResourceView);
++        DMN_PATCH(d0, ID3D11Device, CreateRenderTargetView, d3d11_CreateRenderTargetView);
++        DMN_PATCH(d0, ID3D11Device, CreateDepthStencilView, d3d11_CreateDepthStencilView);
++        DMN_PATCH(d0, ID3D11Device, CreateDeferredContext, d3d11_CreateDeferredContext);
+         DMN_PATCH(d0, ID3D11Device, CreateVertexShader, d3d11_CreateVertexShader);
+         DMN_PATCH(d0, ID3D11Device, CreateGeometryShader, d3d11_CreateGeometryShader);
+         DMN_PATCH(d0, ID3D11Device, CreateGeometryShaderWithStreamOutput,
+@@ -4450,11 +4903,12 @@ extern "C" void dmn_hooks_after_d3d11_device(
+         DMN_PATCH(d0, ID3D11Device, CheckFeatureSupport, d3d11_CheckFeatureSupport);
+         DMN_PATCH(d0, ID3D11Device, CheckMultisampleQualityLevels,
+                   d3d11_CheckMultisampleQualityLevels);
+-        /* The context Wait hook must exist before a consumer waits on an
+-         * imported fence, so patch at device creation (per-class vtable). */
++        /* The context Wait hook and NULL-IB / NULL-arg safety guards must exist
++         * before draws or fence waits run, so patch at device creation. */
+         ID3D11DeviceContext* ctx = nullptr;
+         d0->GetImmediateContext(&ctx);
+         if (ctx) {
++            patch_d3d11_context(ctx);
+             ID3D11DeviceContext4* c4 = nullptr;
+             if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext4),
+                                               reinterpret_cast<void**>(&c4))) && c4) {
+@@ -4469,6 +4923,7 @@ extern "C" void dmn_hooks_after_d3d11_device(
+     ID3D11Device1* d1 = nullptr;
+     if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device1),
+                                       reinterpret_cast<void**>(&d1))) && d1) {
++        DMN_PATCH(d1, ID3D11Device1, CreateDeferredContext1, d3d11_CreateDeferredContext1);
+         DMN_PATCH(d1, ID3D11Device1, OpenSharedResource1, d3d11_OpenSharedResource1);
+         DMN_PATCH(d1, ID3D11Device1, OpenSharedResourceByName, d3d11_OpenSharedResourceByName);
+         /* Repairs a 4.0b1 CreateBlendState1 that answers S_OK with no state. */
+@@ -4478,6 +4933,7 @@ extern "C" void dmn_hooks_after_d3d11_device(
+     ID3D11Device2* d2 = nullptr;
+     if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device2),
+                                       reinterpret_cast<void**>(&d2))) && d2) {
++        DMN_PATCH(d2, ID3D11Device2, CreateDeferredContext2, d3d11_CreateDeferredContext2);
+         DMN_PATCH(d2, ID3D11Device2, CheckMultisampleQualityLevels1,
+                   d3d11_CheckMultisampleQualityLevels1);
+         d2->Release();
+@@ -4486,6 +4942,7 @@ extern "C" void dmn_hooks_after_d3d11_device(
+     if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device3),
+                                       reinterpret_cast<void**>(&d3))) && d3) {
+         DMN_PATCH(d3, ID3D11Device3, CreateTexture2D1, d3d11_CreateTexture2D1);
++        DMN_PATCH(d3, ID3D11Device3, CreateDeferredContext3, d3d11_CreateDeferredContext3);
+         /* Repairs the E_NOTIMPL ...View1 creates (D3D11.3 DDI-tier UMDs). */
+         DMN_PATCH(d3, ID3D11Device3, CreateShaderResourceView1, d3d11_CreateShaderResourceView1);
+         DMN_PATCH(d3, ID3D11Device3, CreateRenderTargetView1, d3d11_CreateRenderTargetView1);
+diff --git a/src/dmn_hook.h b/src/dmn_hook.h
+index 5c373ed..c4db168 100644
+--- a/src/dmn_hook.h
++++ b/src/dmn_hook.h
+@@ -30,8 +30,13 @@ size_t dmn_vindex(F m) {
+                   "unexpected pointer-to-member-function representation");
+     union { F fn; uintptr_t w[2]; } u;
+     u.fn = m;
+-    /* For a virtual function, w[0] == vtable byte offset + 1. */
++#if defined(__aarch64__) || defined(__arm64__)
++    /* ARM64 C++ ABI: w[0] == vtable byte offset, bit 0 of w[1] == is_virtual. */
++    return u.w[0] / sizeof(void*);
++#else
++    /* x86_64 Itanium C++ ABI: w[0] == vtable byte offset + 1. */
+     return (u.w[0] - 1) / sizeof(void*);
++#endif
+ }
+ 
+ /* == One hooked method ===================================================== */
+diff --git a/src/dmn_private.h b/src/dmn_private.h
+index 87b945d..cb6709c 100644
+--- a/src/dmn_private.h
++++ b/src/dmn_private.h
+@@ -19,7 +19,11 @@
+ /* D3DMetal's D3D/DXGI/D3DCompile exports use the Microsoft x64 calling
+  * convention (they are called directly from Wine PE code). GFXT_Initialize
+  * and the whole GFXT host interface are plain SysV. */
++#if defined(__x86_64__)
+ #define DMN_MS_ABI __attribute__((ms_abi))
++#else
++#define DMN_MS_ABI
++#endif
+ 
+ class GFXTOSInterface;
+ 
+diff --git a/src/dmn_share_metal.mm b/src/dmn_share_metal.mm
+index c2e7dec..16a1b14 100644
+--- a/src/dmn_share_metal.mm
++++ b/src/dmn_share_metal.mm
+@@ -95,6 +95,16 @@ - (id)newBufferWithLength:(NSUInteger)len
+     return [_give.device newBufferWithLength:(len ? len : 16)
+                                      options:MTLResourceStorageModeShared];
+ }
++/* MetalTools' -[MTLToolsResource dealloc] calls [[self heap]
++ * notifyResourceReleasing:self] on every resource and texture view whose
++ * -heap is non-nil.  Because _give is an MTLBuffer rather than an
++ * MTLToolsHeap, forwarding cannot answer this selector and MTL_DEBUG_LAYER=1
++ * aborts with NSInvalidArgumentException when a substituted shared texture or
++ * view is destroyed.  DmnShadowHeap tracks no sub-allocations, so this is a
++ * no-op. */
++- (void)notifyResourceReleasing:(id)resource {
++    (void)resource;
++}
+ /* The impostor is duck-typed: it implements only the selectors D3DMetal
+  * actually sends it.  MetalTools sends others.  With MTL_DEBUG_LAYER=1,
+  * -[MTLDebugCommandBuffer preCommit] walks every resource in the command
+@@ -114,6 +124,11 @@ - (id)forwardingTargetForSelector:(SEL)sel {
+ }
+ @end
+ 
++@protocol DmnFenceSignalable
++- (uint64_t)signaledValue;
++- (void)signal:(uint64_t)value;
++@end
++
+ /* Attach a shadow to an impostor. `usable` is the mapped span behind
+  * `backing`; only a producer's fresh surface may be zeroed for real, and only
+  * when the whole zero-fill fits the mapping. */
+@@ -1655,6 +1670,40 @@ void residency_cb_committed(id<MTLCommandBuffer> cb) {
+     }];
+ }
+ 
++#if defined(__MAC_26_0)
++/* Same in-flight barrier for Metal 4 command queues, which submit command
++ * buffer batches via -[MTL4CommandQueue commit:count:options:] and report GPU
++ * completion through MTL4CommitOptions feedback handlers rather than per-CB
++ * completion handlers. Returns the options object to pass through; sets *owned
++ * when a temporary MTL4CommitOptions was allocated for a nil caller options. */
++API_AVAILABLE(macos(26.0))
++MTL4CommitOptions* residency_mtl4_committed(MTL4CommitOptions* options,
++                                            bool* owned) {
++    *owned = false;
++    if (g_res_mode.load(std::memory_order_relaxed) != 1)
++        return options;
++    MTL4CommitOptions* opts = options;
++    if (!opts) {
++        opts = [[MTL4CommitOptions alloc] init];
++        if (!opts)
++            return nil;
++        *owned = true;
++    }
++    uint64_t seq;
++    {
++        std::lock_guard<std::mutex> lk(g_cb_mtx);
++        seq = ++g_cb_seq;
++        g_cb_inflight.insert(seq);
++    }
++    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> unused) {
++        (void)unused;
++        std::lock_guard<std::mutex> lk(g_cb_mtx);
++        g_cb_inflight.erase(seq);
++    }];
++    return opts;
++}
++#endif
++
+ /* `watermark` = every command buffer committed with a sequence below it has
+  * completed; `issued` = the last sequence handed out, which is the barrier a
+  * member observed now must outlive. Both come from one critical section: read
+@@ -1671,8 +1720,11 @@ void residency_cb_state(uint64_t* watermark, uint64_t* issued) {
+  * queue. Metal documents residency-set methods as NOT thread-safe, so every
+  * call on one is made under g_sub_lock. */
+ struct DmnResSet {
+-    id device; /* +0: a device outlives every queue and resource on it */
+-    id set;    /* +1 */
++    id device;       /* +0: a device outlives every queue and resource on it */
++    id set;          /* +1 */
++    CFIndex dead_rc; /* retain count of an unreferenced member in allAllocations
++                        (2 on AGX; 3 under MTL_DEBUG_LAYER=1 because
++                        MTLToolsResidencySet holds an extra tracking ref) */
+ };
+ /* A member seen unreferenced: when it was first seen, and the last command
+  * buffer committed at that moment, which must complete before it can go. */
+@@ -1732,8 +1784,45 @@ bool residency_set_enabled_locked(void) {
+         g_res_mode.store(0, std::memory_order_relaxed);
+         return nil;
+     }
+-    g_res_sets.push_back(DmnResSet{ (id)device, (id)set });
+-    DMN_INFO("share: created impostor residency set on %s", device.name.UTF8String);
++    /* Measure the retain count an otherwise-unreferenced member has while
++     * enumerated via [set allAllocations]. On release Metal this is 2 (the set
++     * + the returned array); under MTL_DEBUG_LAYER=1, MTLToolsResidencySet
++     * keeps an extra internal reference so an unreferenced member reports 3. */
++    CFIndex dead_rc = 2;
++    @autoreleasepool {
++        /* Bypass our buffer-substitution swizzle: residency_set_for_locked can
++         * run from inside substitute_buffer() while t_arm is still armed and
++         * g_sub_lock is held. */
++        IMP orig_newbuf = lookup_orig(object_getClass(device),
++                                      @selector(newBufferWithLength:options:));
++        id<MTLBuffer> probe = orig_newbuf
++            ? ((id (*)(id, SEL, NSUInteger, MTLResourceOptions))orig_newbuf)(
++                  device, @selector(newBufferWithLength:options:), 16,
++                  MTLResourceStorageModeShared)
++            : [device newBufferWithLength:16
++                                  options:MTLResourceStorageModeShared];
++        if (probe) {
++            [set addAllocation:probe];
++            [set commit];
++            [probe release];
++            NSArray* all = [set allAllocations];
++            for (id a in all) {
++                if (a == (id)probe) {
++                    CFIndex rc = CFGetRetainCount((CFTypeRef)a);
++                    if (rc >= 2)
++                        dead_rc = rc;
++                    break;
++                }
++            }
++            id<MTLAllocation> rem = (id<MTLAllocation>)probe;
++            [set removeAllocations:&rem count:1];
++            [set commit];
++        }
++    }
++    [set requestResidency];
++    g_res_sets.push_back(DmnResSet{ (id)device, (id)set, dead_rc });
++    DMN_INFO("share: created impostor residency set on %s (dead_rc=%ld)",
++             device.name.UTF8String, (long)dead_rc);
+     return set;
+ }
+ 
+@@ -1792,11 +1881,12 @@ void residency_sweep_locked(uint64_t now) {
+             id<MTLResidencySet> set = (id<MTLResidencySet>)e.set;
+             std::vector<id> dead;
+             @autoreleasepool {
+-                /* allAllocations is a +0 copy: each member is +1 for the
+-                 * pool's lifetime, so "only the set and this array" == 2. */
++                /* allAllocations is a +0 copy: each member is retained by the
++                 * set and this array, so "unreferenced outside the set" ==
++                 * e.dead_rc (2 normally, 3 under MTL_DEBUG_LAYER=1). */
+                 NSArray* all = [set allAllocations];
+                 for (id a in all) {
+-                    if (CFGetRetainCount((CFTypeRef)a) > 2) {
++                    if (CFGetRetainCount((CFTypeRef)a) > e.dead_rc) {
+                         g_res_strikes.erase((void*)a);
+                         continue;
+                     }
+@@ -2229,6 +2319,94 @@ id swz_dev_newqdesc(id self, SEL _cmd, id desc) {
+     note_new_queue(q);
+     return q;
+ }
++
++#if defined(__MAC_26_0)
++/* Metal 4 command queues (macOS 26+ / D3DMetal 4.x MTL4 backend).
++ * D3DMetal 4.x runs D3D12 on MTL4CommandQueue and skips registering donor-heap
++ * placed buffers with its own residency set, so missing these hooks leaves
++ * every imported-heap impostor non-resident on MTL4 queues and prevents the
++ * residency-set sweep from ever running on MTL4-only workloads. */
++void swz_mtl4q_commit_opts(id self, SEL _cmd, const id* cbs,
++                           NSUInteger count, id options) {
++    IMP orig = lookup_orig(object_getClass(self), _cmd);
++    if (!orig)
++        return;
++    if (@available(macOS 26.0, *)) {
++        if (count > 0 && g_res_mode.load(std::memory_order_relaxed) == 1) {
++            bool owned = false;
++            MTL4CommitOptions* opts =
++                residency_mtl4_committed((MTL4CommitOptions*)options, &owned);
++            residency_commit_tick();
++            ((void (*)(id, SEL, const id*, NSUInteger, id))orig)(
++                self, _cmd, cbs, count, opts ? (id)opts : options);
++            if (owned)
++                [opts release];
++            return;
++        }
++        residency_commit_tick();
++    }
++    ((void (*)(id, SEL, const id*, NSUInteger, id))orig)(
++        self, _cmd, cbs, count, options);
++}
++
++void swz_mtl4q_commit(id self, SEL _cmd, const id* cbs, NSUInteger count) {
++    Class cls = object_getClass(self);
++    if (@available(macOS 26.0, *)) {
++        if (count > 0 && g_res_mode.load(std::memory_order_relaxed) == 1) {
++            IMP orig_opts = lookup_orig(cls, @selector(commit:count:options:));
++            if (orig_opts) {
++                bool owned = false;
++                MTL4CommitOptions* opts = residency_mtl4_committed(nil, &owned);
++                if (opts) {
++                    residency_commit_tick();
++                    ((void (*)(id, SEL, const id*, NSUInteger, id))orig_opts)(
++                        self, @selector(commit:count:options:), cbs, count,
++                        opts);
++                    if (owned)
++                        [opts release];
++                    return;
++                }
++            }
++        }
++        residency_commit_tick();
++    }
++    IMP orig = lookup_orig(cls, _cmd);
++    if (orig)
++        ((void (*)(id, SEL, const id*, NSUInteger))orig)(self, _cmd, cbs, count);
++}
++
++void ensure_mtl4_queue_class_swizzled(Class qc) {
++    static const SwizzleJob jobs[] = {
++        { @selector(commit:count:), (IMP)swz_mtl4q_commit },
++        { @selector(commit:count:options:), (IMP)swz_mtl4q_commit_opts },
++    };
++    static std::atomic<Class> memo{nullptr};
++    install_swizzles(qc, jobs, sizeof(jobs) / sizeof(jobs[0]),
++                     "mtl4-command-queue", &memo);
++}
++
++void note_new_mtl4_queue(id q) {
++    if (!q)
++        return;
++    ensure_mtl4_queue_class_swizzled(object_getClass(q));
++    residency_attach_queue(q, /*late=*/false);
++}
++
++id swz_dev_newmtl4q(id self, SEL _cmd) {
++    IMP orig = lookup_orig(object_getClass(self), _cmd);
++    id q = orig ? ((id (*)(id, SEL))orig)(self, _cmd) : nil;
++    note_new_mtl4_queue(q);
++    return q;
++}
++
++id swz_dev_newmtl4qdesc(id self, SEL _cmd, id desc, NSError** err) {
++    IMP orig = lookup_orig(object_getClass(self), _cmd);
++    id q = orig ? ((id (*)(id, SEL, id, NSError**))orig)(self, _cmd, desc, err)
++                : nil;
++    note_new_mtl4_queue(q);
++    return q;
++}
++#endif
+ /* == The MTLSharedEvent of a D3D11 fence ===================================
+  * D3DMetal keeps a D3D11 fence's value in an MTLSharedEvent and gives no way
+  * to it; a CPU raise of the fence is a setSignaledValue: on that event. The
+@@ -2249,7 +2427,7 @@ id swz_dev_newqdesc(id self, SEL _cmd, id desc) {
+ uint64_t swz_event_signaled_value(id self, SEL _cmd) {
+     IMP orig = g_event_value_orig.load(std::memory_order_acquire);
+     if (__builtin_expect(!orig || g_event_value_mixed.load(
+-                                      std::memory_order_relaxed), 0))
++                                      std::memory_order_acquire), 0))
+         orig = lookup_orig(object_getClass(self), _cmd);
+     const uint64_t v = orig ? ((uint64_t (*)(id, SEL))orig)(self, _cmd) : 0;
+     if (__builtin_expect(t_event_capture, 0)) {
+@@ -2263,29 +2441,60 @@ uint64_t swz_event_signaled_value(id self, SEL _cmd) {
+     return v;
+ }
+ 
+-void swizzle_shared_event_class(id<MTLDevice> device) {
+-    id<MTLSharedEvent> probe = [device newSharedEvent];
+-    if (!probe)
++void swizzle_event_class(Class cls, const char* what) {
++    if (!cls)
+         return;
++    /* Publish g_event_value_mixed BEFORE method_setImplementation swaps in
++     * swz_event_signaled_value on a second class (e.g. MDEFenceD3DMetal after
++     * _MTLSharedEvent) so no concurrent reader ever invokes the first class's
++     * IMP on an instance of the second class. */
++    if (Method m = class_getInstanceMethod(cls, @selector(signaledValue))) {
++        IMP raw = method_getImplementation(m);
++        IMP cur = g_event_value_orig.load(std::memory_order_acquire);
++        if (raw != (IMP)swz_event_signaled_value && cur && cur != raw)
++            g_event_value_mixed.store(true, std::memory_order_release);
++    }
+     static const SwizzleJob jobs[] = {
+         { @selector(signaledValue), (IMP)swz_event_signaled_value },
+     };
+-    Class cls = object_getClass(probe);
+     install_swizzles(cls, jobs, sizeof(jobs) / sizeof(jobs[0]),
+-                     "shared-event", /*memo=*/nullptr);
++                     what, /*memo=*/nullptr);
+     if (IMP orig = lookup_orig(cls, @selector(signaledValue))) {
+         IMP none = nullptr;
+         if (!g_event_value_orig.compare_exchange_strong(none, orig) &&
+             none != orig)
+-            g_event_value_mixed.store(true);
++            g_event_value_mixed.store(true, std::memory_order_release);
+     }
++}
++
++void swizzle_shared_event_class(id<MTLDevice> device) {
++    id<MTLSharedEvent> probe = [device newSharedEvent];
++    if (!probe)
++        return;
++    swizzle_event_class(object_getClass(probe), "shared-event");
+     [probe release];
+ }
+ 
++/* D3DMetal 4.x wraps its D3D11 fence state in MDEFenceD3DMetal (an internal
++ * ObjC class loaded when D3DMetal.framework is dlopen'd, after
++ * dmn_share_install_swizzles). Swizzle its -signaledValue lazily on first
++ * capture once the class is present. */
++void ensure_d3dmetal_fence_class_swizzled(void) {
++    static std::atomic<bool> done{false};
++    if (done.load(std::memory_order_acquire))
++        return;
++    Class cls = objc_getClass("MDEFenceD3DMetal");
++    if (!cls)
++        return;
++    swizzle_event_class(cls, "d3dmetal-fence");
++    done.store(true, std::memory_order_release);
++}
++
+ /* Runs once per distinct device class at install time — no memo needed. */
+ void swizzle_device_class(Class cls) {
+     static const SwizzleJob jobs[] = {
+         { @selector(newTextureWithDescriptor:), (IMP)swz_dev_newtex },
++        { @selector(newSharedTextureWithDescriptor:), (IMP)swz_dev_newtex },
+         { @selector(newBufferWithLength:options:), (IMP)swz_dev_newbuf },
+         { @selector(newHeapWithDescriptor:), (IMP)swz_dev_newheap },
+         { @selector(newCommandQueue), (IMP)swz_dev_newq },
+@@ -2295,6 +2504,17 @@ void swizzle_device_class(Class cls) {
+     };
+     install_swizzles(cls, jobs, sizeof(jobs) / sizeof(jobs[0]), "device",
+                      /*memo=*/nullptr);
++#if defined(__MAC_26_0)
++    if (@available(macOS 26.0, *)) {
++        static const SwizzleJob mtl4_jobs[] = {
++            { @selector(newMTL4CommandQueue), (IMP)swz_dev_newmtl4q },
++            { @selector(newMTL4CommandQueueWithDescriptor:error:),
++              (IMP)swz_dev_newmtl4qdesc },
++        };
++        install_swizzles(cls, mtl4_jobs, sizeof(mtl4_jobs) / sizeof(mtl4_jobs[0]),
++                         "device-mtl4", /*memo=*/nullptr);
++    }
++#endif
+ }
+ 
+ } // namespace
+@@ -2457,6 +2677,7 @@ void dmn_share_install_swizzles(void) {
+ /* == The MTLSharedEvent of a D3D11 fence (dmn_share.h) ================== */
+ 
+ void dmn_share_event_capture_begin(void) {
++    ensure_d3dmetal_fence_class_swizzled();
+     t_event_capture = true;
+     t_event_captured = nil;
+     t_event_value = 0;
+@@ -2477,9 +2698,18 @@ void dmn_share_event_release(void* event) {
+ }
+ 
+ void dmn_share_event_raise(void* event, uint64_t value) {
+-    id<MTLSharedEvent> ev = (id<MTLSharedEvent>)event;
+-    if (ev.signaledValue < value)
+-        ev.signaledValue = value;
++    id ev = (id)event;
++    if (!ev)
++        return;
++    /* D3DMetal 3.x backs ID3D11Fence directly with an MTLSharedEvent
++     * (-signaledValue / -setSignaledValue:); D3DMetal 4.x wraps its internal
++     * MPLFence in MDEFenceD3DMetal (-signaledValue / -signal:). */
++    if ([(id<DmnFenceSignalable>)ev signaledValue] < value) {
++        if ([ev respondsToSelector:@selector(signal:)])
++            [(id<DmnFenceSignalable>)ev signal:value];
++        else
++            [(id<MTLSharedEvent>)ev setSignaledValue:value];
++    }
+ }
+ 
+ /* == plain mmap helpers (also used by dmn_fence.cpp / dmn_kmtx.cpp) ======= */
+diff --git a/tests/shadow_heap_forward_test.mm b/tests/shadow_heap_forward_test.mm
+index 58fbc53..ab363e9 100644
+--- a/tests/shadow_heap_forward_test.mm
++++ b/tests/shadow_heap_forward_test.mm
+@@ -77,6 +77,23 @@ int main() {
+             ((NSUInteger (*)(id, SEL))objc_msgSend)(sh, @selector(size));
+         EXPECT(size == kLen, "-size (implemented) did not answer the claim");
+ 
++        /* MetalTools' -[MTLToolsResource dealloc] notifies [self heap] via
++         * -notifyResourceReleasing: when a substituted shared texture or a
++         * texture view over it is destroyed under MTL_DEBUG_LAYER=1.  The
++         * backing MTLBuffer does not implement this MTLToolsHeap selector, so
++         * DmnShadowHeap must absorb it directly without throwing. */
++        @try {
++            ((void (*)(id, SEL, id))objc_msgSend)(
++                sh, @selector(notifyResourceReleasing:), backing);
++            ((void (*)(id, SEL, id))objc_msgSend)(
++                sh, @selector(notifyResourceReleasing:), nil);
++        } @catch (NSException *e) {
++            fprintf(stderr,
++                    T_TAG ": FAIL -notifyResourceReleasing: raised %s: %s\n",
++                    [[e name] UTF8String], [[e reason] UTF8String]);
++            return 1;
++        }
++
+         /* -length is NOT implemented by the impostor, but MTLBuffer has it.
+          * Before the fix this raises NSInvalidArgumentException. Catching it
+          * turns the abort into a legible failure rather than SIGABRT. */
+diff --git a/tests/shared_contract_test.cpp b/tests/shared_contract_test.cpp
+index 9a7fcc8..a48e2fc 100644
+--- a/tests/shared_contract_test.cpp
++++ b/tests/shared_contract_test.cpp
+@@ -325,6 +325,63 @@ int test_reject_unshareable_shapes(ID3D11Device* dev) {
+     return 0;
+ }
+ 
++/* 6. Shared texture view teardown under Metal validation: creating and
++ * releasing typed/sRGB RTV and SRV views over a MISC_SHARED texture (both
++ * producer and imported consumer) drives -[MTLToolsTexture dealloc] ->
++ * -[MTLToolsResource dealloc] -> -[DmnShadowHeap notifyResourceReleasing:]
++ * when MTL_DEBUG_LAYER=1 is active. */
++int test_shared_srgb_views_teardown(ID3D11Device* dev,
++                                    ID3D11DeviceContext* ctx) {
++    D3D11_TEXTURE2D_DESC td =
++        shared_desc(64, 64, DXGI_FORMAT_B8G8R8A8_TYPELESS,
++                    D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
++    Com<ID3D11Texture2D> prod;
++    CK(dev->CreateTexture2D(&td, nullptr, &prod),
++       "shared typeless BGRA8 texture create");
++
++    D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
++    rtvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
++    rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
++    rtvd.Texture2D.MipSlice = 0;
++
++    D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
++    srvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
++    srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
++    srvd.Texture2D.MostDetailedMip = 0;
++    srvd.Texture2D.MipLevels = 1;
++
++    {
++        Com<ID3D11RenderTargetView> rtv;
++        Com<ID3D11ShaderResourceView> srv;
++        CK(dev->CreateRenderTargetView(prod.ptr(), &rtvd, &rtv),
++           "shared producer sRGB RTV create");
++        CK(dev->CreateShaderResourceView(prod.ptr(), &srvd, &srv),
++           "shared producer sRGB SRV create");
++        const float clear[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
++        ctx->ClearRenderTargetView(rtv.ptr(), clear);
++        ctx->Flush();
++    }
++
++    dxn_shared_texture pod{};
++    EXPECT(export_pod(prod.ptr(), &pod), "shared typeless export");
++    {
++        Com<ID3D11Texture2D> cons;
++        CK(dev->OpenSharedResource((HANDLE)&pod, __uuidof(ID3D11Texture2D),
++                                   (void**)&cons),
++           "shared typeless import");
++        Com<ID3D11RenderTargetView> cons_rtv;
++        Com<ID3D11ShaderResourceView> cons_srv;
++        CK(dev->CreateRenderTargetView(cons.ptr(), &rtvd, &cons_rtv),
++           "shared consumer sRGB RTV create");
++        CK(dev->CreateShaderResourceView(cons.ptr(), &srvd, &cons_srv),
++           "shared consumer sRGB SRV create");
++        ctx->Flush();
++    }
++
++    printf(T_TAG ": shared typeless sRGB RTV/SRV create + release: OK\n");
++    return 0;
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -349,6 +406,8 @@ int main() {
+         return 1;
+     if (test_reject_unshareable_shapes(dev.ptr()) != 0)
+         return 1;
++    if (test_shared_srgb_views_teardown(dev.ptr(), ctx.ptr()) != 0)
++        return 1;
+ 
+     T_PASS();
+     return 0;
