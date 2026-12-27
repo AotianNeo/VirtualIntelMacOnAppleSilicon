@@ -16,7 +16,7 @@ win2022-pkg (Windows 10/11/Server 2022 WDDM 2.x, test-signed for HVDBT Split-R/X
   vgpusrv.exe         b8bb0e53278b7a08bb17f4650018176b5cec3c595e85d7b242d3f2271cc34a98
   viogpuap.exe        73684ecc4e527daf8c09002477253c27b9a822b4f8056d309197abdf3da8db31
   viogpu_vm3ddevapi64.dll 400e60d1f54e15cbce3311ab225d27fd83a0790db6e578639af3f875e92429cd
-  viogpu3d.cat        99d9f464301bc9f251a03ba4561be94b4a0cb1bb2a9786b34c205d6de7335893
+  viogpu3d.cat        82cb8cd4d812bc41731613ef65855fd5a6f9be26c02ba8924ea50f728e42d327
   viogpu3d.inf        b506014e50b78d3c2d4fbef77cbd88db24d8ee3225e4dc1602ebbf267be865b0
   viogpu_test.cer     c962e1927461efb680d8e01e231bb7317782f411a17a8ed915959a03b9dc4772
 
@@ -26,7 +26,7 @@ win7-pkg (Windows 7 SP1 WDDM 1.1):
   neptune_umd_x86.dll a62ab8c238a8f297bf23ed8cc4c4f542bb0f9e7426b6fe81efcd17260ab1af55
   vgpusrv.exe         18343504bcae1cc0fc2627958a0b17b5f808c1080bd86adf9576b343f6013677
   viogpuap.exe        7813c555dc4d254739b4d3b8096b5da597c2d979d21bc9afa0ea717c11d5cd7e
-  viogpu3d.cat        4c57fa3c0c1163a2ee8d620d01972604f035f5603a99b58ee78dbd902443b5c1
+  viogpu3d.cat        11536b3244e0ae47eecd24dd7c59242e5ed7f8c30a8ef91c10e3a9be07367abe
   viogpu3d.inf        fb364caff1f8b4c9e2365a55efe8d396a53c81bf70037a58342e5aa9928ce092
   viogpu_test.cer     c962e1927461efb680d8e01e231bb7317782f411a17a8ed915959a03b9dc4772
 
@@ -56,8 +56,8 @@ Notes:
   STATUS_DEVICE_CONFIGURATION_ERROR (0xC0000182) 15 ms after DdiAddDevice -> 0x0.
   DriverVer=12/27/2026,100.6.101.58074 updates DriverDate while matching FVI;
   viogpu3d.cat uses fresh listId and UTC timestamp (win2022-pkg:
-  87c4476418454554b2497ed5e96735dc / 261227095816Z; win7-pkg:
-  a99b6c1066bd4c228caccff5762765fe / 261227095816Z). Always bump INF DriverVer
+  90b8f18d4d0048fc832c72415057e845 / 261227100441Z; win7-pkg:
+  c72687fe61fa4cd0b5da8e84236b53ae / 261227100441Z). Always bump INF DriverVer
   and VER_MINOR together.
   Bug #7 fix: DevAPIDriverName uses %REG_MULTI_SZ% (0x00010000) because stock
   VMware Tools 13.1.10 VMwareResolutionSet.exe queries it with RRF_RT_REG_MULTI_SZ.
