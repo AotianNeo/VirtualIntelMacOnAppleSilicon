@@ -63,7 +63,7 @@ static uint64_t Allocated(struct stat info) {return (uint64_t)info.st_blocks*512
 }
 // Drain the pipe while the child runs: waiting first deadlocks on a full pipe.
 // Retain bounded output, since conversion reports progress using carriage returns.
-- (NSData *)run:(NSArray *)arguments phase:(NSString *)phase error:(NSError **)error {
+- (NSData *)run:(NSArray *)arguments phase:(NSString *)phase allowExitStatus:(int)alternateStatus error:(NSError **)error {
     NSTask *task=[NSTask new];task.executableURL=self.qemuImage;task.arguments=arguments;
     NSMutableDictionary *environment=[NSProcessInfo.processInfo.environment mutableCopy];environment[@"LC_ALL"]=@"C";task.environment=environment;
     NSPipe *pipe=[NSPipe pipe];task.standardOutput=pipe;task.standardError=pipe;
@@ -89,11 +89,16 @@ static uint64_t Allocated(struct stat info) {return (uint64_t)info.st_blocks*512
         }
     }
     [task waitUntilExit];[pipe.fileHandleForReading closeFile];
-    if(task.terminationReason!=NSTaskTerminationReasonExit||task.terminationStatus!=0) {
+    BOOL allowed=task.terminationReason==NSTaskTerminationReasonExit&&
+        (task.terminationStatus==0||(alternateStatus>0&&task.terminationStatus==alternateStatus));
+    if(!allowed) {
         NSString *details=[[NSString alloc] initWithData:output encoding:NSUTF8StringEncoding]?:@"";
         if(details.length>2048)details=[details substringFromIndex:details.length-2048];
         Fail(error,[NSString stringWithFormat:VIMLocalized(@"diskmaintenance.the-disk-tool-could-not-finish", @"The disk tool could not finish %@. %@"),arguments.firstObject,details]);return nil;
     }return output;
+}
+- (NSData *)run:(NSArray *)arguments phase:(NSString *)phase error:(NSError **)error {
+    return [self run:arguments phase:phase allowExitStatus:0 error:error];
 }
 - (NSDictionary *)JSON:(NSArray *)arguments error:(NSError **)error {
     NSData *output=[self run:arguments phase:nil error:error];if(!output)return nil;
@@ -169,7 +174,10 @@ static uint64_t Allocated(struct stat info) {return (uint64_t)info.st_blocks*512
         if(![self removeInterruptedStages:directory disk:relative error:error])return nil;
         NSDictionary *metadata=[self JSON:@[@"info",@"--output=json",@"-f",@"qcow2",disk.path] error:error];
         if(!metadata||![self plainImage:metadata error:error])return nil;
-        if(![self run:@[@"check",@"-f",@"qcow2",disk.path] phase:nil error:error])return nil;
+        // qemu-img check exits 3 when the image only has leaked clusters (wasted
+        // space, no data corruption). Rebuilding into a fresh QCOW2 reclaims them
+        // cleanly; exit 2 (corruptions) and exit 1 (internal errors) still fail.
+        if(![self run:@[@"check",@"-f",@"qcow2",disk.path] phase:nil allowExitStatus:3 error:error])return nil;
         NSDictionary *measure=[self JSON:@[@"measure",@"--output=json",@"-f",@"qcow2",@"-O",@"qcow2",disk.path] error:error];
         if(!measure)return nil;
         NSNumber *required=measure[@"required"];
