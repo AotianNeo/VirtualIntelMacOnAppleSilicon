@@ -124,7 +124,7 @@ final class CodeCacheGate: @unchecked Sendable {
         } else {
             insideThreads.removeValue(forKey: tid)
         }
-        condition.broadcast()
+        if flushing { condition.broadcast() }
         condition.unlock()
     }
 }
@@ -1100,6 +1100,10 @@ public final class Engine {
             if c.pointee.req_a.4 != 0 {
                 tally?.mmioSample(rip: c.pointee.req_a.4, gpa: c.pointee.req_a.0, size: c.pointee.req_a.1, write: c.pointee.req_a.2 != 0)
             }
+            // Release CodeCacheGate across BQL-taking MMIO so paths like virtio_gpu_reset()
+            // (qemu_cond_wait_bql) cannot AB-BA deadlock against qemu_main calling remapDirect().
+            gate.leave()
+            defer { gate.enter() }
             if c.pointee.req_a.2 != 0 {
                 machine.mmioWrite(address: c.pointee.req_a.0, size: Int(c.pointee.req_a.1), value: c.pointee.req_a.3)
             } else {
@@ -1109,6 +1113,8 @@ public final class Engine {
             guard let machine else { throw EngineError.stop("port access with no machine attached") }
             tally?.port(UInt16(truncatingIfNeeded: c.pointee.req_a.0))
             portCount += 1
+            gate.leave()
+            defer { gate.enter() }
             if c.pointee.req_a.2 != 0 {
                 machine.portWrite(
                     port: UInt16(truncatingIfNeeded: c.pointee.req_a.0), size: Int(c.pointee.req_a.1),
@@ -1232,6 +1238,8 @@ public final class Engine {
                 c.pointee.x.0, c.pointee.x.1, c.pointee.x.2, c.pointee.x.3,
                 c.pointee.x.5, c.pointee.x.6, c.pointee.x.7,
             ]
+            gate.leave()
+            defer { gate.enter() }
             if machine.vmport(regs: &regs, port: port, size: size, isWrite: isWrite) {
                 c.pointee.x.0 = regs[0]
                 c.pointee.x.1 = regs[1]
