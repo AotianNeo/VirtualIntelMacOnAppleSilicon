@@ -1008,6 +1008,8 @@ typedef NS_ENUM(uint8_t, VIMResolutionKind) {
     BOOL _dndReadySnapshot;
     BOOL _dndActiveSnapshot;
     BOOL _autoFitEnabled;
+    BOOL _resolutionRequestsEnabled;
+    BOOL _guestResolutionCapableSnapshot;
     BOOL _autoDisplayScalingEnabled;
     BOOL _guestSupportsLiveDisplayScaling;
     uint32_t _lastAppliedDisplayScalePercent;
@@ -1114,6 +1116,7 @@ typedef NS_ENUM(uint8_t, VIMResolutionKind) {
     _clipboardSyncEnabled = YES;
     _dragAndDropEnabled = YES;
     _autoFitEnabled = YES;
+    _resolutionRequestsEnabled = YES;
     _lastSyncedChangeCount = -1;
     _lastV1SyncedChangeCount = -1;
 
@@ -1698,6 +1701,7 @@ typedef NS_ENUM(uint8_t, VIMResolutionKind) {
     _resServerApp = @"";
     _guestCanDisplayTopology = NO;
     _guestCanResolutionSet = NO;
+    [self refreshGuestResolutionCapableOnQueue];
     _hgfsDndCapable = NO;
     _hgfsToolboxCapable = NO;
     [self finishResolutionOnQueue];
@@ -2189,18 +2193,21 @@ typedef NS_ENUM(uint8_t, VIMResolutionKind) {
             } else if ([_resServerApp isEqualToString:srvStr]) {
                 _resServerApp = @"";
             }
+            [self refreshGuestResolutionCapableOnQueue];
         }
         reply = [self rpciStringReply:@"1 "];
     } else if (strncmp(reqCStr, "tools.capability.display_topology_set ", 38) == 0) {
         unsigned int val = 0;
         if (sscanf(reqCStr + 38, "%u", &val) == 1) {
             _guestCanDisplayTopology = (val >= 2);
+            [self refreshGuestResolutionCapableOnQueue];
         }
         reply = [self rpciStringReply:@"1 "];
     } else if (strncmp(reqCStr, "tools.capability.resolution_set ", 32) == 0) {
         unsigned int val = 0;
         if (sscanf(reqCStr + 32, "%u", &val) == 1) {
             _guestCanResolutionSet = (val != 0);
+            [self refreshGuestResolutionCapableOnQueue];
         }
         reply = [self rpciStringReply:@"1 "];
     } else if (strncmp(reqCStr, "tools.set.version ", 18) == 0) {
@@ -2269,6 +2276,18 @@ typedef NS_ENUM(uint8_t, VIMResolutionKind) {
         return [ch.app isEqualToString:@"toolbox"];
     }
     return YES;
+}
+
+- (void)refreshGuestResolutionCapableOnQueue
+{
+    BOOL capable = (_guestCanDisplayTopology || _guestCanResolutionSet || _resServerApp.length > 0);
+    os_unfair_lock_lock(&_propLock);
+    BOOL changed = (_guestResolutionCapableSnapshot != capable);
+    _guestResolutionCapableSnapshot = capable;
+    os_unfair_lock_unlock(&_propLock);
+    if (changed) {
+        [self notifyStateChanged];
+    }
 }
 
 - (void)refreshIdentifiedTCLOAppsSnapshotOnQueue
@@ -3047,7 +3066,8 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
                (!ch.identified || [ch.app isEqualToString:@"toolbox"])) {
         nextCmd = _globalTcloPending.firstObject;
         [_globalTcloPending removeObjectAtIndex:0];
-    } else if (_pendingResActive && (_resolutionKind != VIMResolutionAutoFit || self.autoFitEnabled) &&
+    } else if (_pendingResActive && self.resolutionRequestsEnabled &&
+               (_resolutionKind != VIMResolutionAutoFit || self.autoFitEnabled) &&
                [self channelOwnsResolutionOnQueue:ch]) {
         const char *envCmd = getenv("VMPORT_RES_CMD");
         BOOL useTopo = _guestCanDisplayTopology && !_pendingResFallback &&
@@ -3109,7 +3129,7 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
     if (_resolutionKind == VIMResolutionHzNudge) {
         [self queueHzRestoreOnQueue];
     } else if (_resolutionKind == VIMResolutionAutoFit && self.autoFitEnabled &&
-               !_waitingForVmusr && _pendingResRetryLeft > 0) {
+               self.resolutionRequestsEnabled && !_waitingForVmusr && _pendingResRetryLeft > 0) {
         // Keep the latest target across the channel's reset/ATR handshake.
         // The channel still owns its old deadline and rejects stale replies.
         _resolutionGeneration++;
@@ -3156,7 +3176,7 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
 
 - (void)queueResolutionOnQueue:(uint32_t)width height:(uint32_t)height
 {
-    if (!self.autoFitEnabled || _peerFD < 0 || width == 0 || height == 0) return;
+    if (!self.autoFitEnabled || !self.resolutionRequestsEnabled || _peerFD < 0 || width == 0 || height == 0) return;
     [self expireResolutionOnQueue];
     if (_resolutionKind != VIMResolutionIdle) {
         // Deduplicate the host's request and QEMU's matching REQUEST_RES echo.
@@ -3181,7 +3201,7 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
 
 - (void)triggerHzSyncOnQueue:(uint32_t)width height:(uint32_t)height
 {
-    if (_peerFD < 0 || width < 640 || height < 480) return;
+    if (!self.resolutionRequestsEnabled || _peerFD < 0 || width < 640 || height < 480) return;
     [self expireResolutionOnQueue];
     // An active resize already prompts refresh negotiation. Repeated refresh
     // requests during a nudge must also retain its original restore target.
@@ -4821,7 +4841,7 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
 
 - (void)requestGuestResolution:(CGSize)pixels
 {
-    if (!self.autoFitEnabled) {
+    if (!self.autoFitEnabled || !self.resolutionRequestsEnabled) {
         return;
     }
     long w = llround(pixels.width);
@@ -4879,6 +4899,9 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
 
 - (void)requestHzSyncForSize:(CGSize)pixels
 {
+    if (!self.resolutionRequestsEnabled) {
+        return;
+    }
     long w = llround(pixels.width);
     long h = llround(pixels.height);
     if (w < 640 || h < 480 || w > 16384 || h > 16384) {
@@ -5204,6 +5227,36 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *VIMParseVixProcessesRepl
     BOOL e = _autoFitEnabled;
     os_unfair_lock_unlock(&_propLock);
     return e;
+}
+
+- (BOOL)resolutionRequestsEnabled
+{
+    os_unfair_lock_lock(&_propLock);
+    BOOL e = _resolutionRequestsEnabled;
+    os_unfair_lock_unlock(&_propLock);
+    return e;
+}
+
+- (void)setResolutionRequestsEnabled:(BOOL)enabled
+{
+    os_unfair_lock_lock(&_propLock);
+    BOOL changed = (_resolutionRequestsEnabled != enabled);
+    _resolutionRequestsEnabled = enabled;
+    os_unfair_lock_unlock(&_propLock);
+
+    if (changed && !enabled) {
+        dispatch_async(_queue, ^{
+            [self finishResolutionOnQueue];
+        });
+    }
+}
+
+- (BOOL)guestResolutionCapable
+{
+    os_unfair_lock_lock(&_propLock);
+    BOOL capable = (_connected && _guestResolutionCapableSnapshot);
+    os_unfair_lock_unlock(&_propLock);
+    return capable;
 }
 
 - (void)setAutoFitEnabled:(BOOL)enabled
