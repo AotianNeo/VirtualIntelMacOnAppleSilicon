@@ -315,6 +315,8 @@ static bool hpet_validate_num_timers(void *opaque, int version_id)
     return s->num_timers == s->num_timers_save;
 }
 
+static void hpet_arm(HPETTimer *t, uint64_t tick);
+
 static int hpet_post_load(void *opaque, int version_id)
 {
     HPETState *s = opaque;
