@@ -125,7 +125,7 @@ static void check_sample_batches(void) {
     reset_jobs();
     cursor = (T2SampleCursor){0};
     for (u32 i = 40; i < 60; ++i)
-        assert(t2_prio_add_locked(t2_t1_map_find(i)));
+        t2_prio_add_locked(t2_t1_map_find(i));
     enqueue_samples(0, 40, 1);
     enqueue_samples(0, 0, 24);
     enqueue_samples(1, 0, 1);
@@ -154,6 +154,73 @@ static void check_sample_batches(void) {
     t2_ctx = NULL;
 }
 
+static void check_fifo_no_starvation(void) {
+    // 18 initial jobs + 16 new arrivals per batch for 64 batches:
+    // FIFO ordering guarantees job 1 completes in batch 1 and job 17 completes in batch 2.
+    T2LoopDesc *saved = t2_buckets[0];
+    t2_buckets[0] = calloc(2048, sizeof(T2LoopDesc));
+    assert(t2_buckets[0]);
+    t2_on_flush(true, -1, false, 4, 2);
+    u32 next_id = 0;
+    for (u32 i = 0; i < 18; ++i, ++next_id) {
+        register_at(next_id, next_id * 5);
+        t2_prio_add_locked(t2_t1_map_find(next_id));
+    }
+    T2SampleCursor cursor = {0};
+    T2LoopDesc batch[16];
+    for (u32 b = 0; b < 64; ++b) {
+        pthread_mutex_lock(&t2_meta_lock);
+        int n = t2_collect_batch_locked(batch, 16, 1, t2_pending_prio_cnt != 0, false, 2000 + b, &cursor);
+        assert(n == 16);
+        for (int i = 0; i < n; ++i) {
+            assert(batch[i].t1_idx == b * 16U + (u32)i);
+            T2LoopDesc *ld = t2_t1_map_find(batch[i].t1_idx);
+            assert(ld && ld->state == T2_COMPILING);
+            t2_finish_locked(ld, T2_RES_PROMOTED);
+        }
+        pthread_mutex_unlock(&t2_meta_lock);
+        if (b == 0)
+            assert(t2_t1_map_find(1)->state == T2_PROMOTED);
+        if (b == 1)
+            assert(t2_t1_map_find(17)->state == T2_PROMOTED);
+        for (u32 i = 0; i < 16; ++i, ++next_id) {
+            register_at(next_id, next_id * 5);
+            t2_prio_add_locked(t2_t1_map_find(next_id));
+        }
+        assert(t2_pending_prio_cnt == 18);
+    }
+    // Verify FIFO ordering and unlink integrity on the pending-IC list too.
+    t2_on_flush(true, -1, false, 5, 2);
+    for (u32 i = 0; i < 18; ++i) {
+        register_at(i, i * 5);
+        T2LoopDesc *ld = t2_t1_map_find(i);
+        t2_claim_locked(ld);
+        t2_finish_locked(ld, T2_RES_DEFER_IC);
+    }
+    assert(t2_pending_ic_cnt == 18 && t2_pending_ic_list.head == 0 && t2_pending_ic_list.tail == 17);
+    // Out-of-order insert shifts live descriptors via memmove; t1_idx links must stay intact.
+    register_at(100, 1);
+    t2_on_kill(100);
+    // Unlink head, middle, and tail cleanly.
+    t2_on_kill(0);
+    t2_on_kill(9);
+    t2_on_kill(17);
+    assert(t2_pending_ic_cnt == 15 && t2_pending_ic_list.head == 1 && t2_pending_ic_list.tail == 16);
+    u32 cur = t2_pending_ic_list.head, seen = 0, last_id = 0;
+    while (cur != T2_IDX_NONE) {
+        T2LoopDesc *ld = t2_t1_map_find(cur);
+        assert(ld && ld->has_pending_ic && ld->t1_idx > last_id);
+        last_id = ld->t1_idx;
+        cur = ld->pic_next;
+        seen++;
+    }
+    assert(seen == 15);
+    check_counts();
+    t2_on_flush(true, -1, false, 6, 2);
+    free(t2_buckets[0]);
+    t2_buckets[0] = saved;
+}
+
 int main(void) {
     t2_is_enabled = true;
     mach_timebase_info(&t2_tb);
@@ -174,7 +241,7 @@ int main(void) {
         t2_finish_locked(ld, T2_RES_DEFER_IC);
         assert(ld->attempts == 0 && ld->ic_defer_cnt == 1);
         if (i % 2 == 0)
-            assert(t2_prio_add_locked(ld));
+            t2_prio_add_locked(ld);
         check_counts();
     }
     assert(t2_pending_ic_cnt == 96 && t2_pending_prio_cnt == 48);
@@ -202,6 +269,7 @@ int main(void) {
     t2_on_flush(true, -1, false, 3, 2);
     assert(!t2_t1_map_find(1));
     check_sample_batches();
+    check_fifo_no_starvation();
     free(t2_t1_map);
     free(t2_buckets[0]);
     puts("PASS Tier-2 pending counters, invalidation, out-of-order registration, sample scheduling and AOT priority flags");
