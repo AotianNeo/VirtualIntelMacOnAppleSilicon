@@ -247,6 +247,7 @@ typedef struct DisplayChangeListenerOps {
 
 struct DisplayChangeListener {
     uint64_t update_interval;
+    /* Adapted from AotianNeo/VirtualIntelMacOnAppleSilicon@5657dbb6 */
     uint64_t update_interval_ns;
     const DisplayChangeListenerOps *ops;
     DisplayState *ds;
@@ -287,12 +288,19 @@ void qemu_console_register_listener(QemuConsole *con,
                                     const DisplayChangeListenerOps *ops);
 void qemu_console_listener_set_refresh(DisplayChangeListener *dcl,
                                        uint64_t interval);
-void qemu_console_listener_set_refresh_ns(DisplayChangeListener *dcl, uint64_t ns);
+void qemu_console_listener_set_refresh_ns(DisplayChangeListener *dcl,
+                                          uint64_t interval_ns);
 void qemu_console_unregister_listener(DisplayChangeListener *dcl);
 
 bool qemu_console_ui_info_supported(const QemuConsole *con);
 const QemuUIInfo *qemu_console_get_ui_info(const QemuConsole *con);
 int qemu_console_set_ui_info(QemuConsole *con, QemuUIInfo *info, bool delay);
+/* Re-deliver frontend geometry even when it matches con->ui_info.
+ * Guests can boot into a driver fallback before they are ready to consume the
+ * first notification, so an explicit "this is still the requested size"
+ * handshake must update con->ui_info and schedule the coalesced ui_timer
+ * instead of being elided as a duplicate. */
+int qemu_console_reannounce_ui_info(QemuConsole *con, const QemuUIInfo *info);
 
 void qemu_console_update(QemuConsole *con, int x, int y, int w, int h);
 void qemu_console_update_full(QemuConsole *con);

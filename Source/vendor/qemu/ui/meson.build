@@ -46,16 +46,20 @@ libui_sources = files(
     'vgafont.c',
     'vim-host-bridge.c',
   )
+libui_darwin_deps = []
 if pixman.found()
   libui_sources += files('cp437.c', 'vt100.c')
   if host_os == 'darwin'
-    libui_sources += files('vim-display.c')
+    libui_sources += files('vim-display.c', 'vim-display-metal.m')
+    libui_darwin_deps += dependency('appleframeworks',
+                                    modules: ['IOSurface', 'Metal', 'CoreFoundation'])
   endif
 endif
 libui = static_library('qemuui', libui_sources + genh,
-  dependencies: [pixman, spice_headers],
+  dependencies: [pixman, spice_headers, opengl] + libui_darwin_deps,
   build_by_default: false)
-ui = declare_dependency(objects: libui.extract_all_objects(recursive: false), dependencies: [pixman])
+ui = declare_dependency(objects: libui.extract_all_objects(recursive: false),
+                        dependencies: [pixman] + libui_darwin_deps)
 system_ss.add(png)
 system_ss.add(files(
   'input-barrier.c',

@@ -14,6 +14,7 @@ enum { APPLE_GFX_APP_HELLO = 1, APPLE_GFX_APP_FRAME = 2,
        APPLE_GFX_APP_CURSOR_GLYPH = 5, APPLE_GFX_APP_SET_MODE = 6,
        APPLE_GFX_APP_DISPLAY_POWER = 7, APPLE_GFX_APP_POWER_FRAME = 8,
        APPLE_GFX_APP_GUEST_POWER = 9,
+       APPLE_GFX_APP_SET_REFRESH = 10,
        APPLE_GFX_APP_WINDOW_VISIBILITY = 11,
        APPLE_GFX_APP_IOSURFACE_SLOT = 12,
        APPLE_GFX_APP_VSYNC_ARM = 14,
@@ -25,7 +26,10 @@ enum { APPLE_GFX_APP_HELLO = 1, APPLE_GFX_APP_FRAME = 2,
  * other fields zero; no ACK. POWER_FRAME is FRAME with reserved=power epoch.
  * ACK still uses the frame sequence, not its power epoch. Legacy FRAME has
  * reserved=0 and is accepted only before the first power transition. */
-/* SET_MODE: width/height are requested backing pixels; remaining fields zero. */
+/* SET_MODE: width/height are requested backing pixels; stride=logical_scale;
+ * remaining fields zero. */
+/* SET_REFRESH: width is refresh rate in millihertz (24000..240000);
+ * remaining fields zero. */
 /* CURSOR_STATE: width is visibility (0/1); height/stride are the guest's own
  * tracked cursor position (x/y, in current-mode guest pixels - authoritative,
  * already past guest OS pointer acceleration); reserved is zero.

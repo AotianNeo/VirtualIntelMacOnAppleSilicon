@@ -21,7 +21,11 @@
 #include "hw/virtio/virtio-gpu-pixman.h"
 
 #include "ui/egl-helpers.h"
+#ifdef __APPLE__
+#include "ui/vim-display.h"
+#endif
 
+#define VIRGL_RENDERER_UNSTABLE_APIS
 #include <virglrenderer.h>
 
 /*
@@ -190,6 +194,13 @@ virtio_gpu_virgl_map_resource_blob(VirtIOGPU *g,
     switch (ret) {
     case 0:
         res->map_fixed = gl->hostmem_mmap + offset;
+        {
+            extern void hvdbt_remap_hostmem_blob(uint64_t offset, void *host_ptr, uint64_t size)
+                __attribute__((weak));
+            if (hvdbt_remap_hostmem_blob) {
+                hvdbt_remap_hostmem_blob(offset, res->map_fixed, res->base.blob_size);
+            }
+        }
         return 0;
 
     case -EOPNOTSUPP:
@@ -200,6 +211,8 @@ virtio_gpu_virgl_map_resource_blob(VirtIOGPU *g,
         break;
 
     default:
+        fprintf(stderr, "virtio-gpu: map_fixed res=%u off=0x%llx failed: %d (%s)\n",
+                res->base.resource_id, (unsigned long long)offset, ret, strerror(-ret));
         qemu_log_mask(LOG_GUEST_ERROR,
                       "%s: failed to map(fixed) virgl resource: %s\n",
                       __func__, strerror(-ret));
@@ -244,6 +257,7 @@ virtio_gpu_virgl_unmap_resource_blob(VirtIOGPU *g,
 
 #if VIRGL_HAS_MAP_FIXED
     if (res->map_fixed) {
+        VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
         if (mmap(res->map_fixed, res->base.blob_size, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
                  -1, 0) == MAP_FAILED) {
@@ -251,6 +265,14 @@ virtio_gpu_virgl_unmap_resource_blob(VirtIOGPU *g,
             error_report("%s: failed to unmap(fixed) virgl resource: %s",
                           __func__, strerror(-ret));
             return ret;
+        }
+        {
+            extern void hvdbt_remap_hostmem_blob(uint64_t offset, void *host_ptr, uint64_t size)
+                __attribute__((weak));
+            if (hvdbt_remap_hostmem_blob && gl->hostmem_mmap) {
+                uint64_t off = (uint64_t)((uint8_t *)res->map_fixed - (uint8_t *)gl->hostmem_mmap);
+                hvdbt_remap_hostmem_blob(off, res->map_fixed, res->base.blob_size);
+            }
         }
 
         res->map_fixed = NULL;
@@ -566,6 +588,51 @@ static void virgl_cmd_resource_flush(VirtIOGPU *g,
     }
 }
 
+#if defined(HAVE_VIRGL_RENDERER_NATIVE_SCANOUT) && defined(__APPLE__)
+static void virgl_release_metal_scanout_cb(void *handle)
+{
+    virgl_renderer_release_handle_for_scanout(VIRGL_NATIVE_HANDLE_METAL_TEXTURE,
+                                              handle);
+}
+
+static bool virgl_scanout_native_metal(VirtIOGPU *g,
+                                       uint32_t scanout_id,
+                                       uint32_t resource_id,
+                                       uint32_t width, uint32_t height,
+                                       uint32_t virgl_format,
+                                       uint32_t padding,
+                                       uint32_t stride, uint32_t offset,
+                                       const struct virtio_gpu_rect *r)
+{
+    struct virtio_gpu_scanout *scanout = &g->parent_obj.scanout[scanout_id];
+    enum virgl_renderer_native_handle_type type;
+    virgl_renderer_native_handle handle = NULL;
+
+    type = virgl_renderer_create_handle_for_scanout(resource_id,
+                                                    width,
+                                                    height,
+                                                    virgl_format,
+                                                    padding,
+                                                    stride,
+                                                    offset,
+                                                    &handle);
+    if (type == VIRGL_NATIVE_HANDLE_METAL_TEXTURE && handle) {
+        if (vim_display_set_metal_scanout(scanout->con, handle,
+                                          virgl_release_metal_scanout_cb,
+                                          r->x, r->y, r->width, r->height)) {
+            g->parent_obj.enable = 1;
+            qemu_console_resize(scanout->con, r->width, r->height);
+            scanout->resource_id = resource_id;
+            return true;
+        }
+    }
+    if (type != VIRGL_NATIVE_HANDLE_NONE && handle) {
+        virgl_renderer_release_handle_for_scanout(type, handle);
+    }
+    return false;
+}
+#endif
+
 static void virgl_cmd_set_scanout(VirtIOGPU *g,
                                   struct virtio_gpu_ctrl_command *cmd)
 {
@@ -584,12 +651,15 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID;
         return;
     }
-    g->parent_obj.enable = 1;
 
     if (!ss.resource_id) {
-        virtio_gpu_disable_scanout(g, ss.scanout_id);
+        if (g->parent_obj.enable) {
+            virtio_gpu_disable_scanout(g, ss.scanout_id);
+        }
         return;
     }
+
+    g->parent_obj.enable = 1;
 
 #if VIRGL_VERSION_MAJOR >= 1
     struct virgl_renderer_resource_info_ext ext;
@@ -616,6 +686,16 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
     }
 
     virtio_gpu_release_scanout_dmabuf(g, ss.scanout_id);
+
+#if defined(HAVE_VIRGL_RENDERER_NATIVE_SCANOUT) && defined(__APPLE__)
+    if (virgl_scanout_native_metal(g, ss.scanout_id, ss.resource_id,
+                                   info.width, info.height,
+                                   info.virgl_format, 0, info.stride, 0,
+                                   &ss.r)) {
+        virgl_renderer_force_ctx_0();
+        return;
+    }
+#endif
 
     qemu_console_resize(g->parent_obj.scanout[ss.scanout_id].con,
                         ss.r.width, ss.r.height);
@@ -1016,7 +1096,9 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
     }
 
     if (ss.resource_id == 0) {
-        virtio_gpu_disable_scanout(g, ss.scanout_id);
+        if (g->parent_obj.enable) {
+            virtio_gpu_disable_scanout(g, ss.scanout_id);
+        }
         return;
     }
 
@@ -1025,6 +1107,14 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
                                          &cmd->error)) {
         return;
     }
+
+#if defined(HAVE_VIRGL_RENDERER_NATIVE_SCANOUT) && defined(__APPLE__)
+    if (virgl_scanout_native_metal(g, ss.scanout_id, ss.resource_id,
+                                   ss.width, ss.height, ss.format, ss.padding,
+                                   ss.strides[0], ss.offsets[0], &ss.r)) {
+        return;
+    }
+#endif
 
     res = virtio_gpu_virgl_find_resource(g, ss.resource_id);
     if (!res) {
@@ -1192,22 +1282,50 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
     }
 }
 
+static bool virgl_fence_is_ring(struct virtio_gpu_ctrl_command *cmd)
+{
+#if VIRGL_VERSION_MAJOR >= 1
+    return cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX;
+#else
+    return false;
+#endif
+}
+
 static void virgl_write_fence(void *opaque, uint32_t fence)
 {
     VirtIOGPU *g = opaque;
-    struct virtio_gpu_ctrl_command *cmd, *tmp;
+    struct virtio_gpu_ctrl_command *cmd, *tmp, *last = NULL;
+
+    /*
+     * virglrenderer retires the context-0 fences in the order they were
+     * created and reports the last of a run it retired together, so every
+     * fenced command queued before the one carrying `fence` is complete,
+     * whatever its id: a guest may number its commands in another order
+     * than the one it submits them in.  Completing by id instead leaves an
+     * earlier command with a higher id waiting for an unrelated later fence
+     * (forever, when the guest waits for it before submitting more), and
+     * completes a later command with a lower id before it has run.
+     *
+     * Commands sharing the id were merged into the one report, so the last
+     * of them is where the run ends.  A fence no queued command carries
+     * was retired with a later one already (its command went with that
+     * fence), and completes nothing.  virglrenderer narrows the ids to 32
+     * bits, so only their low halves are compared.
+     */
+    QTAILQ_FOREACH(cmd, &g->fenceq, next) {
+        if (!virgl_fence_is_ring(cmd) &&
+            (uint32_t)cmd->cmd_hdr.fence_id == fence) {
+            last = cmd;
+        }
+    }
+    if (!last) {
+        return;
+    }
 
     QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
-        /*
-         * the guest can end up emitting fences out of order
-         * so we should check all fenced cmds not just the first one.
-         */
-#if VIRGL_VERSION_MAJOR >= 1
-        if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) {
-            continue;
-        }
-#endif
-        if (cmd->cmd_hdr.fence_id > fence) {
+        bool done = cmd == last;
+
+        if (virgl_fence_is_ring(cmd)) {
             continue;
         }
         trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
@@ -1217,6 +1335,9 @@ static void virgl_write_fence(void *opaque, uint32_t fence)
         g->inflight--;
         if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
             trace_virtio_gpu_dec_inflight_fences(g->inflight);
+        }
+        if (done) {
+            break;
         }
     }
 }
@@ -1261,8 +1382,7 @@ void virtio_gpu_virgl_reset_async_fences(VirtIOGPU *g)
 #if VIRGL_CHECK_VERSION(1, 1, 2)
 static void virtio_gpu_virgl_async_fence_bh(void *opaque)
 {
-    QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq;
-    struct virtio_gpu_ctrl_command *cmd, *tmp;
+    QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq, oldest_first;
     struct virtio_gpu_virgl_context_fence *f;
     VirtIOGPU *g = opaque;
     VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
@@ -1273,38 +1393,29 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
 
     QSLIST_MOVE_ATOMIC(&async_fenceq, &gl->async_fenceq);
 
+    /*
+     * The fences were pushed at the head, so the list runs newest first;
+     * turn it around and complete them in the order they were reported.
+     */
+    QSLIST_INIT(&oldest_first);
     while (!QSLIST_EMPTY(&async_fenceq)) {
         f = QSLIST_FIRST(&async_fenceq);
-
         QSLIST_REMOVE_HEAD(&async_fenceq, next);
+        QSLIST_INSERT_HEAD(&oldest_first, f, next);
+    }
 
-        QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
-            /*
-             * the guest can end up emitting fences out of order
-             * so we should check all fenced cmds not just the first one.
-             */
-            if (cmd->cmd_hdr.fence_id > f->fence_id) {
-                continue;
-            }
-            if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) {
-                if (cmd->cmd_hdr.ring_idx != f->ring_idx) {
-                    continue;
-                }
-                if (cmd->cmd_hdr.ctx_id != f->ctx_id) {
-                    continue;
-                }
-            }
-            virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
-            QTAILQ_REMOVE(&g->fenceq, cmd, next);
-            g_free(cmd);
+    while (!QSLIST_EMPTY(&oldest_first)) {
+        f = QSLIST_FIRST(&oldest_first);
+
+        QSLIST_REMOVE_HEAD(&oldest_first, next);
+
+        if (f->ring_idx == UINT32_MAX) {
+            virgl_write_fence(g, (uint32_t)f->fence_id);
+        } else {
+            virgl_write_context_fence(g, f->ctx_id, f->ring_idx, f->fence_id);
         }
 
-        trace_virtio_gpu_fence_resp(f->fence_id);
         g_free(f);
-        g->inflight--;
-        if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
-            trace_virtio_gpu_dec_inflight_fences(g->inflight);
-        }
     }
 }
 
@@ -1421,7 +1532,21 @@ static void virtio_gpu_fence_poll(void *opaque)
     virgl_renderer_poll();
     virtio_gpu_process_cmdq(g);
     if (!QTAILQ_EMPTY(&g->cmdq) || !QTAILQ_EMPTY(&g->fenceq)) {
-        timer_mod(gl->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);
+        uint64_t period_ms = 1;
+        if (gl->async_fence_enabled) {
+            struct virtio_gpu_ctrl_command *cmd;
+            bool poll_needed = !QTAILQ_EMPTY(&g->cmdq);
+            QTAILQ_FOREACH(cmd, &g->fenceq, next) {
+                if (!(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX)) {
+                    poll_needed = true;
+                    break;
+                }
+            }
+            if (!poll_needed) {
+                period_ms = 100;
+            }
+        }
+        timer_mod(gl->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + period_ms);
     }
 }
 
@@ -1492,9 +1617,28 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
     }
 #endif
 #if VIRGL_VERSION_MAJOR >= 1
+#ifdef __APPLE__
+    if (qemu_egl_display) {
+        flags |= VIRGL_RENDERER_USE_GLES;
+    }
+#endif
     if (virtio_gpu_venus_enabled(g->parent_obj.conf)) {
         flags |= VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER;
     }
+#ifdef VIRGL_RENDERER_NEPTUNE
+    if (virtio_gpu_neptune_enabled(g->parent_obj.conf)) {
+        flags |= VIRGL_RENDERER_NEPTUNE | VIRGL_RENDERER_RENDER_SERVER;
+    }
+#endif
+#if VIRGL_CHECK_VERSION(1, 1, 2)
+    if (flags & VIRGL_RENDERER_RENDER_SERVER) {
+        virtio_gpu_3d_cbs.write_fence         = virgl_write_async_fence;
+        virtio_gpu_3d_cbs.write_context_fence = virgl_write_async_context_fence;
+        flags |= VIRGL_RENDERER_ASYNC_FENCE_CB;
+        flags |= VIRGL_RENDERER_THREAD_SYNC;
+        gl->async_fence_enabled = true;
+    }
+#endif
     if (virtio_gpu_drm_enabled(g->parent_obj.conf)) {
         flags |= VIRGL_RENDERER_DRM;
 
@@ -1614,6 +1758,17 @@ GArray *virtio_gpu_virgl_get_capsets(VirtIOGPU *g)
             virtio_gpu_virgl_add_capset(capset_ids, VIRTIO_GPU_CAPSET_DRM);
         }
     }
+
+#ifdef VIRGL_RENDERER_NEPTUNE
+    if (virtio_gpu_neptune_enabled(g->parent_obj.conf)) {
+        virgl_renderer_get_cap_set(VIRTIO_GPU_CAPSET_NEPTUNE,
+                                   &capset_max_ver,
+                                   &capset_max_size);
+        if (capset_max_size) {
+            virtio_gpu_virgl_add_capset(capset_ids, VIRTIO_GPU_CAPSET_NEPTUNE);
+        }
+    }
+#endif
 
     return capset_ids;
 }
