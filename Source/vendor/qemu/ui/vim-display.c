@@ -237,7 +237,7 @@ static void vim_metal_surface_released(void *opaque, uint64_t ack_ns)
     qatomic_dec(&s->surface_in_flight);
     if (ack_ns == 0) {
         /* Failed/aborted VIMS submit: retry on next refresh/kick. */
-        s->dirty = true;
+        qatomic_set(&s->dirty, true);
     }
     if (s->timing && ack_ns > 0) {
         qatomic_inc(&s->surface_acks);
@@ -315,19 +315,30 @@ bool vim_display_set_metal_scanout(QemuConsole *con,
     if (!s || !mtl_texture || (con && s->dcl.con != con)) {
         return false;
     }
-    vim_release_metal(s);
-    vim_metal_surface_bump_generation();
+    bool scanout_changed = false;
 #ifdef CONFIG_OPENGL
+    if (s->gl_tex_id != 0) {
+        scanout_changed = true;
+    }
     s->gl_tex_id = 0;
     s->gl_backing_h = 0;
 #endif
+    if (s->metal_w != w || s->metal_h != h || s->metal_x != x || s->metal_y != y) {
+        scanout_changed = true;
+    }
+    vim_release_metal(s);
+    if (scanout_changed) {
+        /* Only bump VIMS generation on actual transport/geometry change so
+         * trailing GPU completions for routine same-size pageflips aren't dropped. */
+        vim_metal_surface_bump_generation();
+    }
     s->metal_handle = mtl_texture;
     s->metal_release = release_cb;
     s->metal_x = x;
     s->metal_y = y;
     s->metal_w = w;
     s->metal_h = h;
-    s->dirty = true;
+    qatomic_set(&s->dirty, true);
     vim_kick(s);
     return true;
 }
@@ -1004,8 +1015,8 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
         s->occluded_2d_dirty = false;
         s->dirty = true;
     }
-    if (!s->dirty || s->busy) {
-        if (s->timing && s->dirty && s->busy) {
+    if (!qatomic_read(&s->dirty) || s->busy) {
+        if (s->timing && qatomic_read(&s->dirty) && s->busy) {
             s->busy_refreshes++;
         }
         return;
@@ -1013,16 +1024,16 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
     if (s->metal_handle) {
         unsigned w = s->metal_w, h = s->metal_h;
         if (w < 320 || h < 200 || w > 8192 || h > 8192) {
-            s->dirty = false;
+            qatomic_set(&s->dirty, false);
             return;
         }
         uint64_t started = s->timing ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
         bool surf_busy = false;
+        qatomic_set(&s->dirty, false);
         qatomic_inc(&s->surface_in_flight);
         if (vim_metal_surface_submit(s->metal_handle, s->metal_x, s->metal_y,
                                      w, h, vim_metal_surface_released, s,
                                      &surf_busy)) {
-            s->dirty = false;
             if (s->timing) {
                 s->copy_ns += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - started;
                 s->frames++;
@@ -1030,6 +1041,7 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
             return;
         }
         qatomic_dec(&s->surface_in_flight);
+        qatomic_set(&s->dirty, true);
         if (surf_busy) {
             if (s->timing) {
                 s->busy_refreshes++;
@@ -1054,7 +1066,7 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
         };
         vim_send(s, &message, NULL, 0);
         s->busy = true;
-        s->dirty = false;
+        qatomic_set(&s->dirty, false);
         if (s->timing) {
             s->frames++;
             s->frame_sent = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
@@ -1366,8 +1378,11 @@ void vim_display_init(void)
             s->glctx.ops = &vim_gl_ctx_ops;
             qemu_console_set_display_gl_ctx(s->dcl.con, &s->glctx);
         } else {
-            display_opengl = 0;
-            error_report("vim-display: EGL initialization failed; disabling GL scanout");
+            /* Keep glctx registered (returning NULL contexts) instead of clearing
+             * display_opengl = 0 after early init, so VirGL realize won't assert. */
+            s->glctx.ops = &vim_gl_ctx_ops;
+            qemu_console_set_display_gl_ctx(s->dcl.con, &s->glctx);
+            error_report("vim-display: EGL initialization failed; GL scanout unavailable");
         }
     }
 

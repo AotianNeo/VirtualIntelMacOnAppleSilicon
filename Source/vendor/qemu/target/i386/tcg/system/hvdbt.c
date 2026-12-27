@@ -326,7 +326,13 @@ static void hvdbt_drain_fast_ipi_to_apic(CPUState *cs, bool include_local_irr)
             bits &= bits - 1u;
             int vec = i * 32 + b;
             if (vec >= 16) {
-                apic_deliver_sint_irq(apic, vec, (ae & mask) != 0);
+                bool is_ae = (ae & mask) != 0;
+                /* Do not coerce an already-pending ordinary IRR vector into AutoEOI. */
+                if (is_ae && apic_get_bit(apic->irr, vec) &&
+                    !apic_get_bit(apic->auto_eoi, vec)) {
+                    is_ae = false;
+                }
+                apic_deliver_sint_irq(apic, vec, is_ae);
                 drained = true;
             }
         }
@@ -1829,6 +1835,7 @@ static void hvdbt_put_state(CPUState *cs)
         APICCommonState *apic = x86_cpu->apic_state;
         bool apic_ready = apic && (apic->apicbase & MSR_IA32_APICBASE_ENABLE) &&
                           !(apic->apicbase & MSR_IA32_APICBASE_EXTD) &&
+                          (apic->spurious_vec & APIC_SV_ENABLE) &&
                           !apic->vapic_paddr;
         bool has_synic = hyperv_feat_enabled(x86_cpu, HYPERV_FEAT_SYNIC);
         bool has_stimer = hyperv_feat_enabled(x86_cpu, HYPERV_FEAT_STIMER);

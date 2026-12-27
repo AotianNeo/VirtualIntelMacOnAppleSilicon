@@ -31,6 +31,7 @@
 #include "qemu/main-loop.h"
 #include "qemu/rcu.h"
 #include "accel/tcg/handoff.h"
+#include "exec/translation-block.h"
 #include "system/cpu-timers.h"
 #include "system/memory.h"
 #include "system/address-spaces.h"
@@ -504,16 +505,23 @@ static bool x86_hv_stimer_try_post_sint_bql(X86CPU *cpu, int idx,
             }
         }
         if (posted) {
+            ram_addr_t raddr = memory_region_get_ram_addr(mr) + xlat;
             memory_region_set_dirty(mr, xlat, 40);
+            if (tcg_enabled()) {
+                tb_invalidate_phys_range(CPU(cpu), raddr, raddr + 40 - 1);
+            }
             if (tcg_handoff && tcg_handoff->note_write) {
-                tcg_handoff->note_write(memory_region_get_ram_addr(mr) + xlat,
-                                        40, false);
+                tcg_handoff->note_write(raddr, 40, false);
             }
         } else if (marked_pending) {
+            ram_addr_t raddr = memory_region_get_ram_addr(mr) + xlat;
             memory_region_set_dirty(mr, xlat, sizeof(struct hyperv_message_header));
+            if (tcg_enabled()) {
+                tb_invalidate_phys_range(CPU(cpu), raddr,
+                                         raddr + sizeof(struct hyperv_message_header) - 1);
+            }
             if (tcg_handoff && tcg_handoff->note_write) {
-                tcg_handoff->note_write(memory_region_get_ram_addr(mr) + xlat,
-                                        sizeof(struct hyperv_message_header), false);
+                tcg_handoff->note_write(raddr, sizeof(struct hyperv_message_header), false);
             }
         }
     }

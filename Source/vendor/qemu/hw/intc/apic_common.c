@@ -328,6 +328,7 @@ static int apic_pre_load(void *opaque)
      * absent.
      */
     s->wait_for_sipi = 0;
+    memset(s->auto_eoi, 0, sizeof(s->auto_eoi));
     return 0;
 }
 

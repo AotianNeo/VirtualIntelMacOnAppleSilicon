@@ -1316,14 +1316,22 @@ static void virgl_write_fence(void *opaque, uint32_t fence)
      */
     /*
      * virglrenderer retires context-0 fences in submission order and narrows
-     * fence IDs to 32 bits. Match the oldest (first) queued command carrying
-     * this 32-bit ID so a later colliding high-bit ID (e.g. 0x100000001)
-     * cannot prematurely retire unfinished commands ahead of it.
+     * fence IDs to 32 bits. Match the oldest queued command carrying `fence`
+     * and extend across immediately-adjacent duplicates sharing the exact same
+     * full 64-bit fence_id (merged reports) without jumping past a distinct
+     * high-bit collision (e.g. 0x100000001).
      */
     QTAILQ_FOREACH(cmd, &g->fenceq, next) {
         if (!virgl_fence_is_ring(cmd) &&
             (uint32_t)cmd->cmd_hdr.fence_id == fence) {
-            last = cmd;
+            if (!last) {
+                last = cmd;
+            } else if (cmd->cmd_hdr.fence_id == last->cmd_hdr.fence_id) {
+                last = cmd;
+            } else {
+                break;
+            }
+        } else if (last && !virgl_fence_is_ring(cmd)) {
             break;
         }
     }
@@ -1357,15 +1365,14 @@ static void virgl_write_context_fence(void *opaque, uint32_t ctx_id,
     VirtIOGPU *g = opaque;
     struct virtio_gpu_ctrl_command *cmd, *tmp, *last = NULL;
 
-    /* Retire per-(ctx_id, ring_idx) commands in submission order up to the
-     * reported fence_id so out-of-order guest numbering cannot complete later
-     * commands prematurely. */
+    /* Retire per-(ctx_id, ring_idx) commands in submission order up to the last
+     * queued command matching the exact 64-bit fence_id (handles both merged
+     * duplicate IDs and out-of-order guest numbering). */
     QTAILQ_FOREACH(cmd, &g->fenceq, next) {
         if ((cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) &&
             cmd->cmd_hdr.ctx_id == ctx_id && cmd->cmd_hdr.ring_idx == ring_idx &&
             cmd->cmd_hdr.fence_id == fence_id) {
             last = cmd;
-            break;
         }
     }
     if (!last) {
@@ -1564,10 +1571,16 @@ static void virtio_gpu_fence_poll(void *opaque)
             struct virtio_gpu_ctrl_command *cmd;
             bool poll_needed = !QTAILQ_EMPTY(&g->cmdq);
             QTAILQ_FOREACH(cmd, &g->fenceq, next) {
+#ifdef __APPLE__
+                /* macOS vrend lacks eventfd wakeups for ring fences; keep 1ms poll. */
+                poll_needed = true;
+                break;
+#else
                 if (!(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX)) {
                     poll_needed = true;
                     break;
                 }
+#endif
             }
             if (!poll_needed) {
                 period_ms = 100;

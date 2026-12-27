@@ -332,8 +332,10 @@ static int hpet_post_load(void *opaque, int version_id)
         qatomic_set(&t->consec_coalesced, 0);
         if (!hpet_timer_needs_host_timer(t)) {
             timer_del(t->qemu_timer);
-        } else if (timer_is_periodic(t) && period != 0) {
-            /* Re-arm on architectural comparator phase after clearing lead. */
+        } else if (timer_is_periodic(t) && period != 0 &&
+                   !(t->config & HPET_TN_SETVAL) &&
+                   timer_pending(t->qemu_timer)) {
+            /* Re-arm only already-armed periodic timers on architectural CMP phase. */
             hpet_arm(t, t->cmp64);
         }
     }
@@ -517,11 +519,12 @@ static void hpet_timer(void *opaque)
             }
         }
 
+        bool reprogrammed = false;
         if (slew) {
             kvm_reset_irq_delivered();
             update_irq(t, 1);
-            bool reprogrammed = (t->period != orig_period) ||
-                                (t->cmp64 != orig_cmp64 + skip * period);
+            reprogrammed = (t->period != orig_period) ||
+                           (t->cmp64 != orig_cmp64 + skip * period);
             if (kvm_get_irq_delivered() > 0 && !reprogrammed) {
                 qatomic_set(&t->irq_ever_delivered, true);
                 qatomic_set(&t->consec_coalesced, 0);
@@ -566,6 +569,9 @@ static void hpet_timer(void *opaque)
             update_irq(t, 1);
         }
 
+        if (reprogrammed) {
+            return;
+        }
         if (t->config & HPET_TN_32BIT) {
             t->cmp = (uint32_t)t->cmp64;
         } else {
@@ -573,10 +579,12 @@ static void hpet_timer(void *opaque)
         }
         if (hpet_enabled(t->state) && hpet_timer_needs_host_timer(t)) {
             uint64_t target_ns = hpet_get_ns(t->state, t->cmp64);
-            uint64_t min_arm_ns = (uint64_t)now_ns + 10000ULL;
             uint64_t arm_ns = (target_ns > lead_ns) ? (target_ns - lead_ns) : 0;
-            if (arm_ns < min_arm_ns) {
-                arm_ns = min_arm_ns;
+            if (lead_ns != 0) {
+                uint64_t min_arm_ns = (uint64_t)now_ns + 10000ULL;
+                if (arm_ns < min_arm_ns) {
+                    arm_ns = min_arm_ns;
+                }
             }
             hpet_arm_ns(t, arm_ns);
         }

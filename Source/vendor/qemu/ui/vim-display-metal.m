@@ -146,8 +146,15 @@ static kern_return_t vim_surface_frame_send(mach_port_t destination,
                                 sizeof(m), 0, MACH_PORT_NULL,
                                 timeout, MACH_PORT_NULL);
     if (kr != KERN_SUCCESS) {
-        /* Destroy pseudo-received message rights (incl. surface descriptor) on
-         * failed/timed-out send so kernel ports never leak. */
+        /* On pseudo-receive (MACH_SEND_TIMED_OUT), deallocate any returned
+         * MOVE_SEND_ONCE local port right (never touch our RECEIVE right) and
+         * destroy descriptor rights (e.g. surface port) to prevent leaks. */
+        if (MACH_MSGH_BITS_LOCAL(m.header.msgh_bits) == MACH_MSG_TYPE_MOVE_SEND_ONCE &&
+            m.header.msgh_local_port != MACH_PORT_NULL &&
+            m.header.msgh_local_port != reply) {
+            mach_port_deallocate(mach_task_self(), m.header.msgh_local_port);
+            m.header.msgh_local_port = MACH_PORT_NULL;
+        }
         mach_msg_destroy(&m.header);
     }
     mach_port_deallocate(mach_task_self(), capability);
@@ -234,9 +241,24 @@ static void *vim_surface_reaper_main(void *opaque)
             mach_msg_max_trailer_t trailer;
         } packet;
         memset(&packet, 0, sizeof(packet));
-        kern_return_t kr = mach_msg(&packet.m.header, MACH_RCV_MSG,
+        kern_return_t kr = mach_msg(&packet.m.header,
+                                    MACH_RCV_MSG | MACH_RCV_LARGE,
                                     0, sizeof(packet), g_port_set, 0, 0);
         if (kr == MACH_RCV_TOO_LARGE) {
+            /* Drain and destroy oversized message so it cannot wedge the port set. */
+            mach_msg_size_t big_sz = packet.m.header.msgh_size +
+                                     (mach_msg_size_t)sizeof(mach_msg_max_trailer_t);
+            if (big_sz < packet.m.header.msgh_size || big_sz > (1u << 20)) {
+                big_sz = 1u << 20;
+            }
+            mach_msg_header_t *big = (mach_msg_header_t *)calloc(1, big_sz);
+            if (big) {
+                if (mach_msg(big, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                             0, big_sz, g_port_set, 0, 0) == KERN_SUCCESS) {
+                    mach_msg_destroy(big);
+                }
+                free(big);
+            }
             continue;
         }
         if (kr != KERN_SUCCESS) {
@@ -754,8 +776,7 @@ bool vim_metal_surface_submit(void *mtl_texture,
                             dest, reply, retained_surf, gen, ticket,
                             slot_idx, w, h, 50);
                         sent = (kr == KERN_SUCCESS);
-                        if (kr == MACH_SEND_INVALID_DEST ||
-                            kr == MACH_SEND_INVALID_RIGHT) {
+                        if (kr == MACH_SEND_INVALID_DEST) {
                             dest_dead = true;
                         }
                     }
