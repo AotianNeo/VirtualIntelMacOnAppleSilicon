@@ -10,22 +10,22 @@ Signing Certificate (identical in win2022-pkg and win7-pkg):
   SHA-256:        C962E1927461EFB680D8E01E231BB7317782F411A17A8ED915959A03B9DC4772
 
 win2022-pkg (Windows 10/11/Server 2022 WDDM 2.x, test-signed for HVDBT Split-R/X DSE compat):
-  viogpu3d.sys        a70f69289a060b876efb2fb115b42441331e8106ba702afa578317b8304f98aa
+  viogpu3d.sys        bedf788c8c926df2f06519209b8c93b05929b8f3bd88fca40a26e6909dd83c54
   neptune_umd.dll     29a61a0911fb9fc53fc9c163772bf08d1ebd99303f8dfc5a8eb319d3b69b8da9
   neptune_umd_x86.dll cf0c7e4641e0c6e95d310057d81ca2a31219404cf77e87968e83bc424628b9ab
   vgpusrv.exe         b8bb0e53278b7a08bb17f4650018176b5cec3c595e85d7b242d3f2271cc34a98
   viogpuap.exe        73684ecc4e527daf8c09002477253c27b9a822b4f8056d309197abdf3da8db31
-  viogpu3d.cat        6879ebf570d53fbfa577c79da61105085570a3cdc80dfed046ec48eb893e8b02
+  viogpu3d.cat        7dd416c99217d4ab7ef0526c931bc58a5d3711ce01e09118badd1ebb9ae6011e
   viogpu3d.inf        fa98a148c197f099fac8a001b74c46e5b72d463656bc2b83790af72c554b220d
   viogpu_test.cer     c962e1927461efb680d8e01e231bb7317782f411a17a8ed915959a03b9dc4772
 
 win7-pkg (Windows 7 SP1 WDDM 1.1):
-  viogpu3d.sys        e167bee999f9df7e67fb523101043b1abcd4e1103a3940e6ea3abfcf6714bd38
+  viogpu3d.sys        e439b0ad20a4052897f4ce3b3c36563be2b0d3bce0a399108c79772153d2c375
   neptune_umd.dll     e0b6cf80b7503615330a1f5472721ca5aec20e01252c29f78accc77141f00d80
   neptune_umd_x86.dll 65ebc9f5f5abcc27dedcac826e7f3b3211ff122da2b30b493c9102f7fb986fb5
   vgpusrv.exe         18343504bcae1cc0fc2627958a0b17b5f808c1080bd86adf9576b343f6013677
   viogpuap.exe        7813c555dc4d254739b4d3b8096b5da597c2d979d21bc9afa0ea717c11d5cd7e
-  viogpu3d.cat        436127a05b233056798594da49cd6096ca82ae450afc33dc0936113be4a44f04
+  viogpu3d.cat        d9c80c9788aa3a90694b7f22541865ba322fafd1ea780a83c71ae1d65e711d57
   viogpu3d.inf        fb364caff1f8b4c9e2365a55efe8d396a53c81bf70037a58342e5aa9928ce092
   viogpu_test.cer     c962e1927461efb680d8e01e231bb7317782f411a17a8ed915959a03b9dc4772
 
@@ -33,11 +33,14 @@ Notes:
 - viogpu3d.sys rebuilt with Source/vendor/patches/viogpu-wddm-vm3d-resolution.patch
   (VMware Tools 13.1.10 D3DKMTEscape cmd=0x02/0x06/0x14/0x17/0x18/0x1f/0x20/0x21/0x24
   support, 64/60 MiB NonPagedPoolNx frameSegment fallback capped by ctrlQueue SG
-  capacity for up to 5K 5120x2880x4, m_ModeLock + exact m_CustomRefresh reporting,
-  atomic CreateFrameBufferObj swap with checked GpuObjectAttach, two-pass cmd=0x06
-  validation, verified 0x14/0x18/0x1f/0x20 layouts, and disconnect-safe ConfigChanged
-  echo suppression); viogpu3d.cat re-hashed (Authenticode SHA-1/SHA-256) and
-  re-signed with the same viogpu_test.cer (SHA-256 C962E192...).
+  capacity for up to 5K 5120x2880x4, m_ModeLock + exact m_CustomRefresh reporting
+  (and custom-slot rollback on failed modeset), atomic CreateFrameBufferObj swap
+  with AttachBacking/QueueBuffer failure propagation, two-pass cmd=0x06 validation
+  (matching FlexResolution=0 640x480 floor; clears escape flag on AddCustomMonitorMode
+  failure), verified 0x14/0x18/0x1f/0x20 layouts (0x1f reports committed custom Hz),
+  and m_scanoutConnected-gated disconnect-safe ConfigChanged echo suppression);
+  viogpu3d.cat re-hashed (Authenticode SHA-1/SHA-256) and re-signed with the same
+  viogpu_test.cer (SHA-256 C962E192...).
   m_vsyncTimerPeriod100ns intentionally remains bound to host EDID/60 Hz via
   GetActiveRefreshRate() so software VSync matches physical scanout cadence.
 - Keep Source/vendor/win7-drivers/*.inf synced with aeroglass/main (includes Win10/11 modern INFs, Win8, Win7, Vista).
