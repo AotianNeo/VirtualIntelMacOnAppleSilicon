@@ -3206,6 +3206,26 @@ void emit_int(const Insn *in, int live) {
         case OP_FENCE:
             dmb(in->sub == 0 ? 0xB : in->sub == 1 ? 0xA : 0x9);
             break;
+        case OP_SERIALIZE:
+            E(0xD5033B9Fu); // dsb ish
+            E(0xD5033FDFu); // isb
+            break;
+        case OP_RDPID:
+            // Match SVC_RDTSCP: IA32_TSC_AUX is 0; w-form zero-extends into 64-bit guest GPR without touching flags.
+            mov_reg(0, in->rm, XZR);
+            break;
+        case OP_RDRAND:
+            movimm(S0, (u64)in->sub); // 0=RDRAND, 1=RDSEED
+            movimm(S1, (u64)in->sz);  // 2, 4, or 8 bytes
+            svc(SVC_RDRAND);
+            if (in->sz == 2) {
+                bfi(1, in->rm, S0, 0, 16);
+            } else if (in->sz == 4) {
+                mov_reg(0, in->rm, S0);
+            } else {
+                mov_reg(1, in->rm, S0);
+            }
+            break;
         case OP_PREFETCH:
             break; // prefetch never faults
         case OP_CLFLUSH: {

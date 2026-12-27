@@ -134,6 +134,9 @@ enum {
     OP_SYSEXIT,
     OP_FAR, // sub 0 retf, 1 call, 2 jmp. has_imm: direct, imm the offset, disp the selector
     OP_AAD, // 32-bit BCD adjust before division (D5 imm8)
+    OP_RDRAND, // sub 0 rdrand, 1 rdseed (0F C7 /6, /7)
+    OP_RDPID, // F3 0F C7 /7 (returns IA32_TSC_AUX = 0)
+    OP_SERIALIZE, // 0F 01 E8 (dsb ish; isb)
 };
 
 enum { EXT_OP_NONE = 0, EXT_OP_GPR = 1, EXT_OP_VEC = 2, EXT_OP_MEM = 3, EXT_OP_IMM = 4 };

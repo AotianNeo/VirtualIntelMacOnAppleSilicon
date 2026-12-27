@@ -2564,6 +2564,7 @@ void tr_set_lock_hooks(void (*unlock)(void *), void (*relock)(void *), void *ctx
 static bool is_monitor_or_stop_op(u8 op) {
     switch (op) {
         case OP_BAD: case OP_UD:
+        case OP_SERIALIZE: case OP_RDRAND:
         case OP_SYSCALL: case OP_SYSRET: case OP_IRET: case OP_INT: case OP_INT3:
         case OP_HLT: case OP_CPUID: case OP_RDTSC: case OP_RDTSCP:
         case OP_RDMSR: case OP_WRMSR: case OP_CLI: case OP_STI:
@@ -2579,7 +2580,7 @@ static bool is_monitor_or_stop_op(u8 op) {
 }
 
 static inline bool is_uncond_term_op(u8 op) {
-    return op == OP_JMP || op == OP_JMPI || op == OP_RET || op == OP_BAD || op == OP_UD || op == OP_IRET;
+    return op == OP_JMP || op == OP_JMPI || op == OP_RET || op == OP_BAD || op == OP_UD || op == OP_IRET || op == OP_SERIALIZE;
 }
 
 static int idx_of_rip(const Insn *list, int count, u64 target) {
@@ -5789,7 +5790,7 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
                         tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                         break;
                     case OP_UD:
-                        svc(SVC_UD);
+                        svc(in->sub == 1 ? SVC_UD2 : SVC_UD);
                         tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                         break;
                     case OP_SSE:
@@ -8272,7 +8273,7 @@ retry_rekey:
                         tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                         break;
                     case OP_UD:
-                        svc(SVC_UD);
+                        svc(in->sub == 1 ? SVC_UD2 : SVC_UD);
                         tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
                         break;
                     case OP_SSE:

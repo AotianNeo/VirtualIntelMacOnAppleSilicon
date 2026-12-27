@@ -80,6 +80,7 @@ public func engine_create(_ config: UnsafePointer<EngineConfig>, _ ops: UnsafePo
     }
     let machine = CMachine(ops: ops.pointee)
     engine.machine = machine
+    engine.initHyperVSharedBlock()
     return OpaquePointer(Unmanaged.passRetained(Handle(engine: engine, machine: machine)).toOpaque())
 }
 
@@ -104,6 +105,7 @@ public func engine_create_secondary(_ first: OpaquePointer, _ index: UInt32, _ o
     }
     let machine = CMachine(ops: ops.pointee)
     engine.machine = machine
+    engine.initHyperVSharedBlock()
     return OpaquePointer(Unmanaged.passRetained(Handle(engine: engine, machine: machine)).toOpaque())
 }
 

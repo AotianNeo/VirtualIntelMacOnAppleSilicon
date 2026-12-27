@@ -227,6 +227,14 @@ _mon_fp_restore:
     ldp q14, q15, [x0, #224]
     ret
 
+    .globl _mon_fp_restore_low8
+_mon_fp_restore_low8:
+    ldp q0, q1, [x0, #0]
+    ldp q2, q3, [x0, #32]
+    ldp q4, q5, [x0, #64]
+    ldp q6, q7, [x0, #96]
+    ret
+
     .globl _mon_x87_spill // x0: EngineCtx.fp_d (64 bytes)
 _mon_x87_spill:
     stp d8, d9, [x0, #0]

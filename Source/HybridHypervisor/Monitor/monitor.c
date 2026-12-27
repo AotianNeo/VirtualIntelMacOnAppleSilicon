@@ -20,6 +20,7 @@ register EngineCtx *c __asm__("x18");
 void mon_hvc(void);
 void mon_fp_save(void *);
 void mon_fp_restore(void *);
+void mon_fp_restore_low8(void *);
 void mon_t2_read_pool(void *);
 void mon_x87_t2_read_scratch(void *);
 void mon_x87_spill(void *);
@@ -131,12 +132,13 @@ typedef struct {
     u32 rmap_slab_cnt;
     u32 rmap_slab[RMAP_SLAB_CAP];
     u8 fx_area[512] __attribute__((aligned(16))); // the x87 save formats, one at a time
-    // Per-vCPU 8-slot CPUID cache, invalidated on any non-HC_CPUID hostcall or CR4/XCR0/LMA change.
+    // Per-vCPU 16-slot CPUID cache, invalidated on any non-HC_CPUID hostcall or CR4/XCR0/LMA change.
     struct {
         u64 stamp;
         u32 leaf, sub, r[4];
-    } cpuid_seen[8];
+    } cpuid_seen[16];
     u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0, cpuid_lma;
+    u64 rng_state;
     // Per-vCPU SYSENTER/SYSEXIT & 64-bit SYSCALL/SYSRET translation micro-caches, invalidated by ring_tx_epoch / rs_epoch / SVC_DEAD.
     u64 ring_tx_epoch;
     u64 sysenter_site_elr, sysenter_site_rip, sysenter_site_tx_epoch;
@@ -9079,7 +9081,7 @@ static bool msr_is_monitors_read(u32 m) {
     return msr_is_monitors(m) || m == MSR_TSC ||
            (m == MSR_APIC_BASE && c->hybrid_apic_base_msr != 0) ||
            (m == MSR_CORE_THREAD_COUNT && c->msr_core_thread_count != 0) ||
-           ((m == 0x10au || m == 0x48u) && c->msr_arch_capabilities != 0) ||
+           ((m == 0x10au || m == 0x48u || m == 0x49u) && c->msr_arch_capabilities != 0) ||
            msr_is_hv_range(m) ||
            msr_is_host_freq(m) ||
            msr_is_zero_read(m);
@@ -9156,6 +9158,10 @@ static bool rdmsr(u32 m, u64 *v) {
                 *v = c->msr_spec_ctrl;
                 return true;
             }
+            break;
+        case 0x49u: // MSR_IA32_PRED_CMD: write-only
+            if (c->msr_arch_capabilities != 0)
+                return false;
             break;
     }
     if (c->hybrid && msr_is_zero_read(m)) {
@@ -10179,11 +10185,32 @@ void mon_sync(void) {
             case SVC_INT3:
                 deliver(3, 0, false, next_rip_lit(), true);
                 break;
+            case SVC_UD2:
+                x86_ud();
+                break;
             case SVC_UD:
                 if (c->hybrid)
                     stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_UD, 0, 0);
                 x86_ud();
                 break;
+            case SVC_RDRAND: {
+                u64 s = me->rng_state ^ RSR(cntvct_el0) ^ ((u64)cpu_index() << 32);
+                if (!s)
+                    s = 0x9E3779B97F4A7C15ULL;
+                s += 0x9E3779B97F4A7C15ULL;
+                me->rng_state = s;
+                u64 z = s;
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                z ^= z >> 31;
+                u64 sz = c->x[R_S1];
+                c->x[R_S0] = sz == 2 ? (u16)z : sz == 4 ? (u32)z : z;
+                // CF=1 (stored inverted in SPSR_NZCV_C: 0 -> CF=1), OF=SF=ZF=AF=PF=0 (Intel SDM Vol. 2B RDRAND/RDSEED).
+                c->spsr &= ~(0xFUL << 28);
+                c->x[R_PF] = 1;
+                c->x[R_AF] = 1;
+                break;
+            }
             case SVC_DE:
                 deliver(0, 0, false, rip_here(c->elr - 4), false);
                 break;
@@ -10341,7 +10368,24 @@ void mon_sync(void) {
             }
             case SVC_CPUID: {
                 u32 leaf = (u32)c->x[0];
-                u32 subleaf = (u32)c->x[1];
+                u32 raw_subleaf = (u32)c->x[1];
+                // Normalize subleaf=0 for architectural non-subleaf leaves; keep raw ECX for all others.
+                bool uses_sub = true;
+                switch (leaf) {
+                    case 0x00u: case 0x01u: case 0x02u: case 0x03u:
+                    case 0x05u: case 0x06u: case 0x08u: case 0x09u:
+                    case 0x0Cu: case 0x0Eu: case 0x11u: case 0x13u:
+                    case 0x15u: case 0x16u:
+                    case 0x80000000u: case 0x80000001u: case 0x80000002u:
+                    case 0x80000003u: case 0x80000004u: case 0x80000005u:
+                    case 0x80000006u: case 0x80000007u: case 0x80000008u:
+                        uses_sub = false;
+                        break;
+                    default:
+                        uses_sub = true;
+                        break;
+                }
+                u32 subleaf = uses_sub ? raw_subleaf : 0u;
                 u64 lma = (c->efer >> 10) & 1ULL;
                 if (c->cr4 != me->cpuid_cr4 || c->xcr0 != me->cpuid_xcr0 || lma != me->cpuid_lma) {
                     me->cpuid_stamp++;
@@ -10350,13 +10394,14 @@ void mon_sync(void) {
                     me->cpuid_lma = lma;
                     c->cpuid0_cached = 0;
                 }
-                __typeof__(me->cpuid_seen[0]) *seen = &me->cpuid_seen[(leaf ^ (leaf >> 29) ^ subleaf) & 7];
+                __typeof__(me->cpuid_seen[0]) *seen =
+                    &me->cpuid_seen[(leaf ^ (leaf >> 4) ^ (leaf >> 28) ^ (subleaf * 31u)) & 15u];
                 bool keep = (leaf >> 28) != 4;
                 if (!keep)
                     me->cpuid_stamp++;
                 if (!keep || seen->stamp != me->cpuid_stamp + 1 || seen->leaf != leaf || seen->sub != subleaf) {
                     c->req_a[0] = leaf;
-                    c->req_a[1] = subleaf;
+                    c->req_a[1] = raw_subleaf;
                     c->req_a[2] = ((u64)(u32)c->x[2] << 32) | (u32)c->x[3];
                     hostcall(HC_CPUID);
                     if (!smp && leaf == 0 && !c->cpuid0_cached) {

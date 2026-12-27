@@ -3847,7 +3847,8 @@ u32 *emit_fx_inline(bool save, bool wide) {
             ubfx(0, top, top, 0, 3);
         }
     }
-    for (u32 i = 0; i < 16; i++)
+    u32 n_xmm = tr_compat ? 8u : 16u;
+    for (u32 i = 0; i < n_xmm; i++)
         E((save ? STR_Q : LDR_Q) | (10 + i) << 10 | (u32)S0 << 5 | i);
     if (!save) {
         movimm(S4, 6);

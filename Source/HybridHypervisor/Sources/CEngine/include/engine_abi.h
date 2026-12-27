@@ -246,8 +246,8 @@ enum {
     SVC_IRET,
     SVC_INT, // x16 next rip, x17 vector
     SVC_INT3,
-    SVC_INTO_UNUSED,
-    SVC_UD, // #UD at this instruction, literal rip
+    SVC_UD2, // architectural UD2 (0F 0B): unconditional #UD delivered directly in EL1
+    SVC_UD, // #UD at this instruction, literal rip (hybrid mode delegates oracle to TCG)
     SVC_DE, // #DE
     SVC_GP0, // #GP(0)
     SVC_HLT,
@@ -305,6 +305,7 @@ enum {
     SVC_NM = 76, // #NM (vector 7) at rip_here(c->elr - 4)
     SVC_SIMD_TRAP = 77, // MMX/SSE/AES/SHA/LDMXCSR/STMXCSR under FP_TRAP: CR0.EM=1 -> #UD, else #NM
     SVC_AVX_TRAP = 78, // VEX vector ops under FP_TRAP: CR0.TS=1 -> #NM, else #UD
+    SVC_RDRAND = 79, // x16: 0=RDRAND 1=RDSEED, x17: operand size (2,4,8); returns value in x16, updates flags (CF=1, rest=0)
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and
@@ -745,6 +746,7 @@ typedef struct {
     uint32_t adopt_pending_mask;
     uint32_t synic_valid;
     uint32_t pad_u32;
+    uint32_t pad_align[8]; // 384 bytes (6 cache lines)
 } HvStimerHandoff __attribute__((aligned(64)));
 
 typedef struct {

@@ -83,7 +83,7 @@ static const char *x87_rare(int esc, u8 m) {
 static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
     const u8 *p = b;
     int rex = 0, sz = 4;
-    bool has_rex = false, p66 = false;
+    bool has_rex = false, any_rex = false, p66 = false;
     u8 last_mand = 0;
     in->addr32 = tr_compat;
     for (;; p++) {
@@ -92,30 +92,35 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             return;
         }
         u8 c = *p;
+        if (!tr_compat && (c & 0xF0) == 0x40) { // in 32-bit code these are inc and dec
+            rex = c & 15;
+            has_rex = true;
+            any_rex = true;
+            continue;
+        }
         if (c == 0x66) {
             p66 = true;
             sz = 2;
-        } else if (c == 0x2E || c == 0x36 || c == 0x3E || c == 0x26)
-            continue; // cs, ss, ds, es overrides are ignored in 64-bit mode
-        else if (c == 0x64)
+        } else if (c == 0x2E || c == 0x36 || c == 0x3E || c == 0x26) {
+            // cs, ss, ds, es overrides are ignored in 64-bit mode
+        } else if (c == 0x64)
             in->seg = 1;
         else if (c == 0x65)
             in->seg = 2;
         else if (c == 0x67) {
             in->addr32 = true;
             in->addr16 = tr_compat;
-        }
-        else if (c == 0xF0)
+        } else if (c == 0xF0)
             in->lock = true;
         else if (c == 0xF2 || c == 0xF3) {
             in->rep = c;
             last_mand = c;
         } else
             break;
-    }
-    if (!tr_compat && (*p & 0xF0) == 0x40) { // in 32-bit code these are inc and dec
-        rex = *p++ & 15;
-        has_rex = true;
+        // Intel SDM Vol. 2A 2.2.1: only a REX immediately preceding the opcode/escape takes effect;
+        // any legacy prefix following a REX cancels the earlier REX.
+        rex = 0;
+        has_rex = false;
     }
     if (rex & 8)
         sz = 8;
@@ -197,7 +202,7 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
         }                                                                                                              \
     } while (0)
 #define IMMSZ(s) ((s) == 8 ? 4 : (s))
-#define BADUD(msg) do { in->op = OP_UD; in->why = msg; } while (0)
+#define BADUD(msg) do { in->op = OP_UD; in->sub = 0; in->why = msg; } while (0)
     // A byte-register number 4-7 without any REX prefix means ah, ch, dh, bh.
 #define MARK_HIGH()                                                                                                    \
     do {                                                                                                               \
@@ -651,9 +656,13 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                    opc == 0x61 || opc == 0x62 || opc == 0x82 || opc == 0x9A || opc == 0xC4 || opc == 0xC5 ||
                    opc == 0xCE || opc == 0xD4 || opc == 0xD5 || opc == 0xD6 || opc == 0xEA) {
             if (opc == 0xC4 || opc == 0xC5) {
-                if (take_ext(rip, in, b, avail))
+                if (p66 || in->rep || in->lock || any_rex) {
+                    BADUD("legacy prefix before VEX");
+                } else if (take_ext(rip, in, b, avail)) {
                     return;
-                BADUD("invalid in 64-bit mode (or VEX)");
+                } else {
+                    BADUD("invalid in 64-bit mode (or VEX)");
+                }
             } else
                 BADUD("invalid in 64-bit mode (or VEX)");
         } else {
@@ -731,6 +740,9 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             in->writes = F_ARITH;
         } else if (opc == 0x0B) {
             BADUD("ud2");
+            // Architectural UD2 (0F 0B) unconditionally raises #UD when length <= 15 bytes without LOCK.
+            if (p - b <= 15 && !in->lock)
+                in->sub = 1;
         } else if (opc == 0x0D) {
             MODRM();
             in->op = in->rm_reg ? OP_UD : OP_PREFETCH;
@@ -763,6 +775,13 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             } else if (m == 0xF9) {
                 p++;
                 in->op = OP_RDTSCP;
+            } else if (m == 0xE8) {
+                p++;
+                if (p66 || in->rep || in->lock) {
+                    BADUD("serialize invalid prefix");
+                } else {
+                    in->op = OP_SERIALIZE;
+                }
             } else if (m == 0xD0 || m == 0xD1) {
                 if (take_ext(rip, in, b, avail))
                     return;
@@ -1010,6 +1029,25 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             if ((in->reg & 7) == 1 && !in->rm_reg) {
                 in->op = OP_CMPXCHG8B;
                 in->writes = F_Z;
+            } else if ((in->reg & 7) == 6 && in->rm_reg && (!mand || mand == 0x66)) {
+                // 0F C7 /6: RDRAND (both 64-bit and 32-bit compatibility mode; 16/32/64-bit operand sizes).
+                in->op = OP_RDRAND;
+                in->sub = 0;
+                in->writes = F_ARITH;
+            } else if ((in->reg & 7) == 7 && in->rm_reg) {
+                if (last_mand == 0xF3 && !p66 && !in->lock) {
+                    // F3 0F C7 /7: RDPID (32-bit zero-extended IA32_TSC_AUX, no flags modified).
+                    in->op = OP_RDPID;
+                    in->rep = 0;
+                    w = tr_compat ? 4 : 8;
+                } else if (!mand || mand == 0x66) {
+                    // 0F C7 /7: RDSEED (16/32/64-bit operand sizes).
+                    in->op = OP_RDRAND;
+                    in->sub = 1;
+                    in->writes = F_ARITH;
+                } else {
+                    set_bad(in, "0F C7 /7 invalid prefix");
+                }
             } else
                 set_bad(in, "0F C7 group entry");
         } else if (opc >= 0xC8 && opc <= 0xCF) {

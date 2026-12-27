@@ -576,6 +576,7 @@ public final class Engine {
         ctx.pointee.cr4 = (!options.hybrid && !options.kernelModel && options.tzcntLzcnt) ? 0x50620 : 0x620
         ctx.pointee.efer = 0xD01
         ctx.pointee.xcr0 = (!options.hybrid && !options.kernelModel && options.tzcntLzcnt) ? 7 : 1
+        ctx.pointee.avx_cap = options.tzcntLzcnt ? 1 : 0
         ctx.pointee.dr.6 = 0xFFFF_0FF0
         ctx.pointee.dr.7 = 0x400
     }
@@ -587,7 +588,7 @@ public final class Engine {
     static let hvCpuBaseOffset = 64
     static let hvCpuStride = 192
 
-    private func initHyperVSharedBlock() {
+    func initHyperVSharedBlock() {
         let base = priv + Self.hvSharedOffset
         if base.load(fromByteOffset: 0, as: UInt64.self) == Self.hvSharedMagic { return }
         guard let machine else { return }
