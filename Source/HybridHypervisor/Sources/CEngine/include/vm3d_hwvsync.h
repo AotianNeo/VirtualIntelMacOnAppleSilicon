@@ -100,8 +100,10 @@ void vm3d_hwvsync_set_mode(int mode); // -1 = auto, 0 = off, 1 = on
 int vm3d_hwvsync_get_mode(void);
 void vm3d_hwvsync_set_host_callbacks(Vm3dLiveHzFn live_hz_fn, Vm3dHostEnabledFn enabled_fn);
 
-// Fast lock-free predicates.
+// Fast predicates (`enabled`, `has_active_reentry`, `page_has_hook` are lock-free;
+// `needs_slow_path` and `match_hook` may acquire `g_hw_lock`).
 bool vm3d_hwvsync_enabled(void);
+bool vm3d_hwvsync_has_active_reentry(void);
 bool vm3d_hwvsync_needs_slow_path(int cpl, uint64_t rip);
 bool vm3d_hwvsync_page_has_hook(uint64_t page_va);
 bool vm3d_hwvsync_match_hook(uint64_t rip, Vm3dHookEntry *out);

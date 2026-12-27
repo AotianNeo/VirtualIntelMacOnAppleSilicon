@@ -6325,7 +6325,9 @@ static void tr_dse_on_mode_change(void *opaque, uint64_t gva) {
     __atomic_fetch_add(&tr_dse_inval_gen, 1ULL, __ATOMIC_RELEASE);
 }
 
-static bool tr_dse_data_walk(u64 va, u64 *gpa) {
+static bool tr_dse_data_walk_ex(u64 va, bool need_write, u64 *gpa) {
+    if (need_write && (va < 0xFFFF800000000000ULL || (walk_paging_flags & TR_WALK_LEGACY32)))
+        return false;
     if (!(walk_paging_flags & TR_WALK_LEGACY32)) {
         u64 table = walk_cr3 & X_ADDR;
         for (int level = 3; level >= 0; level--) {
@@ -6333,6 +6335,8 @@ static bool tr_dse_data_walk(u64 va, u64 *gpa) {
                 return false;
             u64 e = *(const u64 *)(ram_at(table) + ((va >> (12 + 9 * level)) & 0x1ff) * 8);
             if (!(e & X_P))
+                return false;
+            if (need_write && !(e & 2ULL)) // X_RW
                 return false;
             if (level && level < 3 && (e & X_PS)) {
                 u64 size = 1ULL << (12 + 9 * level);
@@ -6348,6 +6352,10 @@ static bool tr_dse_data_walk(u64 va, u64 *gpa) {
         return false;
     }
     return fetch_walk(va, gpa);
+}
+
+static bool tr_dse_data_walk(u64 va, u64 *gpa) {
+    return tr_dse_data_walk_ex(va, false, gpa);
 }
 
 static bool tr_dse_read_va(void *opaque, uint64_t va, void *out, size_t len) {
@@ -6546,17 +6554,33 @@ static void tr_dse_sync_pending_inval_locked(void) {
 
 static bool tr_dse_write_va(void *opaque, uint64_t va, const void *in, size_t len) {
     (void)opaque;
+    if (len == 0)
+        return true;
+    if (len > UINT64_MAX - va)
+        return false;
     const uint8_t *src = (const uint8_t *)in;
+    // Pass 1: verify every touched page is canonical kernel, writable (X_RW), and backed by RAM.
     size_t done = 0;
     while (done < len) {
         u64 cur = va + done;
         u64 gpa = 0;
-        if (!tr_dse_data_walk(cur, &gpa))
+        if (!tr_dse_data_walk_ex(cur, true, &gpa))
             return false;
         size_t page_rem = 4096U - (size_t)(cur & 0xFFFULL);
         size_t chunk = len - done < page_rem ? len - done : page_rem;
         if (!is_ram(gpa + chunk - 1))
             return false;
+        done += chunk;
+    }
+    // Pass 2: perform copy now that all pages are validated writable.
+    done = 0;
+    while (done < len) {
+        u64 cur = va + done;
+        u64 gpa = 0;
+        if (!tr_dse_data_walk_ex(cur, true, &gpa))
+            return false;
+        size_t page_rem = 4096U - (size_t)(cur & 0xFFFULL);
+        size_t chunk = len - done < page_rem ? len - done : page_rem;
         uint8_t *dst = (uint8_t *)ram_at(gpa);
         memcpy(dst, src + done, chunk);
         done += chunk;
@@ -6570,7 +6594,7 @@ static bool tr_dse_rmw_u32_va(void *opaque, uint64_t va, uint32_t and_mask, uint
     if ((va & 3ULL) != 0)
         return false;
     u64 gpa = 0;
-    if (!tr_dse_data_walk(va, &gpa) || !is_ram(gpa + 3ULL))
+    if (!tr_dse_data_walk_ex(va, true, &gpa) || !is_ram(gpa + 3ULL))
         return false;
     uint32_t *ptr = (uint32_t *)ram_at(gpa);
     uint32_t val;
@@ -6588,6 +6612,22 @@ static bool tr_dse_rmw_u32_va(void *opaque, uint64_t va, uint32_t and_mask, uint
     if (out_new)
         *out_new = val;
     return true;
+}
+
+static bool tr_vm3d_stub_has_capacity(u32 alloc_slot) {
+    u32 *start = tr_cc;
+    if (cur_part == 0 && p0_ring_enabled) {
+        u32 *slot_end = cc_base + engine_p0_slot_word_base(alloc_slot) + P0_SLOT_WORDS;
+        return start + 64 <= slot_end &&
+               p0_block_count[alloc_slot] < P0_BLOCKS_PER_SLOT &&
+               p0_pcmap_used[alloc_slot] < (alloc_slot + 1U) * P0_PCMAP_PER_SLOT;
+    }
+    u32 first_map = cur_part ? (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap) : 0;
+    u64 lim = cur_part == 1 && cc_limit >= CC_SIZE ? CC_SIZE - (4ULL << 20) : cc_limit;
+    u32 *part_end = cc_base + cur_part * CC_PART2_WORD + (u32)(lim / 4ULL);
+    return start + 64 <= part_end &&
+           hblock_count[cur_part] < PART_BLOCKS_MAX(cur_part) &&
+           pc_map_used[cur_part] < first_map + PCMAP_ENTRIES;
 }
 
 static TrResult tr_vm3d_emit_jump_block(int key, int view, int cpl, u64 rip,
@@ -6609,24 +6649,10 @@ static TrResult tr_vm3d_emit_jump_block(int key, int view, int cpl, u64 rip,
     }
 
     u32 *start = tr_cc;
-    if (cur_part == 0 && p0_ring_enabled) {
-        u32 *slot_end = cc_base + engine_p0_slot_word_base(alloc_slot) + P0_SLOT_WORDS;
-        if (start + 64 > slot_end ||
-            p0_block_count[alloc_slot] >= P0_BLOCKS_PER_SLOT ||
-            p0_pcmap_used[alloc_slot] >= (alloc_slot + 1U) * P0_PCMAP_PER_SLOT) {
-            res.needs_flush = true;
-            return res;
-        }
-    } else {
-        u32 first_map = cur_part ? (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap) : 0;
-        u64 lim = cur_part == 1 && cc_limit >= CC_SIZE ? CC_SIZE - (4ULL << 20) : cc_limit;
-        u32 *part_end = cc_base + cur_part * CC_PART2_WORD + (u32)(lim / 4ULL);
-        if (start + 64 > part_end ||
-            hblock_count[cur_part] >= PART_BLOCKS_MAX(cur_part) ||
-            pc_map_used[cur_part] >= first_map + PCMAP_ENTRIES) {
-            res.needs_flush = true;
-            return res;
-        }
+    if (!tr_vm3d_stub_has_capacity(alloc_slot)) {
+        res.key = key;
+        res.needs_flush = true;
+        return res;
     }
     u64 base_va = tr_cc_va(start);
     size_t nwords = vm3d_hwvsync_emit_jump_stub(start, 64, base_va, STUB(tr_stub_lookup),
@@ -7971,10 +7997,12 @@ retry_rekey:
             }
         }
     }
-    if (__builtin_expect(!single && vm3d_hwvsync_enabled() && cpl == 0 && !tr_compat && have_gpa0, 0)) {
+    if (__builtin_expect(!single && (vm3d_hwvsync_enabled() || vm3d_hwvsync_has_active_reentry()) &&
+                             cpl == 0 && !tr_compat && have_gpa0, 0)) {
         uint64_t hw_new_gvas[16];
         size_t hw_new_cnt = 0;
-        if (vm3d_hwvsync_discover_at_va(cpl, rip, tr_dse_read_va, NULL, hw_new_gvas, 16, &hw_new_cnt)) {
+        if (vm3d_hwvsync_enabled() &&
+            vm3d_hwvsync_discover_at_va(cpl, rip, tr_dse_read_va, NULL, hw_new_gvas, 16, &hw_new_cnt)) {
             for (size_t di = 0; di < hw_new_cnt; di++)
                 tr_vm3d_invalidate_page_locked(hw_new_gvas[di]);
         }
@@ -7985,6 +8013,12 @@ retry_rekey:
             dse_no_aot = true;
             EngineCtx *caller = tr_caller_ctx ? tr_caller_ctx : tr_dse_find_caller_ctx(view, cr3, rip);
             if (caller) {
+                // Guarantee stub capacity BEFORE vm3d_hwvsync_eval mutates guest stack/regs/irqMask/reentry.
+                if (!tr_vm3d_stub_has_capacity(alloc_slot)) {
+                    res.key = key;
+                    res.needs_flush = true;
+                    return res;
+                }
                 u32 vcpu_idx = 0;
                 if (cfg.priv && (uintptr_t)caller >= (uintptr_t)(cfg.priv + OFF_CTX)) {
                     uintptr_t delta = (uintptr_t)caller - (uintptr_t)(cfg.priv + OFF_CTX);

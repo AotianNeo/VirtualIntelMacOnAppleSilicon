@@ -206,6 +206,7 @@ typedef struct {
 } Vm3dReentrySlot;
 
 static pthread_mutex_t g_hw_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_hz_max_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_hw_mode = -1; // atomic: -1 = auto, 0 = off, 1 = on
 static Vm3dLiveHzFn g_live_hz_fn;
 static Vm3dHostEnabledFn g_host_enabled_fn;
@@ -218,18 +219,21 @@ static uint32_t g_mod_next;
 
 static Vm3dHookEntry g_hooks[VM3D_HW_MAX_HOOKS];
 static uint32_t g_hook_count; // atomic release/acquire
-static uint64_t g_hook_pages[VM3D_HW_MAX_HOOKS];
-static uint32_t g_hook_page_count;
-static uint64_t g_active_base;
-static uint32_t g_active_size;
+static uint64_t g_hook_page_seq; // seqlock: even = stable, odd = updating
+static uint64_t g_hook_pages[VM3D_HW_MAX_HOOKS]; // atomic relaxed under seqlock
+static uint32_t g_hook_page_count; // atomic relaxed under seqlock
+static uint64_t g_active_base; // atomic relaxed
+static uint32_t g_active_size; // atomic relaxed
 static uint32_t g_active_profile; // 0 none, 1 W22, 2 W7
 static uint32_t g_hook_registered_mask; // bit site_idx set when registered
+static uint64_t g_runtime_gen; // incremented on reset_runtime/init
 
 static Vm3dStubRec g_stubs[VM3D_MAX_STUB_CACHE];
 static uint32_t g_stub_count;
 static uint32_t g_stub_next;
 
 static Vm3dReentrySlot g_reentry[MAX_VCPUS][VM3D_REENTRY_DEPTH];
+static uint32_t g_active_reentries; // atomic: outstanding Hook 3 / Hook 5 Phase-1 calls
 
 static uint32_t g_wanted;
 static uint64_t g_irq_count;
@@ -292,22 +296,41 @@ static void reset_stubs_locked(void) {
     memset(g_stubs, 0, sizeof g_stubs);
 }
 
-static void reset_runtime_locked(void) {
-    g_mod_count = 0;
-    g_mod_next = 0;
+static void hook_pages_begin_write_locked(void) {
+    uint64_t seq = __atomic_load_n(&g_hook_page_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_hook_page_seq, seq + 1ULL, __ATOMIC_RELEASE);
+}
+
+static void hook_pages_end_write_locked(void) {
+    uint64_t seq = __atomic_load_n(&g_hook_page_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_hook_page_seq, seq + 1ULL, __ATOMIC_RELEASE);
+}
+
+static void clear_active_hooks_locked(void) {
     __atomic_store_n(&g_hook_count, 0u, __ATOMIC_RELEASE);
-    g_hook_page_count = 0;
-    g_active_base = 0;
-    g_active_size = 0;
+    hook_pages_begin_write_locked();
+    __atomic_store_n(&g_hook_page_count, 0u, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < VM3D_HW_MAX_HOOKS; i++)
+        __atomic_store_n(&g_hook_pages[i], 0ULL, __ATOMIC_RELAXED);
+    hook_pages_end_write_locked();
+    __atomic_store_n(&g_active_base, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_active_size, 0u, __ATOMIC_RELAXED);
     g_active_profile = 0;
     g_hook_registered_mask = 0;
+    memset(g_hooks, 0, sizeof g_hooks);
+    reset_stubs_locked();
+}
+
+static void reset_runtime_locked(void) {
+    g_runtime_gen++;
+    g_mod_count = 0;
+    g_mod_next = 0;
     g_logged_profile = 0;
     __atomic_store_n(&g_wanted, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_active_reentries, 0u, __ATOMIC_RELEASE);
     memset(g_mods, 0, sizeof g_mods);
-    memset(g_hooks, 0, sizeof g_hooks);
-    memset(g_hook_pages, 0, sizeof g_hook_pages);
     memset(g_reentry, 0, sizeof g_reentry);
-    reset_stubs_locked();
+    clear_active_hooks_locked();
 }
 
 void vm3d_hwvsync_init(Vm3dInvalidateFn inval_cb, void *inval_opaque) {
@@ -351,6 +374,8 @@ void vm3d_hwvsync_set_mode(int mode) {
     __atomic_store_n(&g_hw_mode, mode, __ATOMIC_RELEASE);
     if (old != mode) {
         changed = true;
+        if (mode == 0)
+            __atomic_store_n(&g_wanted, 0u, __ATOMIC_RELEASE);
         reset_stubs_locked();
         cb = g_hw_inval_cb;
         opaque = g_hw_inval_opaque;
@@ -376,12 +401,32 @@ bool vm3d_hwvsync_enabled(void) {
     return query_host_enabled() != 0;
 }
 
+bool vm3d_hwvsync_has_active_reentry(void) {
+    return __atomic_load_n(&g_active_reentries, __ATOMIC_ACQUIRE) != 0u;
+}
+
+static bool page_has_hook_locked(uint64_t page_va) {
+    uint64_t pg = page_va & ~0xFFFULL;
+    uint32_t pc = __atomic_load_n(&g_hook_page_count, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < pc && i < VM3D_HW_MAX_HOOKS; i++) {
+        if (__atomic_load_n(&g_hook_pages[i], __ATOMIC_RELAXED) == pg)
+            return true;
+    }
+    return false;
+}
+
 bool vm3d_hwvsync_needs_slow_path(int cpl, uint64_t rip) {
-    if (cpl != 0 || !vm3d_hwvsync_enabled())
+    if (cpl != 0)
         return false;
+    if (!vm3d_hwvsync_enabled())
+        return vm3d_hwvsync_has_active_reentry() && vm3d_hwvsync_page_has_hook(rip);
     if (vm3d_hwvsync_page_has_hook(rip))
         return true;
     pthread_mutex_lock(&g_hw_lock);
+    if (page_has_hook_locked(rip)) {
+        pthread_mutex_unlock(&g_hw_lock);
+        return true;
+    }
     for (uint32_t i = 0; i < g_mod_count; i++) {
         if (!g_mods[i].valid)
             continue;
@@ -400,21 +445,34 @@ bool vm3d_hwvsync_page_has_hook(uint64_t page_va) {
     if (__builtin_expect(hc == 0u, 1))
         return false;
     uint64_t pg = page_va & ~0xFFFULL;
-    uint32_t pc = __atomic_load_n(&g_hook_page_count, __ATOMIC_RELAXED);
-    for (uint32_t i = 0; i < pc && i < VM3D_HW_MAX_HOOKS; i++) {
-        if (__atomic_load_n(&g_hook_pages[i], __ATOMIC_RELAXED) == pg)
-            return true;
+    for (;;) {
+        uint64_t s1 = __atomic_load_n(&g_hook_page_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1ULL)
+            continue;
+        uint32_t pc = __atomic_load_n(&g_hook_page_count, __ATOMIC_RELAXED);
+        bool hit = false;
+        for (uint32_t i = 0; i < pc && i < VM3D_HW_MAX_HOOKS; i++) {
+            if (__atomic_load_n(&g_hook_pages[i], __ATOMIC_RELAXED) == pg) {
+                hit = true;
+                break;
+            }
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint64_t s2 = __atomic_load_n(&g_hook_page_seq, __ATOMIC_RELAXED);
+        if (s1 == s2)
+            return hit;
     }
-    return false;
 }
 
 bool vm3d_hwvsync_match_hook(uint64_t rip, Vm3dHookEntry *out) {
     uint32_t n = __atomic_load_n(&g_hook_count, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(n == 0u || !vm3d_hwvsync_enabled(), 1))
+    if (__builtin_expect(n == 0u, 1))
+        return false;
+    if (!vm3d_hwvsync_enabled() && !vm3d_hwvsync_has_active_reentry())
         return false;
     uint64_t base = __atomic_load_n(&g_active_base, __ATOMIC_RELAXED);
     uint32_t sz = __atomic_load_n(&g_active_size, __ATOMIC_RELAXED);
-    if (rip < base || rip - base >= sz)
+    if (base && (rip < base || rip - base >= sz))
         return false;
     pthread_mutex_lock(&g_hw_lock);
     bool found = false;
@@ -492,7 +550,7 @@ static bool verify_profile_at_va(Vm3dReadFn read_va, void *opaque, uint64_t base
     uint32_t matched = 0;
     bool paged_out = false;
     bool mismatch = false;
-    uint32_t core_matched = 0;
+    uint32_t core_mask = 0u;
     for (uint32_t i = 0; i < p->site_count; i++) {
         const Vm3dSiteSpec *s = &p->sites[i];
         uint64_t rva = s->va - p->image_base;
@@ -510,16 +568,20 @@ static bool verify_profile_at_va(Vm3dReadFn read_va, void *opaque, uint64_t base
             break;
         }
         matched |= (1u << i);
-        if (s->kind == VM3D_HK_SET_VSYNC_ENABLE || s->kind == VM3D_HK_VSYNC_DISABLE ||
-            s->kind == VM3D_HK_GET_IRQMASK || s->kind == VM3D_HK_ISR_VSYNC) {
-            core_matched++;
-        }
+        if (s->kind == VM3D_HK_SET_VSYNC_ENABLE)
+            core_mask |= 1u;
+        else if (s->kind == VM3D_HK_VSYNC_DISABLE)
+            core_mask |= 2u;
+        else if (s->kind == VM3D_HK_GET_IRQMASK)
+            core_mask |= 4u;
+        else if (s->kind == VM3D_HK_ISR_VSYNC)
+            core_mask |= 8u;
     }
     *out_matched_mask = matched;
     *out_any_paged_out = paged_out;
     *out_mismatch = mismatch;
-    // Require at least 4 core .text anchor sites matching (prevents false match on unrelated PEs).
-    return !mismatch && core_matched >= 4u;
+    // Require all 4 distinct core .text anchor kinds (prevents false match from duplicate sites).
+    return !mismatch && core_mask == 0xFu;
 }
 
 static void record_hook_page_locked(uint64_t gva, uint8_t len) {
@@ -527,14 +589,21 @@ static void record_hook_page_locked(uint64_t gva, uint8_t len) {
     uint64_t p1 = (gva + (len ? (uint64_t)len - 1ULL : 0ULL)) & ~0xFFFULL;
     uint64_t pgs[2] = { p0, p1 };
     int n = (p1 != p0) ? 2 : 1;
+    uint32_t pc = __atomic_load_n(&g_hook_page_count, __ATOMIC_RELAXED);
     for (int k = 0; k < n; k++) {
         bool exists = false;
-        for (uint32_t i = 0; i < g_hook_page_count; i++) {
-            if (g_hook_pages[i] == pgs[k]) { exists = true; break; }
+        for (uint32_t i = 0; i < pc; i++) {
+            if (__atomic_load_n(&g_hook_pages[i], __ATOMIC_RELAXED) == pgs[k]) {
+                exists = true;
+                break;
+            }
         }
-        if (!exists && g_hook_page_count < VM3D_HW_MAX_HOOKS) {
-            __atomic_store_n(&g_hook_pages[g_hook_page_count], pgs[k], __ATOMIC_RELAXED);
-            g_hook_page_count++;
+        if (!exists && pc < VM3D_HW_MAX_HOOKS) {
+            hook_pages_begin_write_locked();
+            __atomic_store_n(&g_hook_pages[pc], pgs[k], __ATOMIC_RELAXED);
+            pc++;
+            __atomic_store_n(&g_hook_page_count, pc, __ATOMIC_RELAXED);
+            hook_pages_end_write_locked();
         }
     }
 }
@@ -546,13 +615,10 @@ static bool register_profile_sites_locked(uint64_t base, uint32_t image_size,
     const Vm3dProfile *p = &g_profiles[prof_idx];
     size_t added = 0;
     if (g_active_base != base || g_active_profile != p->profile_num) {
-        __atomic_store_n(&g_hook_count, 0u, __ATOMIC_RELEASE);
-        g_hook_page_count = 0;
-        g_hook_registered_mask = 0;
+        clear_active_hooks_locked();
         __atomic_store_n(&g_active_base, base, __ATOMIC_RELAXED);
         __atomic_store_n(&g_active_size, image_size, __ATOMIC_RELAXED);
         g_active_profile = p->profile_num;
-        reset_stubs_locked();
     }
     uint32_t count = g_hook_count;
     for (uint32_t i = 0; i < p->site_count; i++) {
@@ -600,6 +666,9 @@ bool vm3d_hwvsync_discover_at_va(int cpl, uint64_t va, Vm3dReadFn read_va, void 
     int retry_mod = -1;
     uint64_t retry_base = 0;
     uint32_t retry_size = 0;
+    uint32_t retry_ts = 0;
+    uint64_t gen_snap = 0;
+    uint32_t pnum_snap = 0;
     pthread_mutex_lock(&g_hw_lock);
     for (uint32_t i = 0; i < g_mod_count; i++) {
         if (!g_mods[i].valid) continue;
@@ -620,6 +689,9 @@ bool vm3d_hwvsync_discover_at_va(int cpl, uint64_t va, Vm3dReadFn read_va, void 
             retry_mod = (int)i;
             retry_base = g_mods[i].base;
             retry_size = g_mods[i].size;
+            retry_ts = g_mods[i].timestamp;
+            gen_snap = g_runtime_gen;
+            pnum_snap = (g_active_base == retry_base) ? g_active_profile : 0u;
             break;
         }
     }
@@ -627,26 +699,65 @@ bool vm3d_hwvsync_discover_at_va(int cpl, uint64_t va, Vm3dReadFn read_va, void 
 
     if (retry_mod >= 0) {
         size_t added = 0;
-        pthread_mutex_lock(&g_hw_lock);
-        uint32_t pnum = g_active_profile;
-        pthread_mutex_unlock(&g_hw_lock);
-        if (pnum >= 1 && pnum <= 2) {
-            uint32_t pidx = pnum - 1u;
+        if (pnum_snap >= 1 && pnum_snap <= 2) {
+            uint32_t pidx = pnum_snap - 1u;
             uint32_t mask = 0;
             bool paged_out = false, mismatch = false;
-            if (verify_profile_at_va(read_va, read_opaque, retry_base, retry_size,
-                                     &g_profiles[pidx], &mask, &paged_out, &mismatch)) {
-                pthread_mutex_lock(&g_hw_lock);
-                register_profile_sites_locked(retry_base, retry_size, pidx, mask,
-                                              new_gvas, max_new, &added);
-                if (!paged_out)
+            bool ok = verify_profile_at_va(read_va, read_opaque, retry_base, retry_size,
+                                           &g_profiles[pidx], &mask, &paged_out, &mismatch);
+            pthread_mutex_lock(&g_hw_lock);
+            if (g_runtime_gen == gen_snap && g_mods[retry_mod].valid &&
+                g_mods[retry_mod].base == retry_base &&
+                g_mods[retry_mod].size == retry_size &&
+                g_mods[retry_mod].timestamp == retry_ts &&
+                g_active_profile == pnum_snap && g_active_base == retry_base) {
+                if (ok) {
+                    register_profile_sites_locked(retry_base, retry_size, pidx, mask,
+                                                  new_gvas, max_new, &added);
+                    if (!paged_out)
+                        g_mods[retry_mod].pending_retry = 0;
+                } else if (mismatch) {
                     g_mods[retry_mod].pending_retry = 0;
-                pthread_mutex_unlock(&g_hw_lock);
-            } else if (mismatch) {
-                pthread_mutex_lock(&g_hw_lock);
-                g_mods[retry_mod].pending_retry = 0;
-                pthread_mutex_unlock(&g_hw_lock);
+                    g_mods[retry_mod].is_vm3d = 0;
+                    clear_active_hooks_locked();
+                }
             }
+            pthread_mutex_unlock(&g_hw_lock);
+        } else {
+            // Initial scan hit paged-out core sites before any profile locked on.
+            uint32_t matched_prof = 0xFFFFFFFFu;
+            uint32_t matched_mask = 0;
+            bool matched_paged_out = false;
+            bool any_cand_paged_out = false;
+            for (uint32_t p = 0; p < 2u; p++) {
+                uint32_t mask = 0;
+                bool paged_out = false, mismatch = false;
+                if (verify_profile_at_va(read_va, read_opaque, retry_base, retry_size,
+                                         &g_profiles[p], &mask, &paged_out, &mismatch)) {
+                    matched_prof = p;
+                    matched_mask = mask;
+                    matched_paged_out = paged_out;
+                    break;
+                }
+                if (!mismatch && paged_out)
+                    any_cand_paged_out = true;
+            }
+            pthread_mutex_lock(&g_hw_lock);
+            if (g_runtime_gen == gen_snap && g_mods[retry_mod].valid &&
+                g_mods[retry_mod].base == retry_base &&
+                g_mods[retry_mod].size == retry_size &&
+                g_mods[retry_mod].timestamp == retry_ts) {
+                if (matched_prof != 0xFFFFFFFFu) {
+                    g_mods[retry_mod].is_vm3d = 1u;
+                    g_mods[retry_mod].pending_retry = matched_paged_out ? 1u : 0u;
+                    register_profile_sites_locked(retry_base, retry_size, matched_prof, matched_mask,
+                                                  new_gvas, max_new, &added);
+                } else if (!any_cand_paged_out) {
+                    g_mods[retry_mod].is_vm3d = 0u;
+                    g_mods[retry_mod].pending_retry = 0u;
+                }
+            }
+            pthread_mutex_unlock(&g_hw_lock);
         }
         if (out_new_count) *out_new_count = added;
         return added > 0;
@@ -678,6 +789,7 @@ bool vm3d_hwvsync_discover_at_va(int cpl, uint64_t va, Vm3dReadFn read_va, void 
     uint32_t matched_prof = 0xFFFFFFFFu;
     uint32_t matched_mask = 0;
     bool any_paged_out = false;
+    bool any_cand_paged_out = false;
     if (!patched) {
         for (uint32_t p = 0; p < 2u; p++) {
             uint32_t mask = 0;
@@ -689,6 +801,8 @@ bool vm3d_hwvsync_discover_at_va(int cpl, uint64_t va, Vm3dReadFn read_va, void 
                 any_paged_out = paged_out;
                 break;
             }
+            if (!mismatch && paged_out)
+                any_cand_paged_out = true;
         }
     }
 
@@ -715,13 +829,15 @@ bool vm3d_hwvsync_discover_at_va(int cpl, uint64_t va, Vm3dReadFn read_va, void 
             slot = (int)cand;
         }
     }
+    bool keep_retry = !patched && ((matched_prof != 0xFFFFFFFFu && any_paged_out) ||
+                                   (matched_prof == 0xFFFFFFFFu && any_cand_paged_out));
     g_mods[slot] = (Vm3dModRec){
         .base = found_base,
         .size = found_size,
         .timestamp = found_ts,
-        .is_vm3d = (matched_prof != 0xFFFFFFFFu) ? 1u : 0u,
+        .is_vm3d = (matched_prof != 0xFFFFFFFFu || keep_retry) ? 1u : 0u,
         .skipped_patched = patched ? 1u : 0u,
-        .pending_retry = (matched_prof != 0xFFFFFFFFu && any_paged_out) ? 1u : 0u,
+        .pending_retry = keep_retry ? 1u : 0u,
         .retry_ctr = 0,
         .valid = 1u,
     };
@@ -747,30 +863,37 @@ typedef struct {
 
 static bool buf_read_pe(void *opaque, uint64_t va, void *out, size_t len) {
     const BufReader *r = (const BufReader *)opaque;
-    if (va < r->image_base) return false;
+    if (va < r->image_base || r->len < 0x100) return false;
     uint64_t rva = va - r->image_base;
-    if (rva > r->len || len > r->len - (size_t)rva) return false;
-    if (r->len < 0x100 || rd_u16(r->raw) != VM3D_PE_DOS_MAGIC) return false;
+    if (rd_u16(r->raw) != VM3D_PE_DOS_MAGIC) return false;
     uint32_t pe_off = rd_u32(r->raw + 0x3C);
-    if (pe_off + 24u > r->len || rd_u32(r->raw + pe_off) != VM3D_PE_NT_SIG) return false;
+    if (pe_off < 0x40u || (size_t)pe_off > r->len || r->len - (size_t)pe_off < 24u + 64u)
+        return false;
+    if (rd_u32(r->raw + pe_off) != VM3D_PE_NT_SIG) return false;
     uint16_t num_secs = rd_u16(r->raw + pe_off + 6);
     uint16_t opt_sz = rd_u16(r->raw + pe_off + 20);
-    uint32_t hdr_sz = rd_u32(r->raw + pe_off + 24 + 60);
-    if (rva < hdr_sz && rva + len <= hdr_sz && rva + len <= r->len) {
-        memcpy(out, r->raw + rva, len);
+    if (opt_sz < 64u) return false;
+    uint32_t hdr_sz = rd_u32(r->raw + pe_off + 24u + 60u);
+    if (rva < hdr_sz && len <= (uint64_t)hdr_sz - rva &&
+        rva <= r->len && len <= r->len - (size_t)rva) {
+        memcpy(out, r->raw + (size_t)rva, len);
         return true;
     }
-    size_t sec_tbl = (size_t)pe_off + 24u + opt_sz;
-    if (sec_tbl + (size_t)num_secs * 40u > r->len) return false;
+    size_t after_opt = r->len - (size_t)pe_off - 24u;
+    size_t sec_hdr_bytes = (size_t)num_secs * 40u;
+    if ((size_t)opt_sz > after_opt || sec_hdr_bytes > after_opt - (size_t)opt_sz)
+        return false;
+    size_t sec_tbl = (size_t)pe_off + 24u + (size_t)opt_sz;
     for (uint16_t i = 0; i < num_secs; i++) {
         const uint8_t *s = r->raw + sec_tbl + (size_t)i * 40u;
         uint32_t sv = rd_u32(s + 12);
         uint32_t sraw_sz = rd_u32(s + 16);
         uint32_t sraw_ptr = rd_u32(s + 20);
-        if (rva >= sv && rva + len <= (uint64_t)sv + sraw_sz) {
-            size_t foff = (size_t)sraw_ptr + (size_t)(rva - sv);
-            if (foff + len <= r->len) {
-                memcpy(out, r->raw + foff, len);
+        if (rva >= sv && (rva - sv) < sraw_sz && len <= (uint64_t)sraw_sz - (rva - sv)) {
+            size_t rel = (size_t)(rva - sv);
+            if ((size_t)sraw_ptr <= r->len && rel <= r->len - (size_t)sraw_ptr &&
+                len <= r->len - (size_t)sraw_ptr - rel) {
+                memcpy(out, r->raw + (size_t)sraw_ptr + rel, len);
                 return true;
             }
         }
@@ -878,10 +1001,16 @@ static uint32_t helper_sync_host_hz(const Vm3dProfile *p, uint64_t base, uint64_
 
     uint64_t def_va = dev_ext + p->vsync_default_hz_offset;
     uint64_t max_va = def_va + 4ULL;
-    (void)write_u32_va(write_va, mem_opaque, def_va, live_hz);
+    if (!write_u32_va(write_va, mem_opaque, def_va, live_hz))
+        return 0u;
+    pthread_mutex_lock(&g_hz_max_lock);
     uint32_t cur_max = 0;
+    bool max_ok = true;
     if (read_u32_va(read_va, mem_opaque, max_va, &cur_max) && cur_max < live_hz)
-        (void)write_u32_va(write_va, mem_opaque, max_va, live_hz);
+        max_ok = write_u32_va(write_va, mem_opaque, max_va, live_hz);
+    pthread_mutex_unlock(&g_hz_max_lock);
+    if (!max_ok)
+        return 0u;
 
     uint32_t mhz = live_hz * 1000u;
     uint64_t mc_va = base + (p->va_mode_count - p->image_base);
@@ -949,22 +1078,24 @@ Vm3dEvalResult vm3d_hwvsync_eval(const Vm3dHookEntry *hook, uint32_t vcpu_idx,
             if (!read_va(mem_opaque, dev_ext + p->vsync_thread_offset, &vt, 1) || vt != 0u)
                 return out; // Honor guest vsyncThread=TRUE fallback
         }
-        __atomic_store_n(&g_wanted, 1u, __ATOMIC_RELEASE);
         uint32_t mask = 0;
         if (!read_u32_va(read_va, mem_opaque, dev_ext + p->irq_mask_offset, &mask))
             return out;
         if (mask == 0u) {
             // Interrupts not enabled yet; Hook 4 will OR 0x100 during VM3D_EnableInterrupts.
+            __atomic_store_n(&g_wanted, 1u, __ATOMIC_RELEASE);
             out.kind = VM3D_ACT_JUMP;
             out.target_rip = next_rip;
             return out;
         }
+        // Verify and write return address before mutating devExt->irqMask or g_wanted.
+        if (regs->x[4] < 8ULL || !write_u64_va(write_va, mem_opaque, regs->x[4] - 8ULL, next_rip))
+            return out;
         uint32_t new_mask = 0;
         if (!rmw_u32(mem_opaque, dev_ext + p->irq_mask_offset,
                      0xFFFFFFFFu, VM3D_SVGA_IRQFLAG_HOST_VSYNC, &new_mask))
             return out;
-        if (regs->x[4] < 8ULL || !write_u64_va(write_va, mem_opaque, regs->x[4] - 8ULL, next_rip))
-            return out;
+        __atomic_store_n(&g_wanted, 1u, __ATOMIC_RELEASE);
         regs->x[4] -= 8ULL;
         regs->x[2] = VM3D_SVGA_REG_IRQMASK; // edx = 0x21
         regs->x[8] = new_mask;              // r8d = devExt->irqMask
@@ -976,6 +1107,7 @@ Vm3dEvalResult vm3d_hwvsync_eval(const Vm3dHookEntry *hook, uint32_t vcpu_idx,
 
     case VM3D_HK_VSYNC_DISABLE: {
         // Hook 3: replaces `call VM3D_CancelTimer(rcx=devExt, edx=2)` (two-phase reentry).
+        // Phase 2 ALWAYS completes even if disabled mid-flight (preserves guest rsp/regs).
         Vm3dReentrySlot *slots = g_reentry[vcpu_idx];
         for (int s = (int)VM3D_REENTRY_DEPTH - 1; s >= 0; s--) {
             if (slots[s].active && slots[s].kind == VM3D_HK_VSYNC_DISABLE &&
@@ -984,6 +1116,7 @@ Vm3dEvalResult vm3d_hwvsync_eval(const Vm3dHookEntry *hook, uint32_t vcpu_idx,
                 uint64_t saved_rbx = slots[s].saved_x[3];
                 uint64_t orig_rsp = slots[s].saved_x[4];
                 slots[s].active = 0;
+                __atomic_fetch_sub(&g_active_reentries, 1u, __ATOMIC_RELEASE);
                 if (orig_rsp < 8ULL || !write_u64_va(write_va, mem_opaque, orig_rsp - 8ULL, next_rip)) {
                     regs->x[4] = orig_rsp;
                     regs->x[1] = saved_rcx;
@@ -1002,14 +1135,18 @@ Vm3dEvalResult vm3d_hwvsync_eval(const Vm3dHookEntry *hook, uint32_t vcpu_idx,
             }
         }
         if (!enabled) return out;
-        __atomic_store_n(&g_wanted, 0u, __ATOMIC_RELEASE);
         uint64_t dev_ext = regs->x[1];
-        if (!dev_ext) return out;
+        if (!dev_ext) {
+            __atomic_store_n(&g_wanted, 0u, __ATOMIC_RELEASE);
+            return out;
+        }
         uint32_t mask = 0;
         if (!read_u32_va(read_va, mem_opaque, dev_ext + p->irq_mask_offset, &mask))
             return out;
-        if (!(mask & VM3D_SVGA_IRQFLAG_HOST_VSYNC))
+        if (!(mask & VM3D_SVGA_IRQFLAG_HOST_VSYNC)) {
+            __atomic_store_n(&g_wanted, 0u, __ATOMIC_RELEASE);
             return out;
+        }
         // Find free reentry slot (skip if nested same-RIP or stack full).
         int free_idx = -1;
         for (int s = 0; s < (int)VM3D_REENTRY_DEPTH; s++) {
@@ -1019,14 +1156,16 @@ Vm3dEvalResult vm3d_hwvsync_eval(const Vm3dHookEntry *hook, uint32_t vcpu_idx,
                 free_idx = s;
         }
         if (free_idx < 0) return out;
-        uint32_t new_mask = 0;
-        if (!rmw_u32(mem_opaque, dev_ext + p->irq_mask_offset,
-                     ~VM3D_SVGA_IRQFLAG_HOST_VSYNC, 0u, &new_mask))
-            return out;
+        // Write synthetic Win64 call frame BEFORE clearing irqMask or g_wanted.
         uint64_t orig_rsp = regs->x[4];
         uint64_t rsp_aligned = 0, rsp_new = 0;
         if (!push_win64_ret(orig_rsp, rip, write_va, mem_opaque, &rsp_aligned, &rsp_new))
             return out;
+        uint32_t new_mask = 0;
+        if (!rmw_u32(mem_opaque, dev_ext + p->irq_mask_offset,
+                     ~VM3D_SVGA_IRQFLAG_HOST_VSYNC, 0u, &new_mask))
+            return out;
+        __atomic_store_n(&g_wanted, 0u, __ATOMIC_RELEASE);
         Vm3dReentrySlot *sl = &slots[free_idx];
         memset(sl, 0, sizeof *sl);
         sl->active = 1u;
@@ -1037,6 +1176,7 @@ Vm3dEvalResult vm3d_hwvsync_eval(const Vm3dHookEntry *hook, uint32_t vcpu_idx,
         sl->saved_spsr = regs->spsr;
         sl->saved_pf = regs->pf;
         sl->saved_af = regs->af;
+        __atomic_fetch_add(&g_active_reentries, 1u, __ATOMIC_RELEASE);
 
         regs->x[4] = rsp_new;
         regs->x[2] = VM3D_SVGA_REG_IRQMASK; // edx = 0x21
@@ -1061,6 +1201,7 @@ Vm3dEvalResult vm3d_hwvsync_eval(const Vm3dHookEntry *hook, uint32_t vcpu_idx,
 
     case VM3D_HK_ISR_VSYNC: {
         // Hook 5: replaces 8B `mov eax,[rbx+0x64]; xor r14d,r14d; and <esi|edi>,eax` at DIRQL.
+        // Phase 2 ALWAYS completes even if disabled mid-flight (preserves guest regs/spsr/rsp).
         Vm3dReentrySlot *slots = g_reentry[vcpu_idx];
         for (int s = (int)VM3D_REENTRY_DEPTH - 1; s >= 0; s--) {
             if (slots[s].active && slots[s].kind == VM3D_HK_ISR_VSYNC &&
@@ -1070,6 +1211,7 @@ Vm3dEvalResult vm3d_hwvsync_eval(const Vm3dHookEntry *hook, uint32_t vcpu_idx,
                 regs->pf = slots[s].saved_pf;
                 regs->af = slots[s].saved_af;
                 slots[s].active = 0;
+                __atomic_fetch_sub(&g_active_reentries, 1u, __ATOMIC_RELEASE);
                 out.kind = VM3D_ACT_JUMP;
                 out.target_rip = next_rip;
                 return out;
@@ -1124,6 +1266,7 @@ Vm3dEvalResult vm3d_hwvsync_eval(const Vm3dHookEntry *hook, uint32_t vcpu_idx,
         sl->saved_spsr = regs->spsr;
         sl->saved_pf = regs->pf;
         sl->saved_af = regs->af;
+        __atomic_fetch_add(&g_active_reentries, 1u, __ATOMIC_RELEASE);
 
         uint64_t cnt = __atomic_fetch_add(&g_irq_count, 1ULL, __ATOMIC_RELAXED) + 1ULL;
         if (cnt == 1ULL || (cnt % 1000ULL) == 0ULL) {
@@ -1152,7 +1295,7 @@ Vm3dEvalResult vm3d_hwvsync_eval(const Vm3dHookEntry *hook, uint32_t vcpu_idx,
             } else if (dev_ext) {
                 uint32_t def_hz = 0, cur_mhz = 0;
                 if (read_u32_va(read_va, mem_opaque, dev_ext + p->vsync_default_hz_offset, &def_hz) &&
-                    def_hz >= VM3D_MIN_HZ &&
+                    def_hz >= VM3D_MIN_HZ && def_hz <= VM3D_MAX_HZ &&
                     read_u32_va(read_va, mem_opaque, regs->x[2] + 0x0CULL, &cur_mhz) &&
                     (cur_mhz == 0u || cur_mhz == 60000u || cur_mhz == 64000u)) {
                     (void)write_u32_va(write_va, mem_opaque, regs->x[2] + 0x0CULL, def_hz * 1000u);
@@ -1171,19 +1314,22 @@ Vm3dEvalResult vm3d_hwvsync_eval(const Vm3dHookEntry *hook, uint32_t vcpu_idx,
         if (!scr) return out;
         uint32_t live = helper_sync_host_hz(p, base, dev_ext, regs->cr8, read_va, write_va, mem_opaque);
         if (live >= VM3D_MIN_HZ) {
-            (void)write_u32_va(write_va, mem_opaque, scr + 0x20ULL, live);
+            if (!write_u32_va(write_va, mem_opaque, scr + 0x20ULL, live))
+                return out;
             regs->x[0] = (uint64_t)live;
         } else {
             uint32_t cur_hz = 0, def_hz = 0;
-            if (read_u32_va(read_va, mem_opaque, scr + 0x20ULL, &cur_hz)) {
-                regs->x[0] = (uint64_t)cur_hz;
-                if ((cur_hz == 0u || cur_hz == 60u || cur_hz == 64u) && dev_ext &&
-                    read_u32_va(read_va, mem_opaque, dev_ext + p->vsync_default_hz_offset, &def_hz) &&
-                    def_hz >= VM3D_MIN_HZ) {
-                    (void)write_u32_va(write_va, mem_opaque, scr + 0x20ULL, def_hz);
-                    regs->x[0] = (uint64_t)def_hz;
-                }
+            if (!read_u32_va(read_va, mem_opaque, scr + 0x20ULL, &cur_hz))
+                return out;
+            uint32_t final_hz = cur_hz;
+            if ((cur_hz == 0u || cur_hz == 60u || cur_hz == 64u) && dev_ext &&
+                read_u32_va(read_va, mem_opaque, dev_ext + p->vsync_default_hz_offset, &def_hz) &&
+                def_hz >= VM3D_MIN_HZ && def_hz <= VM3D_MAX_HZ) {
+                if (!write_u32_va(write_va, mem_opaque, scr + 0x20ULL, def_hz))
+                    return out;
+                final_hz = def_hz;
             }
+            regs->x[0] = (uint64_t)final_hz;
         }
         out.kind = VM3D_ACT_JUMP;
         out.target_rip = next_rip;
@@ -1201,7 +1347,7 @@ Vm3dEvalResult vm3d_hwvsync_eval(const Vm3dHookEntry *hook, uint32_t vcpu_idx,
                 uint32_t cur_mhz = 0, def_hz = 0;
                 if (read_u32_va(read_va, mem_opaque, regs->x[4] + 0x28ULL, &cur_mhz) && cur_mhz == 60000u &&
                     read_u32_va(read_va, mem_opaque, dev_ext + p->vsync_default_hz_offset, &def_hz) &&
-                    def_hz > 60u) {
+                    def_hz > 60u && def_hz <= VM3D_MAX_HZ) {
                     (void)write_u32_va(write_va, mem_opaque, regs->x[4] + 0x28ULL, def_hz * 1000u);
                 }
             }
@@ -1315,9 +1461,15 @@ void vm3d_hwvsync_record_stub(uint32_t part, uint32_t key, uint64_t rip,
     uint8_t prs = push_rs_zero ? 1u : 0u;
     pthread_mutex_lock(&g_hw_lock);
     int slot = -1;
+    int free_hole = -1;
     uint32_t cnt = g_stub_count;
     for (uint32_t i = 0; i < cnt; i++) {
-        if (g_stubs[i].valid && g_stubs[i].part == part && g_stubs[i].key == key &&
+        if (!g_stubs[i].valid) {
+            if (free_hole < 0)
+                free_hole = (int)i;
+            continue;
+        }
+        if (g_stubs[i].part == part && g_stubs[i].key == key &&
             g_stubs[i].rip == rip && g_stubs[i].target_rip == target_rip &&
             g_stubs[i].push_rs_zero == prs) {
             slot = (int)i;
@@ -1325,7 +1477,9 @@ void vm3d_hwvsync_record_stub(uint32_t part, uint32_t key, uint64_t rip,
         }
     }
     if (slot < 0) {
-        if (cnt < VM3D_MAX_STUB_CACHE) {
+        if (free_hole >= 0) {
+            slot = free_hole;
+        } else if (cnt < VM3D_MAX_STUB_CACHE) {
             slot = (int)cnt;
             cnt++;
         } else {
@@ -1379,7 +1533,8 @@ void vm3d_hwvsync_get_stats(Vm3dHwVsyncStats *out) {
     out->hooks_registered = __atomic_load_n(&g_hook_count, __ATOMIC_RELAXED);
     out->irq_count = __atomic_load_n(&g_irq_count, __ATOMIC_RELAXED);
     out->sync_count = __atomic_load_n(&g_sync_count, __ATOMIC_RELAXED);
-    memcpy(out->hook_hits, g_stat_hook_hits, sizeof out->hook_hits);
+    for (size_t i = 0; i < 16; i++)
+        out->hook_hits[i] = __atomic_load_n(&g_stat_hook_hits[i], __ATOMIC_RELAXED);
     out->wanted = __atomic_load_n(&g_wanted, __ATOMIC_RELAXED);
     out->active_profile = g_active_profile;
     pthread_mutex_unlock(&g_hw_lock);

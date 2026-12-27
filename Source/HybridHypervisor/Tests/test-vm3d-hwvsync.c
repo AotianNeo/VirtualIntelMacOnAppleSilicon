@@ -625,6 +625,215 @@ static void test_needs_slow_path_and_real_binaries(void) {
     printf("PASS needs_slow_path hooked-vs-nonhooked page filtering\n");
 }
 
+static bool fail_write(void *opaque, uint64_t va, const void *in, size_t len) {
+    (void)opaque; (void)va; (void)in; (void)len;
+    return false;
+}
+
+typedef struct {
+    MockMem *mm;
+    uint64_t fault_cutoff_va;
+} PagedReadCtx;
+
+static bool paged_read(void *opaque, uint64_t va, void *out, size_t len) {
+    const PagedReadCtx *pr = (const PagedReadCtx *)opaque;
+    if (pr->fault_cutoff_va && va >= pr->fault_cutoff_va)
+        return false;
+    return mock_read(pr->mm, va, out, len);
+}
+
+typedef struct {
+    MockMem *mm;
+    volatile int stop;
+} StressCtx;
+
+static void *stress_reader(void *arg) {
+    StressCtx *sc = (StressCtx *)arg;
+    Vm3dHwVsyncStats st;
+    Vm3dHookEntry hk;
+    for (int i = 0; i < 2000 && !__atomic_load_n(&sc->stop, __ATOMIC_RELAXED); i++) {
+        (void)vm3d_hwvsync_page_has_hook(BASE_W22 + 0x12000u + (uint64_t)(i & 3) * 0x1000u);
+        (void)vm3d_hwvsync_needs_slow_path(0, BASE_W22 + 0x128C0u);
+        (void)vm3d_hwvsync_match_hook(BASE_W22 + 0x128C0u, &hk);
+        vm3d_hwvsync_get_stats(&st);
+    }
+    return NULL;
+}
+
+static void *stress_writer(void *arg) {
+    StressCtx *sc = (StressCtx *)arg;
+    uint64_t gvas[16];
+    size_t cnt = 0;
+    for (int i = 0; i < 200; i++) {
+        (void)vm3d_hwvsync_discover_at_va(0, BASE_W22 + 0x12000u, mock_read, sc->mm, gvas, 16, &cnt);
+        if ((i % 7) == 0)
+            vm3d_hwvsync_reset_runtime();
+    }
+    return NULL;
+}
+
+static void test_audit_161_regressions(void) {
+    // P1 #3: Reject PE that has 4 matching sites with duplicate kinds (missing GET_IRQMASK & ISR_VSYNC).
+    uint8_t *dup_pe = calloc(1, IMG_SIZE);
+    assert(dup_pe);
+    build_synth_pe(dup_pe, W22_SITES, 2, false); // 2x SET_VSYNC_ENABLE only
+    memcpy(dup_pe + W22_SITES[2].rva, W22_SITES[2].bytes, W22_SITES[2].len); // 1x VSYNC_DISABLE
+    memcpy(dup_pe + W22_SITES[5].rva, W22_SITES[5].bytes, W22_SITES[5].len); // 1x CUSTOM_MODE_HZ
+    const char *pid = NULL; bool skipped = false; size_t cnt = 0;
+    Vm3dHookEntry hooks[16];
+    assert(!vm3d_hwvsync_scan_pe_buffer(dup_pe, IMG_SIZE, BASE_W22, &pid, &skipped, hooks, 16, &cnt));
+    free(dup_pe);
+
+    // P1 #8: Overflow-safe pe_off bounds check.
+    uint8_t bad_pe[0x200];
+    memset(bad_pe, 0, sizeof bad_pe);
+    bad_pe[0] = 'M'; bad_pe[1] = 'Z';
+    wr_u32(bad_pe + 0x3C, 0xFFFFFFE0u);
+    assert(!vm3d_hwvsync_scan_pe_buffer(bad_pe, sizeof bad_pe, BASE_W22, &pid, &skipped, hooks, 16, &cnt));
+    wr_u32(bad_pe + 0x3C, 0x1D0u); // pe_off + 24 + 64 > 0x200
+    assert(!vm3d_hwvsync_scan_pe_buffer(bad_pe, sizeof bad_pe, BASE_W22, &pid, &skipped, hooks, 16, &cnt));
+
+    // P1 #4: Initial scan with paged-out core sites retains pending_retry and attaches once faulted in.
+    uint8_t *w22 = calloc(1, IMG_SIZE);
+    uint8_t *dev_ext = calloc(1, 0x2000);
+    uint8_t *stack = calloc(1, 0x4000);
+    uint8_t *aux = calloc(1, 0x1000);
+    assert(w22 && dev_ext && stack && aux);
+    build_synth_pe(w22, W22_SITES, 13, false);
+    wr_u64(dev_ext + 0x10, 0xD000ULL);
+    wr_u32(dev_ext + 0x64, 0x19u);
+    wr_u32(dev_ext + 0x1960, 60u);
+    wr_u32(dev_ext + 0x1964, 60u);
+    w22[0] = 'M'; w22[1] = 'Z';
+    MockMem mm = {
+        .regions = {
+            { BASE_W22, w22, IMG_SIZE },
+            { 0xFFFFF80180000000ULL, dev_ext, 0x2000 },
+            { 0xFFFFF80190000000ULL, stack, 0x4000 },
+            { 0xFFFFF801A0000000ULL, aux, 0x1000 },
+        },
+        .count = 4,
+    };
+    g_test_host_enabled = 1;
+    g_test_live_hz = 120u;
+    vm3d_hwvsync_init(cb_inval, NULL);
+    PagedReadCtx pr = { .mm = &mm, .fault_cutoff_va = BASE_W22 + 0x12000ULL };
+    uint64_t new_gvas[16];
+    size_t nnew = 0;
+    assert(!vm3d_hwvsync_discover_at_va(0, BASE_W22 + 0x1000ULL, paged_read, &pr, new_gvas, 16, &nnew));
+    assert(vm3d_hwvsync_needs_slow_path(0, BASE_W22 + 0x11000ULL));
+    pr.fault_cutoff_va = 0; // fault all pages in
+    bool attached = false;
+    for (int t = 0; t < 32 && !attached; t++)
+        attached = vm3d_hwvsync_discover_at_va(0, BASE_W22 + 0x1000ULL, paged_read, &pr, new_gvas, 16, &nnew);
+    assert(attached && nnew == 13);
+
+    // P1 #1: Write failure leaves g_wanted, irqMask, rsp, and has_active_reentry untouched.
+    Vm3dHookEntry hk2, hk3, hk5, hk7, hk10;
+    assert(vm3d_hwvsync_match_hook(BASE_W22 + 0x128C0u, &hk2));
+    assert(vm3d_hwvsync_match_hook(BASE_W22 + 0x11B05u, &hk3));
+    assert(vm3d_hwvsync_match_hook(BASE_W22 + 0x11C7Du, &hk5));
+    assert(vm3d_hwvsync_match_hook(BASE_W22 + 0x23A1Eu, &hk7));
+    assert(vm3d_hwvsync_match_hook(BASE_W22 + 0x545A0u, &hk10));
+
+    Vm3dCpuRegs r;
+    memset(&r, 0, sizeof r);
+    r.x[1] = 0xFFFFF80180000000ULL;
+    r.x[4] = 0xFFFFF80190003000ULL;
+    Vm3dEvalResult act = vm3d_hwvsync_eval(&hk2, 0, &r, mock_read, fail_write, mock_rmw_u32, &mm);
+    assert(act.kind == VM3D_ACT_FALLBACK);
+    assert(rd_u32(dev_ext + 0x64) == 0x19u);
+    assert(r.x[4] == 0xFFFFF80190003000ULL);
+    Vm3dHwVsyncStats st;
+    vm3d_hwvsync_get_stats(&st);
+    assert(st.wanted == 0u && !vm3d_hwvsync_has_active_reentry());
+
+    // Now enable Hook 2 normally, then test Hook 3 fail_write leaves irqMask=0x119 & wanted=1.
+    act = vm3d_hwvsync_eval(&hk2, 0, &r, mock_read, mock_write, mock_rmw_u32, &mm);
+    assert(act.kind == VM3D_ACT_JUMP && rd_u32(dev_ext + 0x64) == 0x119u);
+    r.x[4] = 0xFFFFF80190003000ULL;
+    act = vm3d_hwvsync_eval(&hk3, 0, &r, mock_read, fail_write, mock_rmw_u32, &mm);
+    assert(act.kind == VM3D_ACT_FALLBACK && rd_u32(dev_ext + 0x64) == 0x119u);
+    vm3d_hwvsync_get_stats(&st);
+    assert(st.wanted == 1u && !vm3d_hwvsync_has_active_reentry());
+
+    // P1 #2: Disable mid-flight during Hook 3 Phase 1 -> Phase 2 still completes!
+    r.x[1] = 0xFFFFF80180000000ULL;
+    r.x[3] = 0xABCD1234ULL;
+    r.x[4] = 0xFFFFF80190003000ULL;
+    act = vm3d_hwvsync_eval(&hk3, 0, &r, mock_read, mock_write, mock_rmw_u32, &mm);
+    assert(act.kind == VM3D_ACT_JUMP && vm3d_hwvsync_has_active_reentry());
+    vm3d_hwvsync_set_mode(0); // live disable mid-flight!
+    assert(!vm3d_hwvsync_enabled());
+    vm3d_hwvsync_get_stats(&st);
+    assert(st.wanted == 0u);
+    assert(vm3d_hwvsync_needs_slow_path(0, BASE_W22 + 0x11B05u));
+    assert(vm3d_hwvsync_match_hook(BASE_W22 + 0x11B05u, NULL));
+    r.x[4] += 8ULL; // pop synthetic retaddr
+    r.x[3] = 0;     // clobbered by callee
+    act = vm3d_hwvsync_eval(&hk3, 0, &r, mock_read, mock_write, mock_rmw_u32, &mm);
+    assert(act.kind == VM3D_ACT_JUMP && act.target_rip == BASE_W22 + 0x17300ULL);
+    assert(r.x[3] == 0xABCD1234ULL && r.x[4] == 0xFFFFF80190002FF8ULL);
+    assert(!vm3d_hwvsync_has_active_reentry());
+    assert(!vm3d_hwvsync_match_hook(BASE_W22 + 0x11B05u, NULL));
+
+    // P1 #2 (Hook 5): Disable mid-flight during Hook 5 Phase 1 -> Phase 2 still restores regs/spsr!
+    vm3d_hwvsync_set_mode(1);
+    wr_u32(dev_ext + 0x64, 0x119u);
+    memset(&r, 0, sizeof r);
+    r.x[3] = 0xFFFFF80180000000ULL;
+    r.x[6] = 0x104u;
+    r.x[4] = 0xFFFFF80190002008ULL;
+    r.x[9] = 0xFEEDFACEULL;
+    act = vm3d_hwvsync_eval(&hk5, 0, &r, mock_read, mock_write, mock_rmw_u32, &mm);
+    assert(act.kind == VM3D_ACT_JUMP && vm3d_hwvsync_has_active_reentry());
+    vm3d_hwvsync_set_mode(0);
+    assert(vm3d_hwvsync_needs_slow_path(0, BASE_W22 + 0x11C7Du));
+    r.x[4] += 8ULL;
+    r.x[9] = 0xDEADu;
+    act = vm3d_hwvsync_eval(&hk5, 0, &r, mock_read, mock_write, mock_rmw_u32, &mm);
+    assert(act.kind == VM3D_ACT_JUMP && act.target_rip == BASE_W22 + 0x11C85ULL);
+    assert(r.x[9] == 0xFEEDFACEULL && !vm3d_hwvsync_has_active_reentry());
+
+    // P2 #3: Hook 7 write failure falls back without mutating rax; sync_host_hz write failure doesn't bump sync_count.
+    vm3d_hwvsync_set_mode(1);
+    vm3d_hwvsync_get_stats(&st);
+    uint64_t sync_before = st.sync_count;
+    memset(&r, 0, sizeof r);
+    r.x[0] = 0x7777ULL;
+    r.x[11] = 0xFFFFF80180000000ULL;
+    r.x[8] = 0xFFFFF801A0000000ULL;
+    act = vm3d_hwvsync_eval(&hk7, 0, &r, mock_read, fail_write, mock_rmw_u32, &mm);
+    assert(act.kind == VM3D_ACT_FALLBACK && r.x[0] == 0x7777ULL);
+    r.x[1] = 0xFFFFF80180000000ULL;
+    (void)vm3d_hwvsync_eval(&hk10, 0, &r, mock_read, fail_write, mock_rmw_u32, &mm);
+    vm3d_hwvsync_get_stats(&st);
+    assert(st.sync_count == sync_before);
+
+    // P2 #4: Stub cache reuses evicted holes instead of evicting live entries.
+    vm3d_hwvsync_flush_stubs();
+    for (uint64_t i = 0; i < 256; i++)
+        vm3d_hwvsync_record_stub(0, 1, 0x10000 + i, 0x20000 + i, false, 0xF00000700000ULL + i * 4);
+    vm3d_hwvsync_evict_stubs_for_rip(0x10005);
+    vm3d_hwvsync_record_stub(0, 1, 0x99999, 0xAAAAA, false, 0xF00000800000ULL);
+    assert(vm3d_hwvsync_is_stub_arm(0xF00000800000ULL));
+    assert(vm3d_hwvsync_is_stub_arm(0xF00000700000ULL)); // entry 0 was NOT round-robin evicted!
+
+    // P1 #5: Multi-threaded TSan stress across hook_pages / needs_slow_path / match_hook / get_stats / reset.
+    StressCtx sc = { .mm = &mm, .stop = 0 };
+    pthread_t tw, tr[3];
+    assert(pthread_create(&tw, NULL, stress_writer, &sc) == 0);
+    for (int i = 0; i < 3; i++)
+        assert(pthread_create(&tr[i], NULL, stress_reader, &sc) == 0);
+    pthread_join(tw, NULL);
+    __atomic_store_n(&sc.stop, 1, __ATOMIC_RELAXED);
+    for (int i = 0; i < 3; i++)
+        pthread_join(tr[i], NULL);
+
+    free(w22); free(dev_ext); free(stack); free(aux);
+    printf("PASS audit #161 regressions (P1 #1-#8, P2 #2-#4, TSan stress)\n");
+}
+
 int main(void) {
     test_weak_defaults_and_env();
     test_scan_and_autoskip();
@@ -632,6 +841,7 @@ int main(void) {
     test_hooks_w7_edi_and_rbx();
     test_arm64_jump_stub_and_cache();
     test_needs_slow_path_and_real_binaries();
+    test_audit_161_regressions();
     printf("ALL test-vm3d-hwvsync checks PASSED\n");
     return 0;
 }
