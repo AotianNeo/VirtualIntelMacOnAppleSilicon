@@ -2761,10 +2761,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     }
     NSMutableDictionary *environment=[NSProcessInfo.processInfo.environment mutableCopy];
+    BOOL isVMwareSVGA=[self.launchedWindowsGPU isEqual:@"vmware-svga"]||[self.launchedWindowsGPU isEqual:@"svga"];
     // The VM preference, not a leftover research-shell variable, owns the
     // backend. Keep optional experimental modes and diagnostic polling off.
     for(NSString *key in environment.allKeys)
-        if(([key hasPrefix:@"LC_HVDBT"]&&![key isEqual:@"LC_HVDBT_VM3D_VSYNC_FIX"]&&![key isEqual:@"LC_HVDBT_VM3D_HWVSYNC"])||[key hasPrefix:@"ENGINE_"]||
+        if(([key hasPrefix:@"LC_HVDBT"]&&![key isEqual:@"LC_HVDBT_VM3D_VSYNC_FIX"]&&
+            !(isVMwareSVGA&&[key isEqual:@"LC_HVDBT_VM3D_HWVSYNC"]))||[key hasPrefix:@"ENGINE_"]||
            [key isEqual:@"VIM_HYBRID_WATCHDOG"])[environment removeObjectForKey:key];
     BOOL referenceTCG=NO;
     if(windowsGuest) {
@@ -2846,9 +2848,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         environment[@"VIM_DISPLAY_INITIAL_REFRESH_MHZ"]=[NSString stringWithFormat:@"%u",refreshMHz];
         NSFileManager *fm=NSFileManager.defaultManager;
         if([self.launchedWindowsGPU isEqual:@"virtio-gpu"]&&resolvedVirtIOBase.length) {
-            // Isolate Venus/KosmicKrisp strictly from any inherited MoltenVK/DXVK env.
-            for(NSString *moltenKey in @[@"VK_DRIVER_FILES",@"VK_ICD_FILENAMES",@"DYLD_LIBRARY_PATH",@"AERO_RUNTIME_DIR",@"VMVGA_LIBDIR"])
+            // Isolate Venus/KosmicKrisp strictly from any inherited MoltenVK/DXVK/SVGA env.
+            for(NSString *moltenKey in @[@"VK_DRIVER_FILES",@"VK_ICD_FILENAMES",@"DYLD_LIBRARY_PATH",@"AERO_RUNTIME_DIR",@"VMVGA_LIBDIR",@"LC_HVDBT_VM3D_HWVSYNC"])
                 [environment removeObjectForKey:moltenKey];
+            for(NSString *envKey in environment.allKeys)
+                if([envKey hasPrefix:@"VMVGA_"])[environment removeObjectForKey:envKey];
             environment[@"VIM_DISPLAY_GL"]=@"1";
             environment[@"VIM_DISPLAY_SURFACE_ENDPOINT"]=[self.runtimeDirectory stringByAppendingPathComponent:@"display-surface-endpoint.plist"];
             environment[@"ANGLE_DEFAULT_PLATFORM"]=@"metal";
@@ -2874,7 +2878,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 environment[@"DXMT_SHADER_CACHE_PATH"]=cacheDir;
             }
             if(!environment[@"VIRGL_LOG_LEVEL"])environment[@"VIRGL_LOG_LEVEL"]=@"info";
-        } else {
+        } else if(isVMwareSVGA) {
             [environment removeObjectForKey:@"VIM_DISPLAY_GL"];
             [environment removeObjectForKey:@"VKR_VULKAN_LIBRARY"];
             NSString *aeroRT=NSProcessInfo.processInfo.environment[@"AERO_RUNTIME_DIR"];
@@ -2915,20 +2919,27 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     environment[@"DXVK_ASYNC_WAIT_MS"]=VIMIsUEFIWindowsGuest(self.machine.guest)?@"150":@"500";
                 if(!environment[@"DXVK_CONFIG"])environment[@"DXVK_CONFIG"]=@"dxvk.numCompilerThreads = 3";
             }
+            environment[@"VMVGA_SHADER_CACHE"]=@"1";
+            environment[@"VMVGA_ARTIFACT_FULL_REPLAY"]=@"1";
+            environment[@"VMVGA_REPLAY_NORESET"]=@"1";
+            environment[@"VMVGA_DMA_PARTIAL_UPLOAD"]=@"1";
+            environment[@"VMVGA_X8_AS_A8"]=@"1";
+            environment[@"VMVGA_PRESERVE_ON_RECREATE"]=@"1";
+            environment[@"VMVGA_CLEAR_PRESERVE"]=@"1";
+            environment[@"VMVGA_DYNAMIC_RES"]=self.dynamicResolutionEnabled?@"1":@"0";
+            if(![environment[@"VMVGA_VSYNC_THREAD"] length])environment[@"VMVGA_VSYNC_THREAD"]=@"FALSE";
+            if(![environment[@"VMVGA_HOST_VSYNC_IRQ"] length])environment[@"VMVGA_HOST_VSYNC_IRQ"]=@"1";
+            environment[@"VMVGA_D3D9_EXTRA_CAPS"]=@"1";
+            if(![self.displayRefreshRate isEqual:@"auto"])
+                environment[@"VMVGA_VSYNC_HZ"]=self.displayRefreshRate;
+        } else {
+            // Standard VGA: keep both VirtIO-GPU and VMware SVGA/HWVSYNC knobs off.
+            [environment removeObjectForKey:@"VIM_DISPLAY_GL"];
+            [environment removeObjectForKey:@"VKR_VULKAN_LIBRARY"];
+            [environment removeObjectForKey:@"LC_HVDBT_VM3D_HWVSYNC"];
+            for(NSString *envKey in environment.allKeys)
+                if([envKey hasPrefix:@"VMVGA_"])[environment removeObjectForKey:envKey];
         }
-        environment[@"VMVGA_SHADER_CACHE"]=@"1";
-        environment[@"VMVGA_ARTIFACT_FULL_REPLAY"]=@"1";
-        environment[@"VMVGA_REPLAY_NORESET"]=@"1";
-        environment[@"VMVGA_DMA_PARTIAL_UPLOAD"]=@"1";
-        environment[@"VMVGA_X8_AS_A8"]=@"1";
-        environment[@"VMVGA_PRESERVE_ON_RECREATE"]=@"1";
-        environment[@"VMVGA_CLEAR_PRESERVE"]=@"1";
-        environment[@"VMVGA_DYNAMIC_RES"]=self.dynamicResolutionEnabled?@"1":@"0";
-        if(![environment[@"VMVGA_VSYNC_THREAD"] length])environment[@"VMVGA_VSYNC_THREAD"]=@"FALSE";
-        if(![environment[@"VMVGA_HOST_VSYNC_IRQ"] length])environment[@"VMVGA_HOST_VSYNC_IRQ"]=@"1";
-        environment[@"VMVGA_D3D9_EXTRA_CAPS"]=@"1";
-        if(![self.displayRefreshRate isEqual:@"auto"])
-            environment[@"VMVGA_VSYNC_HZ"]=self.displayRefreshRate;
         if(!self.screenParamsObserver) {
             __weak VIMSession *weakSession=self;
             self.screenParamsObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
@@ -2953,6 +2964,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 @"RENDER_SERVER_EXEC_PATH",@"DYLD_FALLBACK_LIBRARY_PATH",@"VKR_VULKAN_LIBRARY"];
             for(NSString *k in self.debugLaunchEnvironment) {
                 if([self.launchedWindowsGPU isEqual:@"virtio-gpu"]&&[protectedVirtIOKeys containsObject:k])
+                    continue;
+                if(!isVMwareSVGA&&([k hasPrefix:@"VMVGA_"]||[k isEqual:@"LC_HVDBT_VM3D_HWVSYNC"]))
                     continue;
                 environment[k]=self.debugLaunchEnvironment[k];
             }
