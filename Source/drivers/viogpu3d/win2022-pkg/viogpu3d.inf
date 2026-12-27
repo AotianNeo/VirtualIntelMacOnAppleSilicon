@@ -81,7 +81,7 @@ HKR,,TypesSupported,%REG_DWORD%,7
 HKR,, HWCursor,                    %REG_DWORD%, 0
 HKR,, FlexResolution,              %REG_DWORD%, 1
 HKR,, UsePhysicalMemory,           %REG_DWORD%, 0
-HKR,, DevAPIDriverName,            %REG_SZ%, %13%\viogpu_vm3ddevapi64.dll
+HKR,, DevAPIDriverName,            %REG_MULTI_SZ%, %13%\viogpu_vm3ddevapi64.dll
 HKR,, UserModeDriverName,          %REG_MULTI_SZ%, "<>",%13%\neptune_umd.dll,%13%\neptune_umd.dll,%13%\neptune_umd.dll
 HKR,, UserModeDriverNameWow,       %REG_MULTI_SZ%, "<>",%13%\neptune_umd_x86.dll,%13%\neptune_umd_x86.dll,%13%\neptune_umd_x86.dll
 HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Scheduler",EnablePreemption,%REG_DWORD%,0

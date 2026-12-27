@@ -16,8 +16,8 @@ win2022-pkg (Windows 10/11/Server 2022 WDDM 2.x, test-signed for HVDBT Split-R/X
   vgpusrv.exe         b8bb0e53278b7a08bb17f4650018176b5cec3c595e85d7b242d3f2271cc34a98
   viogpuap.exe        73684ecc4e527daf8c09002477253c27b9a822b4f8056d309197abdf3da8db31
   viogpu_vm3ddevapi64.dll 400e60d1f54e15cbce3311ab225d27fd83a0790db6e578639af3f875e92429cd
-  viogpu3d.cat        77ae15b2755fbf41e1039dbee6accdeeb1087bb4beba04004a1e66d72b1f5cfe
-  viogpu3d.inf        ed97dc2392c227deb23b761a3f1e83ecbf36ab10e85846d8ace48ffbf3ff3a08
+  viogpu3d.cat        ea5c0b38b28b84c2c6a206720b1b6d88a2de214d35760e6615230ce098fce4c5
+  viogpu3d.inf        b506014e50b78d3c2d4fbef77cbd88db24d8ee3225e4dc1602ebbf267be865b0
   viogpu_test.cer     c962e1927461efb680d8e01e231bb7317782f411a17a8ed915959a03b9dc4772
 
 win7-pkg (Windows 7 SP1 WDDM 1.1):
@@ -55,8 +55,10 @@ Notes:
   version mismatch (e.g. 58075..58078) with CM_PROB_FAILED_ADD (0x1F) /
   STATUS_DEVICE_CONFIGURATION_ERROR (0xC0000182) 15 ms after DdiAddDevice -> 0x0.
   DriverVer=12/27/2026,100.6.101.58074 updates DriverDate while matching FVI;
-  viogpu3d.cat uses a fresh listId (a0ac82aaf06142fe95ff75f5f8758fd3) and UTC
-  timestamp (261227082459Z). Always bump INF DriverVer and VER_MINOR together.
+  viogpu3d.cat uses a fresh listId (3a9c96c3628b446289be043704b3a3d0) and UTC
+  timestamp (261227084752Z). Always bump INF DriverVer and VER_MINOR together.
+  Bug #7 fix: DevAPIDriverName uses %REG_MULTI_SZ% (0x00010000) because stock
+  VMware Tools 13.1.10 VMwareResolutionSet.exe queries it with RRF_RT_REG_MULTI_SZ.
   Source/drivers/viogpu3d/.gitattributes marks *.inf/*.sys/*.cat/*.dll/*.exe/*.cer
   -text so Git checkouts preserve exact CRLF INF bytes matching the catalog hashes.
 - Keep Source/vendor/win7-drivers/*.inf synced with aeroglass/main (includes Win10/11 modern INFs, Win8, Win7, Vista).

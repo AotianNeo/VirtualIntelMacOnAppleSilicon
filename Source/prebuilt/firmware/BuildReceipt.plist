@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>BgrtRemoved</key>
+	<true/>
 	<key>Configuration</key>
 	<string>RELEASE</string>
 	<key>EDKRevision</key>
@@ -11,9 +13,9 @@
 		<key>Component</key>
 		<string>firmware</string>
 		<key>Fingerprint</key>
-		<string>c107aaee60367317d80518be99a8684ddf62891334294df509a36bc1dcba7510</string>
+		<string>46017753d067a19847035c0f0a1384a9a4b9c0ebf83ba6349f1b229403a6feba</string>
 		<key>InputsSHA256</key>
-		<string>ec050c267fd5b14facaf5d0730edf63302a066f47eaf3762e0eedd18b935a6e3</string>
+		<string>a4f74458ada6fcc0a125a681ba5b22a9d1ab70b8c3903425ceede7509f7e0969</string>
 		<key>Outputs</key>
 		<dict>
 			<key>OVMF_CODE.fd</key>
@@ -21,7 +23,21 @@
 				<key>Executable</key>
 				<false/>
 				<key>SHA256</key>
-				<string>43ced54cb28cffa2cab987f0ff567ff00bd3342a987ac7a62f4135dada4710bd</string>
+				<string>cf2dd3ebec052a4feacdbea14bdf721fa1ec34687fd5415a6e0e266e129b7def</string>
+			</dict>
+			<key>OVMF_IA32_CODE.fd</key>
+			<dict>
+				<key>Executable</key>
+				<false/>
+				<key>SHA256</key>
+				<string>e2d310ee4af977d7f1e6cbc96f6b4ae4aa978d476f60591a6449703418820d76</string>
+			</dict>
+			<key>OVMF_IA32_VARS.fd</key>
+			<dict>
+				<key>Executable</key>
+				<false/>
+				<key>SHA256</key>
+				<string>5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e</string>
 			</dict>
 			<key>OVMF_VARS.fd</key>
 			<dict>
@@ -40,18 +56,18 @@
 			<key>BuilderArchitecture</key>
 			<string>arm64</string>
 			<key>Clang</key>
-			<string>Apple clang version 21.0.0 (clang-2100.5.3.3)
+			<string>Apple clang version 21.0.0 (clang-2100.3.34.2)
 Target: arm64-apple-darwin27.2.0
 Thread model: posix</string>
 			<key>Python</key>
-			<string>3.15.3</string>
+			<string>3.15.0</string>
 			<key>SDK</key>
-			<string>27.3</string>
+			<string>27.0</string>
 			<key>SDKBuild</key>
-			<string>26C57</string>
+			<string>26A425</string>
 			<key>Xcode</key>
-			<string>Xcode 27.3
-Build version 27C47</string>
+			<string>Xcode 27.0
+Build version 27A266a</string>
 		</dict>
 	</dict>
 	<key>GuestArchitecture</key>
@@ -59,10 +75,18 @@ Build version 27C47</string>
 	<key>Hashes</key>
 	<dict>
 		<key>OVMF_CODE.fd</key>
-		<string>43ced54cb28cffa2cab987f0ff567ff00bd3342a987ac7a62f4135dada4710bd</string>
+		<string>cf2dd3ebec052a4feacdbea14bdf721fa1ec34687fd5415a6e0e266e129b7def</string>
+		<key>OVMF_IA32_CODE.fd</key>
+		<string>e2d310ee4af977d7f1e6cbc96f6b4ae4aa978d476f60591a6449703418820d76</string>
+		<key>OVMF_IA32_VARS.fd</key>
+		<string>5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e</string>
 		<key>OVMF_VARS.fd</key>
 		<string>5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e</string>
 	</dict>
+	<key>Ia32EDKTag</key>
+	<string>edk2-stable202508</string>
+	<key>LogoDxeRemoved</key>
+	<true/>
 	<key>QuietBoot</key>
 	<true/>
 	<key>S3MemoryBinGuard</key>
