@@ -2598,14 +2598,14 @@ static bool has_cpuid_feature(DisasContext *s, X86CPUIDFeature cpuid)
     case X86_FEAT_MOVBE:
         return (s->cpuid_ext_features & CPUID_EXT_MOVBE);
     case X86_FEAT_PCLMULQDQ:
-        if (!(s->cpuid_ext_features & CPUID_EXT_PCLMULQDQ)) {
-            return false;
-        } else if (!(s->prefix & PREFIX_VEX)) {
-            return true;
+        if (!(s->prefix & PREFIX_VEX)) {
+            return (s->cpuid_ext_features & CPUID_EXT_PCLMULQDQ);
         } else if (!(s->cpuid_ext_features & CPUID_EXT_AVX)) {
             return false;
+        } else if (s->vex_l) {
+            return (s->cpuid_7_0_ecx_features & CPUID_7_0_ECX_VPCLMULQDQ);
         } else {
-            return !s->vex_l || (s->cpuid_7_0_ecx_features & CPUID_7_0_ECX_VPCLMULQDQ);
+            return (s->cpuid_ext_features & CPUID_EXT_PCLMULQDQ);
         }
     case X86_FEAT_POPCNT:
         return (s->cpuid_ext_features & CPUID_EXT_POPCNT);
@@ -2938,8 +2938,10 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
                 /* 3-byte VEX prefix: RXBmmmmm wVVVVlpp */
                 vex3 = x86_ldub_code(env, s);
 #ifdef TARGET_X86_64
-                s->rex_x = (~vex2 >> 3) & 8;
-                s->rex_b = (~vex2 >> 2) & 8;
+                if (CODE64(s)) {
+                    s->rex_x = (~vex2 >> 3) & 8;
+                    s->rex_b = (~vex2 >> 2) & 8;
+                }
 #endif
                 s->vex_w = (vex3 >> 7) & 1;
                 switch (vex2 & 0x1f) {

@@ -145,6 +145,11 @@ static kern_return_t vim_surface_frame_send(mach_port_t destination,
                                 MACH_SEND_MSG | MACH_SEND_TIMEOUT,
                                 sizeof(m), 0, MACH_PORT_NULL,
                                 timeout, MACH_PORT_NULL);
+    if (kr != KERN_SUCCESS) {
+        /* Destroy pseudo-received message rights (incl. surface descriptor) on
+         * failed/timed-out send so kernel ports never leak. */
+        mach_msg_destroy(&m.header);
+    }
     mach_port_deallocate(mach_task_self(), capability);
     return kr;
 }
@@ -162,7 +167,7 @@ static mach_port_t vim_lookup_surface_destination(bool *out_permanent_fail)
         *out_permanent_fail = true;
         return MACH_PORT_NULL;
     }
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         if (errno != ENOENT) {
             *out_permanent_fail = true;
@@ -231,6 +236,9 @@ static void *vim_surface_reaper_main(void *opaque)
         memset(&packet, 0, sizeof(packet));
         kern_return_t kr = mach_msg(&packet.m.header, MACH_RCV_MSG,
                                     0, sizeof(packet), g_port_set, 0, 0);
+        if (kr == MACH_RCV_TOO_LARGE) {
+            continue;
+        }
         if (kr != KERN_SUCCESS) {
             break;
         }
@@ -244,9 +252,12 @@ static void *vim_surface_reaper_main(void *opaque)
             if (!slot->in_flight || packet.m.header.msgh_local_port != slot->reply_port) {
                 continue;
             }
+            /* Without MACH_RCV_TRAILER_*, kernel delivers MACH_NOTIFY_SEND_ONCE
+             * with msgh_size == sizeof(mach_msg_header_t) (24 bytes), not
+             * sizeof(mach_send_once_notification_t) (44 bytes). */
             bool valid_release =
                 (packet.m.header.msgh_id == MACH_NOTIFY_SEND_ONCE &&
-                 packet.m.header.msgh_size == sizeof(mach_send_once_notification_t)) ||
+                 packet.m.header.msgh_size >= sizeof(mach_msg_header_t)) ||
                 (packet.m.header.msgh_id == VIM_SURFACE_FRAME_MESSAGE + 1 &&
                  packet.m.header.msgh_size == sizeof(packet.m) &&
                  !(packet.m.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) &&
@@ -347,8 +358,12 @@ static bool vim_ensure_metal_queue(id<MTLDevice> dev)
             [g_cached_staging release];
             g_cached_staging = nil;
         }
-        g_cached_device = dev;
         g_cached_queue = [dev newCommandQueue];
+        if (!g_cached_queue) {
+            g_cached_device = nil;
+            return false;
+        }
+        g_cached_device = dev;
         g_cached_w = g_cached_h = 0;
         g_cached_fmt = MTLPixelFormatInvalid;
     }
@@ -727,17 +742,35 @@ bool vim_metal_surface_submit(void *mtl_texture,
                 [(id<MTLTexture>)retained_src release];
                 [(id<MTLTexture>)retained_dst release];
                 bool sent = false;
+                bool dest_dead = false;
                 if (finished.status == MTLCommandBufferStatusCompleted) {
-                    kern_return_t kr = vim_surface_frame_send(
-                        dest, reply, retained_surf, gen, ticket,
-                        slot_idx, w, h, 50);
-                    sent = (kr == KERN_SUCCESS);
+                    bool still_current = false;
+                    pthread_mutex_lock(&g_surf_lock);
+                    still_current = (g_generation == gen && g_dest_port == dest &&
+                                     dest != MACH_PORT_NULL);
+                    pthread_mutex_unlock(&g_surf_lock);
+                    if (still_current) {
+                        kern_return_t kr = vim_surface_frame_send(
+                            dest, reply, retained_surf, gen, ticket,
+                            slot_idx, w, h, 50);
+                        sent = (kr == KERN_SUCCESS);
+                        if (kr == MACH_SEND_INVALID_DEST ||
+                            kr == MACH_SEND_INVALID_RIGHT) {
+                            dest_dead = true;
+                        }
+                    }
                 }
                 CFRelease(retained_surf);
                 if (!sent) {
                     vim_metal_surface_release_cb cb = NULL;
                     void *cb_opaque = NULL;
                     pthread_mutex_lock(&g_surf_lock);
+                    if (dest_dead && g_dest_port == dest &&
+                        dest != MACH_PORT_NULL) {
+                        mach_port_deallocate(mach_task_self(), g_dest_port);
+                        g_dest_port = MACH_PORT_NULL;
+                        g_surf_disabled = true;
+                    }
                     VIMSurfaceSlot *s = &g_slots[slot_idx];
                     if (s->in_flight && s->reply_port == reply) {
                         s->reply_port = MACH_PORT_NULL;

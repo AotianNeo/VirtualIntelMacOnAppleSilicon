@@ -1314,10 +1314,17 @@ static void virgl_write_fence(void *opaque, uint32_t fence)
      * fence), and completes nothing.  virglrenderer narrows the ids to 32
      * bits, so only their low halves are compared.
      */
+    /*
+     * virglrenderer retires context-0 fences in submission order and narrows
+     * fence IDs to 32 bits. Match the oldest (first) queued command carrying
+     * this 32-bit ID so a later colliding high-bit ID (e.g. 0x100000001)
+     * cannot prematurely retire unfinished commands ahead of it.
+     */
     QTAILQ_FOREACH(cmd, &g->fenceq, next) {
         if (!virgl_fence_is_ring(cmd) &&
             (uint32_t)cmd->cmd_hdr.fence_id == fence) {
             last = cmd;
+            break;
         }
     }
     if (!last) {
@@ -1348,12 +1355,27 @@ static void virgl_write_fence(void *opaque, uint32_t fence)
 static void virgl_write_context_fence(void *opaque, uint32_t ctx_id,
                                       uint32_t ring_idx, uint64_t fence_id) {
     VirtIOGPU *g = opaque;
-    struct virtio_gpu_ctrl_command *cmd, *tmp;
+    struct virtio_gpu_ctrl_command *cmd, *tmp, *last = NULL;
+
+    /* Retire per-(ctx_id, ring_idx) commands in submission order up to the
+     * reported fence_id so out-of-order guest numbering cannot complete later
+     * commands prematurely. */
+    QTAILQ_FOREACH(cmd, &g->fenceq, next) {
+        if ((cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) &&
+            cmd->cmd_hdr.ctx_id == ctx_id && cmd->cmd_hdr.ring_idx == ring_idx &&
+            cmd->cmd_hdr.fence_id == fence_id) {
+            last = cmd;
+            break;
+        }
+    }
+    if (!last) {
+        return;
+    }
 
     QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
-        if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX &&
-            cmd->cmd_hdr.ctx_id == ctx_id && cmd->cmd_hdr.ring_idx == ring_idx &&
-            cmd->cmd_hdr.fence_id <= fence_id) {
+        bool done = (cmd == last);
+        if ((cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) &&
+            cmd->cmd_hdr.ctx_id == ctx_id && cmd->cmd_hdr.ring_idx == ring_idx) {
             trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
             virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
             QTAILQ_REMOVE(&g->fenceq, cmd, next);
@@ -1362,6 +1384,9 @@ static void virgl_write_context_fence(void *opaque, uint32_t ctx_id,
             if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
                 trace_virtio_gpu_dec_inflight_fences(g->inflight);
             }
+        }
+        if (done) {
+            break;
         }
     }
 }
@@ -1610,6 +1635,7 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
         virtio_gpu_3d_cbs.write_context_fence = virgl_write_async_context_fence;
         flags |= VIRGL_RENDERER_ASYNC_FENCE_CB;
         flags |= VIRGL_RENDERER_THREAD_SYNC;
+        gl->async_fence_enabled = true;
 #endif
     }
 #endif

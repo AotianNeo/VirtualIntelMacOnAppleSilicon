@@ -322,6 +322,7 @@ static int hpet_post_load(void *opaque, int version_id)
 
     for (i = 0; i < s->num_timers; i++) {
         HPETTimer *t = &s->timer[i];
+        uint64_t period = t->period;
         t->cmp64 = hpet_calculate_cmp64(t, s->hpet_counter, t->cmp);
         t->last = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - NANOSECONDS_PER_SECOND;
         qatomic_set(&t->missed_ticks, 0);
@@ -329,6 +330,9 @@ static int hpet_post_load(void *opaque, int version_id)
         qatomic_set(&t->consec_coalesced, 0);
         if (!hpet_timer_needs_host_timer(t)) {
             timer_del(t->qemu_timer);
+        } else if (timer_is_periodic(t) && period != 0) {
+            /* Re-arm on architectural comparator phase after clearing lead. */
+            hpet_arm(t, t->cmp64);
         }
     }
 
@@ -494,6 +498,8 @@ static void hpet_timer(void *opaque)
          * with zero second timer, zero APIC IRR self-collision, and zero
          * interrupt-time speedups that destabilize guest VSync/DWM PLLs.
          */
+        uint64_t orig_cmp64 = t->cmp64;
+        uint64_t orig_period = t->period;
         uint64_t eff_tick = (lead_ns != 0)
             ? ns_to_ticks((uint64_t)now_ns + t->state->hpet_offset + lead_ns)
             : cur_tick;
@@ -512,7 +518,9 @@ static void hpet_timer(void *opaque)
         if (slew) {
             kvm_reset_irq_delivered();
             update_irq(t, 1);
-            if (kvm_get_irq_delivered() > 0) {
+            bool reprogrammed = (t->period != orig_period) ||
+                                (t->cmp64 != orig_cmp64 + skip * period);
+            if (kvm_get_irq_delivered() > 0 && !reprogrammed) {
                 qatomic_set(&t->irq_ever_delivered, true);
                 qatomic_set(&t->consec_coalesced, 0);
                 uint32_t missed = qatomic_read(&t->missed_ticks);
@@ -522,7 +530,9 @@ static void hpet_timer(void *opaque)
                     if (next_lead >= period_ns) {
                         next_lead -= period_ns;
                         qatomic_set(&t->missed_ticks, missed - 1);
-                        t->cmp64 -= period;
+                        if (t->cmp64 >= period) {
+                            t->cmp64 -= period;
+                        }
                     }
                     lead_ns = (uint32_t)next_lead;
                     qatomic_set(&t->slew_lead_ns, lead_ns);
@@ -530,7 +540,7 @@ static void hpet_timer(void *opaque)
                     lead_ns = 0;
                     qatomic_set(&t->slew_lead_ns, 0);
                 }
-            } else if (qatomic_read(&t->irq_ever_delivered)) {
+            } else if (!reprogrammed && qatomic_read(&t->irq_ever_delivered)) {
                 uint32_t cc = qatomic_read(&t->consec_coalesced);
                 if (cc < HPET_MAX_CONSEC_COALESCED) {
                     cc++;
@@ -561,7 +571,12 @@ static void hpet_timer(void *opaque)
         }
         if (hpet_enabled(t->state) && hpet_timer_needs_host_timer(t)) {
             uint64_t target_ns = hpet_get_ns(t->state, t->cmp64);
-            hpet_arm_ns(t, target_ns > lead_ns ? target_ns - lead_ns : 0);
+            uint64_t min_arm_ns = (uint64_t)now_ns + 10000ULL;
+            uint64_t arm_ns = (target_ns > lead_ns) ? (target_ns - lead_ns) : 0;
+            if (arm_ns < min_arm_ns) {
+                arm_ns = min_arm_ns;
+            }
+            hpet_arm_ns(t, arm_ns);
         }
         return;
     }

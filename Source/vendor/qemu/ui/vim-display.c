@@ -97,7 +97,7 @@ typedef struct VIMDisplay {
     uint8_t *gl_readback_buf;
     size_t gl_readback_cap;
     bool gl_y_0_top;
-    uint32_t gl_x, gl_y, gl_w, gl_h;
+    uint32_t gl_x, gl_y, gl_w, gl_h, gl_backing_h;
 #endif
 
     /* Visibility, focus, input pulse, refresh throttling, VSync, compute. */
@@ -235,6 +235,10 @@ static void vim_metal_surface_released(void *opaque, uint64_t ack_ns)
 {
     VIMDisplay *s = opaque;
     qatomic_dec(&s->surface_in_flight);
+    if (ack_ns == 0) {
+        /* Failed/aborted VIMS submit: retry on next refresh/kick. */
+        s->dirty = true;
+    }
     if (s->timing && ack_ns > 0) {
         qatomic_inc(&s->surface_acks);
         qatomic_add(&s->surface_ack_ns, ack_ns);
@@ -312,8 +316,10 @@ bool vim_display_set_metal_scanout(QemuConsole *con,
         return false;
     }
     vim_release_metal(s);
+    vim_metal_surface_bump_generation();
 #ifdef CONFIG_OPENGL
     s->gl_tex_id = 0;
+    s->gl_backing_h = 0;
 #endif
     s->metal_handle = mtl_texture;
     s->metal_release = release_cb;
@@ -352,6 +358,7 @@ static void vim_gl_scanout_texture(DisplayChangeListener *dcl,
     (void)backing_height;
     (void)d3d_tex2d;
     vim_release_metal(s);
+    vim_metal_surface_bump_generation();
 #ifdef CONFIG_OPENGL
     s->gl_tex_id = backing_id;
     s->gl_y_0_top = backing_y_0_top;
@@ -359,6 +366,7 @@ static void vim_gl_scanout_texture(DisplayChangeListener *dcl,
     s->gl_y = y;
     s->gl_w = w;
     s->gl_h = h;
+    s->gl_backing_h = backing_height;
 #else
     (void)backing_id;
     (void)backing_y_0_top;
@@ -841,7 +849,7 @@ static void vim_read(void *opaque)
                 }
             }
         } else if (m->operation == APPLE_GFX_APP_SET_REFRESH) {
-            if (m->sequence || m->height || m->stride ||
+            if (m->sequence || m->height || m->stride || m->reserved ||
                 m->width < 24000 || m->width > 240000) {
                 vim_fail("invalid refresh rate request");
             }
@@ -1061,12 +1069,13 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
             return;
         }
         unsigned stride = (w * 4 + 255) & ~255u;
+        EGLDisplay prev_dpy = eglGetCurrentDisplay();
         EGLContext prev_ctx = eglGetCurrentContext();
         EGLSurface prev_draw = eglGetCurrentSurface(EGL_DRAW);
         EGLSurface prev_read = eglGetCurrentSurface(EGL_READ);
-        bool switched = (prev_ctx != s->egl_ctx);
-        if (switched) {
-            eglMakeCurrent(s->egl_dpy, s->egl_surf, s->egl_surf, s->egl_ctx);
+        bool switched = (prev_ctx != s->egl_ctx || prev_dpy != s->egl_dpy);
+        if (switched && !eglMakeCurrent(s->egl_dpy, s->egl_surf, s->egl_surf, s->egl_ctx)) {
+            return;
         }
         if (!s->gl_fbo) {
             glGenFramebuffers(1, &s->gl_fbo);
@@ -1085,14 +1094,19 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
                 s->gl_readback_cap = need;
             }
             uint8_t *tmp = s->gl_readback_buf;
+            GLint read_y = (GLint)s->gl_y;
+            if (s->gl_y_0_top && s->gl_backing_h >= s->gl_y + h) {
+                read_y = (GLint)(s->gl_backing_h - s->gl_y - h);
+            }
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
-            glReadPixels((GLint)s->gl_x, (GLint)s->gl_y, (GLsizei)w, (GLsizei)h,
+            glReadPixels((GLint)s->gl_x, read_y, (GLsizei)w, (GLsizei)h,
                          GL_RGBA, GL_UNSIGNED_BYTE, tmp);
             vim_copy_rgba_to_bgra(s->frame, stride, tmp, tight_row,
                                   w, h, s->gl_y_0_top);
             glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
             if (switched) {
-                eglMakeCurrent(s->egl_dpy, prev_draw, prev_read, prev_ctx);
+                EGLDisplay restore_dpy = prev_dpy != EGL_NO_DISPLAY ? prev_dpy : s->egl_dpy;
+                eglMakeCurrent(restore_dpy, prev_draw, prev_read, prev_ctx);
             }
             AppleGFXAppMessage message = {
                 .magic = APPLE_GFX_APP_MAGIC,
@@ -1113,7 +1127,8 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
         }
         glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
         if (switched) {
-            eglMakeCurrent(s->egl_dpy, prev_draw, prev_read, prev_ctx);
+            EGLDisplay restore_dpy = prev_dpy != EGL_NO_DISPLAY ? prev_dpy : s->egl_dpy;
+            eglMakeCurrent(restore_dpy, prev_draw, prev_read, prev_ctx);
         }
     }
 #endif
@@ -1316,6 +1331,7 @@ void vim_display_init(void)
     qatomic_set(&vim_primary_display, s);
 
     if (display_opengl) {
+        bool egl_ready = false;
 #ifdef CONFIG_OPENGL
         s->egl_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
         if (s->egl_dpy != EGL_NO_DISPLAY && eglInitialize(s->egl_dpy, NULL, NULL)) {
@@ -1339,12 +1355,20 @@ void vim_display_init(void)
                     EGL_NONE,
                 };
                 s->egl_ctx = eglCreateContext(s->egl_dpy, s->egl_cfg, EGL_NO_CONTEXT, master_attribs);
-                qemu_egl_display = s->egl_dpy;
+                if (s->egl_surf != EGL_NO_SURFACE && s->egl_ctx != EGL_NO_CONTEXT) {
+                    qemu_egl_display = s->egl_dpy;
+                    egl_ready = true;
+                }
             }
         }
 #endif
-        s->glctx.ops = &vim_gl_ctx_ops;
-        qemu_console_set_display_gl_ctx(s->dcl.con, &s->glctx);
+        if (egl_ready) {
+            s->glctx.ops = &vim_gl_ctx_ops;
+            qemu_console_set_display_gl_ctx(s->dcl.con, &s->glctx);
+        } else {
+            display_opengl = 0;
+            error_report("vim-display: EGL initialization failed; disabling GL scanout");
+        }
     }
 
     const char *surface_service = getenv("VIM_SURFACE_SERVICE");

@@ -224,13 +224,13 @@ static void edid_desc_ranges(uint8_t *desc, uint32_t max_vrate)
 {
     edid_desc_type(desc, 0xfd);
 
-    /* vertical (50 -> max(125, min(240, max_vrate)) Hz) */
-    desc[5] = 50;
+    /* vertical (24 -> max(125, min(240, max_vrate)) Hz) */
+    desc[5] = 24;
     desc[6] = (uint8_t)MAX(125u, MIN(240u, max_vrate));
 
-    /* horizontal (30 -> 160 kHz) */
+    /* horizontal (30 -> 255 kHz; covers 1080p@240Hz) */
     desc[7] =  30;
-    desc[8] = 160;
+    desc[8] = 255;
 
     /* max dot clock (2550 MHz) */
     desc[9] = 2550 / 10;

@@ -701,13 +701,16 @@ void qemu_console_listener_set_refresh_ns(DisplayChangeListener *dcl,
                                           uint64_t interval_ns)
 {
     DisplayState *ds = dcl->ds;
+    uint64_t eff_ns;
 
     dcl->update_interval_ns = interval_ns;
     dcl->update_interval = interval_ns ? MAX(1ULL, (interval_ns + SCALE_MS / 2) / SCALE_MS) : 0;
-    if (ds && !ds->refreshing && ds->gui_timer) {
+    eff_ns = dcl_refresh_interval_ns(dcl);
+    if (ds && !ds->refreshing && ds->gui_timer &&
+        (!ds->update_interval_ns || eff_ns < ds->update_interval_ns)) {
         uint64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-        ds->update_interval_ns = interval_ns;
-        ds->next_update_ns = now_ns + dcl_refresh_interval_ns(dcl);
+        ds->update_interval_ns = eff_ns;
+        ds->next_update_ns = now_ns + eff_ns;
         timer_mod_ns(ds->gui_timer, ds->next_update_ns);
     }
 }
