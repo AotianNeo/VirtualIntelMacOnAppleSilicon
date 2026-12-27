@@ -1846,7 +1846,8 @@ static void stub_lit(u64 target) {
 }
 
 static inline bool use_native_l1(int cpl, bool compat) {
-    return native_l1 && cpl == 3 && (!compat || (walk_paging_flags & TR_WALK_LEGACY32));
+    (void)compat;
+    return native_l1 && cpl == 3;
 }
 
 bool tr_use_native_l1(int cpl, bool compat) {
@@ -5588,6 +5589,7 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
             }
             if (!ext_sha1_commutes(in))
                 ext_sha1_rev_flush_all();
+            tr_sha256_cache_before_insn(in);
             if (is_target[i] || !tr_alignment_keeps(in))
                 tr_alignment_forget();
             if (ph_kind != 2 && i == 0 && t2_head_i == 0) {
@@ -5994,6 +5996,21 @@ static void emit_cold_block(int view, int key, u64 rip, u64 page, int cpl, bool 
                         break;
                     }
                     case OP_EXT:
+                        if (!single && !run_done && i + 2 <= ph_hi) {
+                            int sha_n = tr_try_emit_sha256_pair_fusion(list, i, ph_hi + 1, is_target);
+                            if (sha_n > 0) {
+                                if (i + sha_n - 1 > pcmap_suppress_until)
+                                    pcmap_suppress_until = i + sha_n - 1;
+                                for (int k = 1; k < sha_n; k++) {
+                                    insn_arm[i + k] = insn_arm[i];
+                                    block_stats_add_insn(sdelta, list[i + k].op);
+                                }
+                                i += sha_n - 1;
+                                tr_ad_page = ~0ULL;
+                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                break;
+                            }
+                        }
                         if (!single && !tr_is_fp_trap() && tr_opt_dead_ymm_zero && in->ext.op_cnt >= 2 &&
                             in->ext.op_type[0] == EXT_OP_VEC && in->ext.op_bytes[0] == 16) {
                             int dr = in->ext.op_reg[0];
@@ -8849,6 +8866,7 @@ retry_rekey:
             }
             if (!ext_sha1_commutes(in))
                 ext_sha1_rev_flush_all();
+            tr_sha256_cache_before_insn(in);
             if (is_target[i] || !tr_alignment_keeps(in))
                 tr_alignment_forget();
             // Loop header OSR anchor: for head==0, backedges jump to start[0] (WORD_NOP);
@@ -9269,6 +9287,22 @@ retry_rekey:
                         break;
                     }
                     case OP_EXT:
+                        if (!single && !run_done && i + 2 <= ph_hi) {
+                            int sha_n = tr_try_emit_sha256_pair_fusion(list, i, ph_hi + 1, is_target);
+                            if (sha_n > 0) {
+                                if (i + sha_n - 1 > pcmap_suppress_until)
+                                    pcmap_suppress_until = i + sha_n - 1;
+                                for (int k = 1; k < sha_n; k++) {
+                                    insn_arm[i + k] = insn_arm[i];
+                                    stats.op_insns[list[i + k].op & 127]++;
+                                    stats.insns++;
+                                }
+                                i += sha_n - 1;
+                                tr_ad_page = ~0ULL;
+                                tr_zext8 = tr_zext16 = tr_const_gpr_mask = 0;
+                                break;
+                            }
+                        }
                         if (!single && !tr_is_fp_trap() && tr_opt_dead_ymm_zero && in->ext.op_cnt >= 2 &&
                             in->ext.op_type[0] == EXT_OP_VEC && in->ext.op_bytes[0] == 16) {
                             int dr = in->ext.op_reg[0];
@@ -11529,9 +11563,11 @@ static void fex_l1_clear_view(int view) {
 }
 
 void tr_view_forget(int view) {
-    hash_empty(view);
-    hash_slots_used[view] = 0;
-    fex_l1_clear_view(view);
+    if (hash_slots_used[view] != 0) {
+        hash_empty(view);
+        hash_slots_used[view] = 0;
+        fex_l1_clear_view(view);
+    }
     pic_bump_view_epoch(view);
     stats.hash_forgets++;
 }
@@ -11651,9 +11687,11 @@ void tr_view_drop(int view) {
         }
     }
     view_head[view] = 0;
-    memset(hash_table(view), 0, HASH_BYTES);
-    hash_slots_used[view] = 0;
-    fex_l1_clear_view(view);
+    if (hash_slots_used[view] != 0) {
+        memset(hash_table(view), 0, HASH_BYTES);
+        hash_slots_used[view] = 0;
+        fex_l1_clear_view(view);
+    }
     pic_bump_view_epoch(view);
     ctx_ptr->tr_flushed = 1;
 }

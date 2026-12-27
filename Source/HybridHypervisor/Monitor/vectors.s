@@ -24,7 +24,7 @@
 .set MON_FP_RELOAD_X87_BIT, 3
 .set SVC_LOOKUP_MISS, 4
 .set SVC_REP_PAGE, 71
-.set HASH_MASK, 0xFFFF
+.set HASH_MASK, 0x1FFFF
 
 .macro SAVE_ALL
     stp x0, x1, [x18, #0]

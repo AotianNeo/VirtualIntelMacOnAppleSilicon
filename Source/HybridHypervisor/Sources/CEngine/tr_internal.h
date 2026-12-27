@@ -199,6 +199,9 @@ typedef struct {
 void ext_sha1_reset(void);
 void ext_sha1_rev_flush_all(void);
 bool ext_sha1_commutes(const Insn *in);
+void tr_sha256_cache_invalidate(void);
+void tr_sha256_cache_before_insn(const Insn *in);
+int tr_try_emit_sha256_pair_fusion(const Insn *list, int idx, int span_end, const bool *is_target);
 void ext_ymm_cache_reset(void);
 void ext_ymm_cache_reset_unpinned(void);
 void ext_ymm_cache_add_pool_vreg(u8 vreg);

@@ -165,6 +165,9 @@ struct VMPortState {
     size_t rx_cap;
     size_t rx_len;
     bool debug_log;
+    bool tx_in_poll;
+    bool tx_disconnect_pending;
+    uint64_t sock_gen;
 };
 
 static VMPortState *port_state;
@@ -173,11 +176,17 @@ static void vmport_ext_disconnect(VMPortState *s)
 {
     uint32_t i;
 
+    if (s->tx_in_poll) {
+        s->tx_disconnect_pending = true;
+        return;
+    }
     if (s->sock_fd >= 0) {
         qemu_set_fd_handler(s->sock_fd, NULL, NULL, NULL);
         close(s->sock_fd);
         s->sock_fd = -1;
+        s->sock_gen++;
     }
+    s->tx_disconnect_pending = false;
     s->rx_len = 0;
     s->next_reconnect_us = g_get_monotonic_time() + VMPORT_EXT_RECONNECT_BACKOFF_US;
     qemu_vmport_set_host_state(s->last_host_hz, s->last_eff_hz, 0, 0);
@@ -332,6 +341,9 @@ static void vmport_ext_drain_async(VMPortState *s)
 static void vmport_ext_sock_read_cb(void *opaque)
 {
     VMPortState *s = opaque;
+    if (s->tx_in_poll) {
+        return;
+    }
     vmport_ext_drain_async(s);
 }
 
@@ -345,6 +357,9 @@ static bool vmport_ext_connect(VMPortState *s, bool force_now)
     int flags;
     int64_t now;
 
+    if (s->tx_in_poll) {
+        return false;
+    }
     if (s->sock_fd >= 0) {
         return true;
     }
@@ -386,6 +401,7 @@ static bool vmport_ext_connect(VMPortState *s, bool force_now)
     }
 
     s->sock_fd = fd;
+    s->sock_gen++;
     s->rx_len = 0;
     qemu_set_fd_handler(s->sock_fd, vmport_ext_sock_read_cb, NULL, s);
     return true;
@@ -416,7 +432,25 @@ static bool vmport_ext_write_all(VMPortState *s, const uint8_t *buf, size_t len,
                 return false;
             }
             wait_ms = (int)MAX(1LL, (rem_us + 999LL) / 1000LL);
-            prc = poll(&pfd, 1, wait_ms);
+            {
+                int fd = s->sock_fd;
+                uint64_t gen = s->sock_gen;
+                /* Release QEMU's global BQL during blocking poll() so other vCPUs and display
+                 * threads never stall on host bridge RPC latency; suppress fd handler while polling. */
+                s->tx_in_poll = true;
+                s->tx_disconnect_pending = false;
+                qemu_set_fd_handler(fd, NULL, NULL, NULL);
+                bql_unlock();
+                prc = poll(&pfd, 1, wait_ms);
+                bql_lock();
+                s->tx_in_poll = false;
+                if (s->tx_disconnect_pending || s->sock_fd != fd || s->sock_gen != gen) {
+                    s->tx_disconnect_pending = false;
+                    vmport_ext_disconnect(s);
+                    return false;
+                }
+                qemu_set_fd_handler(fd, vmport_ext_sock_read_cb, NULL, s);
+            }
             if (prc < 0 && errno == EINTR) {
                 continue;
             }
@@ -491,6 +525,17 @@ static bool vmport_ext_transact(VMPortState *s, uint32_t req_op,
     *out_rep = NULL;
     *out_rep_len = 0;
 
+    deadline_us = g_get_monotonic_time() +
+                  (int64_t)VMPORT_EXT_RPC_TIMEOUT_MS * 1000LL;
+    /* Serialize concurrent transactions without holding the global BQL while waiting. */
+    while (s->tx_in_poll) {
+        if (g_get_monotonic_time() >= deadline_us) {
+            return false;
+        }
+        bql_unlock();
+        g_usleep(1000);
+        bql_lock();
+    }
     if (!vmport_ext_connect(s, false)) {
         return false;
     }
@@ -509,9 +554,6 @@ static bool vmport_ext_transact(VMPortState *s, uint32_t req_op,
     if (!vmport_ext_send_frame(s, req_op, seq, p1, l1, p2, l2)) {
         return false;
     }
-
-    deadline_us = g_get_monotonic_time() +
-                  (int64_t)VMPORT_EXT_RPC_TIMEOUT_MS * 1000LL;
     for (;;) {
         VimVmportMsgHeader hdr;
         uint8_t *payload = NULL;
@@ -554,7 +596,25 @@ static bool vmport_ext_transact(VMPortState *s, uint32_t req_op,
                 return false;
             }
             wait_ms = (int)MAX(1LL, (rem_us + 999LL) / 1000LL);
-            prc = poll(&pfd, 1, wait_ms);
+            {
+                int fd = s->sock_fd;
+                uint64_t gen = s->sock_gen;
+                /* Release QEMU's global BQL during blocking poll() so other vCPUs and display
+                 * threads never stall on host bridge RPC latency; suppress fd handler while polling. */
+                s->tx_in_poll = true;
+                s->tx_disconnect_pending = false;
+                qemu_set_fd_handler(fd, NULL, NULL, NULL);
+                bql_unlock();
+                prc = poll(&pfd, 1, wait_ms);
+                bql_lock();
+                s->tx_in_poll = false;
+                if (s->tx_disconnect_pending || s->sock_fd != fd || s->sock_gen != gen) {
+                    s->tx_disconnect_pending = false;
+                    vmport_ext_disconnect(s);
+                    return false;
+                }
+                qemu_set_fd_handler(fd, vmport_ext_sock_read_cb, NULL, s);
+            }
             if (prc < 0 && errno == EINTR) {
                 continue;
             }

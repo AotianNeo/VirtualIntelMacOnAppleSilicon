@@ -491,12 +491,18 @@ public final class Engine {
         // Boot root, used until the monitor builds the first view.
         let bootRoot = table()
         let privL1 = table()
-        let privL2 = table()
+        let privL2Count = Int((kPrivSize + (1 << 30) - 1) >> 30)
         slot(bootRoot, Int((kPrivVA >> 39) & 0x1FF)).pointee = ipa(privL1) | valid
-        slot(privL1, Int((kPrivVA >> 30) & 0x1FF)).pointee = ipa(privL2) | valid
-        let privL2High = table()
-        slot(privL1, Int((kPrivVA >> 30) & 0x1FF) + 1).pointee = ipa(privL2High) | valid
-        func block2M(_ off: UInt64) -> UnsafeMutablePointer<UInt64> { slot(off >> 30 == 0 ? privL2 : privL2High, Int((off >> 21) & 0x1FF)) }
+        var privL2Tables: [UInt64] = []
+        privL2Tables.reserveCapacity(privL2Count)
+        for i in 0..<privL2Count {
+            let l2 = table()
+            slot(privL1, Int((kPrivVA >> 30) & 0x1FF) + i).pointee = ipa(l2) | valid
+            privL2Tables.append(l2)
+        }
+        func block2M(_ off: UInt64) -> UnsafeMutablePointer<UInt64> {
+            slot(privL2Tables[Int(off >> 30)], Int((off >> 21) & 0x1FF))
+        }
         var off: UInt64 = 0
         while off < kPrivSize {
             var attrs: UInt64

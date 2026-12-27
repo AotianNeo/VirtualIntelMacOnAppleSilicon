@@ -5201,10 +5201,11 @@ static bool build_nonres_x87_plan(const Insn *list, int idx, int count, const bo
                                   int max_lookahead, NonresX87Plan *plan) {
     if (idx >= count || list[idx].op != OP_X87 || !nonres_x87_foldable(&list[idx]) || is_ctrl_x87(&list[idx]))
         return false;
-    int win = max_lookahead <= 0 ? 96 : (max_lookahead > 96 ? 96 : max_lookahead);
+    int win = max_lookahead <= 0 ? 32 : (max_lookahead > 32 ? 32 : max_lookahead);
     int limit = count < idx + win ? count : idx + win;
     u8 cur_rel = 0, sym[8] = {0}, need_occ = 0, need_free = 0, touched = 0;
-    int last_x87 = -1, x87_cnt = 0, useful_cnt = 0;
+    int last_x87 = -1, x87_cnt = 0, useful_cnt = 0, int_cnt = 0, flush_est = 0;
+    int est_words = 64; // entry guard + final flush overhead; avoid code-ring bloat on cold tails
     u8 best_need_occ = 0, best_need_free = 0, best_touched = 0;
 
     for (int k = idx; k < limit; k++) {
@@ -5214,6 +5215,12 @@ static bool build_nonres_x87_plan(const Insn *list, int idx, int count, const bo
             if (is_fcom_fnstsw_jcc_seq(list, k, count, is_target))
                 break; // let #3 fcom+fnstsw+(test|sahf)+jcc macro-fuse cleanly
             if (!nonres_x87_foldable(&list[k]))
+                break;
+            if (x87_cnt >= 16)
+                break;
+            bool is_mem_trap = k > idx && x87_fold_insn_may_trap(&list[k]);
+            int step_words = 52 + (is_mem_trap ? 36 : 0);
+            if (x87_cnt >= 2 && ((is_mem_trap && flush_est >= 2) || est_words + step_words > 420))
                 break;
             u8 n_rel = cur_rel, n_sym[8], n_occ = need_occ, n_free = need_free, n_touch = touched;
             memcpy(n_sym, sym, 8);
@@ -5227,6 +5234,9 @@ static bool build_nonres_x87_plan(const Insn *list, int idx, int count, const bo
             need_free = n_free;
             touched = n_touch;
             x87_cnt++;
+            est_words += step_words;
+            if (is_mem_trap)
+                flush_est++;
             if (!is_ctrl_x87(&list[k]))
                 useful_cnt++;
             last_x87 = k;
@@ -5237,6 +5247,15 @@ static bool build_nonres_x87_plan(const Insn *list, int idx, int count, const bo
                 break; // FIST* terminates nonres span so slow fallback exits directly to merge_b
         } else if (!int_insn_fold_safe(&list[k])) {
             break;
+        } else {
+            bool is_mem_trap = k > idx && x87_fold_insn_may_trap(&list[k]);
+            int step_words = 16 + (is_mem_trap ? 36 : 0);
+            if (int_cnt >= 12 || (x87_cnt >= 2 && ((is_mem_trap && flush_est >= 2) || est_words + step_words > 420)))
+                break;
+            int_cnt++;
+            est_words += step_words;
+            if (is_mem_trap)
+                flush_est++;
         }
     }
     if (x87_cnt < 2 || useful_cnt < 2 || last_x87 < idx)

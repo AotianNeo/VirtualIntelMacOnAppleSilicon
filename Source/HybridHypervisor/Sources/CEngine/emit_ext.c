@@ -140,6 +140,9 @@ static _Thread_local u16 ymm_sxt8_bcast16_mask;  // bit r: ymm[r] holds 16 sign-
 _Thread_local u16 tr_dead_ymm_hi_mask;           // bit r: next non-faulting insn(s) overwrite ymm_hi[r] before read/PcMap
 _Thread_local u16 tr_sha1_rev_mask;              // bit r (0..15): xmm[r] currently holds 32-bit lane-reversed [w3,w2,w1,w0]
 static _Thread_local int8_t tr_sha1_k_func = -1; // 0..3 if v28 holds dup.4s(sha1_k[func]) and v27 holds 0
+static _Thread_local bool tr_sha256_valid;       // true when v28=[A,B,C,D], v29=[E,F,G,H] matches (abef, cdgh)
+static _Thread_local int tr_sha256_abef = -1;
+static _Thread_local int tr_sha256_cdgh = -1;
 static _Thread_local int ymm_dirty_run_cnt;
 static _Thread_local u8 ymm_pinned_mask; // bit s (0..7): Preheader/loop-pinned slot (never evicted/dropped inside loop)
 static _Thread_local u8 ymm_t2_resident_mask; // bit s (0..7): Tier-2 full RW resident slot (trap-synced via T2TrapMeta)
@@ -194,6 +197,7 @@ void ext_ymm_cache_reset(void) {
     ymm_cache_allow_defer = true;
     ymm_cur_hint = NULL;
     ext_ymm_armed = false;
+    tr_sha256_cache_invalidate();
 }
 
 void ext_ymm_cache_reset_unpinned(void) {
@@ -213,6 +217,7 @@ void ext_ymm_cache_reset_unpinned(void) {
     tr_dead_ymm_hi_mask = 0;
     ymm_dirty_run_cnt = 0;
     ext_ymm_armed = false;
+    tr_sha256_cache_invalidate();
 }
 
 void ext_ymm_cache_add_pool_vreg(u8 vreg) {
@@ -2105,6 +2110,195 @@ static inline void vrev128_32(int vd, int vn) {
 void ext_sha1_reset(void) {
     tr_sha1_rev_mask = 0;
     tr_sha1_k_func = -1;
+    tr_sha256_cache_invalidate();
+}
+
+void tr_sha256_cache_invalidate(void) {
+    tr_sha256_valid = false;
+    tr_sha256_abef = -1;
+    tr_sha256_cdgh = -1;
+}
+
+static bool sha256_claim_v28_v29(void) {
+    ymm_pool_ensure_init();
+    for (int s = 0; s < ymm_active_slots; s++) {
+        if ((ymm_pool_vreg[s] == 28 || ymm_pool_vreg[s] == 29) && ymm_cache[s].xreg >= 8) {
+            if ((ymm_pinned_mask | ymm_t2_resident_mask) & (1u << s))
+                return false;
+        }
+    }
+    for (int s = 0; s < ymm_active_slots; s++) {
+        if ((ymm_pool_vreg[s] == 28 || ymm_pool_vreg[s] == 29) && ymm_cache[s].xreg >= 8) {
+            if (ymm_cache[s].dirty)
+                ymm_cache_store_slot(s);
+            ymm_cache[s].xreg = -1;
+            ymm_cache[s].dirty = false;
+        }
+    }
+    tr_sha1_k_func = -1;
+    sse_mmx_cache_reset();
+    return true;
+}
+
+void tr_sha256_cache_before_insn(const Insn *in) {
+    if (!tr_sha256_valid)
+        return;
+    switch (in->op) {
+        case OP_MOV:
+        case OP_ALU:
+        case OP_LEA:
+        case OP_INCDEC:
+        case OP_NOP:
+        case OP_MOVZX:
+        case OP_MOVSX:
+        case OP_SHIFT:
+        case OP_PREFETCH:
+            return;
+        case OP_SSE:
+            // MMX ops, gf2p8affineinvqb (sub=4, opc=0xCF), and PCMP*STR* (sub=5)
+            // may clobber v28/v29 or implicit xmm0 state.
+            if ((in->sub < 3 && in->pfx == 0) || (in->sub == 0 && in->opc == 0x77) ||
+                (in->sub == 4 && in->opc == 0xCF) || in->sub == 5) {
+                tr_sha256_cache_invalidate();
+                return;
+            }
+            if (in->reg == tr_sha256_abef || in->reg == tr_sha256_cdgh) {
+                tr_sha256_cache_invalidate();
+                return;
+            }
+            if (in->rm_reg && in->sub == 0 &&
+                (in->opc == 0x11 || in->opc == 0x29 || in->opc == 0x7F || in->opc == 0xD6 ||
+                 in->opc == 0x71 || in->opc == 0x72 || in->opc == 0x73) &&
+                (in->rm == tr_sha256_abef || in->rm == tr_sha256_cdgh)) {
+                tr_sha256_cache_invalidate();
+            }
+            return;
+        case OP_EXT: {
+            if (in->memop) {
+                tr_sha256_cache_invalidate();
+                return;
+            }
+            ZydisMnemonic mnem = (ZydisMnemonic)in->ext.mnem;
+            if (mnem == ZYDIS_MNEMONIC_SHA256RNDS2)
+                return;
+            if (mnem == ZYDIS_MNEMONIC_SHA256MSG1 || mnem == ZYDIS_MNEMONIC_SHA256MSG2) {
+                int dst = in->ext.op_reg[0];
+                if (dst == tr_sha256_abef || dst == tr_sha256_cdgh)
+                    tr_sha256_cache_invalidate();
+                return;
+            }
+            tr_sha256_cache_invalidate();
+            return;
+        }
+        default:
+            tr_sha256_cache_invalidate();
+            return;
+    }
+}
+
+static bool is_sha256_xmm0_hi_to_lo(const Insn *in) {
+    if (in->op != OP_SSE || in->sub != 0 || in->pfx != 0x66 || !in->rm_reg || in->memop || in->writes)
+        return false;
+    if (in->opc == 0x70 && in->reg == 0 && in->rm == 0 && ((u32)in->imm & 0xFu) == 0xEu)
+        return true; // pshufd $0x?E, xmm0, xmm0
+    if (in->opc == 0x73 && (in->reg & 7) == 3 && in->rm == 0 && ((u32)in->imm & 0xFFu) == 8u)
+        return true; // psrldq $8, xmm0
+    if (in->opc == 0x6D && in->reg == 0 && in->rm == 0)
+        return true; // punpckhqdq xmm0, xmm0
+    return false;
+}
+
+static bool is_sha256_safe_intervening(const Insn *in, int vd1, int vs1) {
+    if (in->memop || in->writes)
+        return false;
+    if (in->op == OP_EXT) {
+        ZydisMnemonic mnem = (ZydisMnemonic)in->ext.mnem;
+        if (mnem != ZYDIS_MNEMONIC_SHA256MSG1 && mnem != ZYDIS_MNEMONIC_SHA256MSG2)
+            return false;
+        if (in->ext.op_cnt < 2 || in->ext.op_type[0] != EXT_OP_VEC || in->ext.op_type[1] != EXT_OP_VEC)
+            return false;
+        int d = in->ext.op_reg[0], s = in->ext.op_reg[1];
+        return d != 0 && d != vd1 && d != vs1 && s != 0 && s != vd1 && s != vs1;
+    }
+    if (in->op != OP_SSE || !in->rm_reg)
+        return false;
+    if (in->reg == 0 || in->reg == vd1 || in->reg == vs1 ||
+        in->rm == 0 || in->rm == vd1 || in->rm == vs1)
+        return false;
+    if (in->sub == 0 && in->pfx == 0x66 &&
+        (in->opc == 0x6F || in->opc == 0x7F || in->opc == 0xFE || in->opc == 0xEF || in->opc == 0x70))
+        return true; // movdqa, paddd, pxor, pshufd
+    if (in->sub == 1 && in->pfx == 0x66 && in->opc == 0x00)
+        return true; // pshufb
+    if (in->sub == 2 && in->pfx == 0x66 && in->opc == 0x0F)
+        return true; // palignr
+    return false;
+}
+
+int tr_try_emit_sha256_pair_fusion(const Insn *list, int idx, int span_end, const bool *is_target) {
+    if (tr_precise_flags)
+        return 0;
+    const Insn *in0 = &list[idx];
+    if (in0->op != OP_EXT || (ZydisMnemonic)in0->ext.mnem != ZYDIS_MNEMONIC_SHA256RNDS2 ||
+        in0->memop || in0->ext.op_cnt < 2 ||
+        in0->ext.op_type[0] != EXT_OP_VEC || in0->ext.op_type[1] != EXT_OP_VEC)
+        return 0;
+    int vd1 = in0->ext.op_reg[0], vs1 = in0->ext.op_reg[1];
+    if (vd1 == vs1 || vd1 == 0 || vs1 == 0)
+        return 0;
+    int limit = idx + 8;
+    if (limit >= span_end)
+        limit = span_end - 1;
+    int k_shuf = -1, k_end = -1;
+    for (int j = idx + 1; j <= limit; j++) {
+        if (is_target[j] || list[j - 1].next != list[j].rip)
+            return 0;
+        const Insn *ij = &list[j];
+        if (ij->op == OP_EXT && (ZydisMnemonic)ij->ext.mnem == ZYDIS_MNEMONIC_SHA256RNDS2 &&
+            !ij->memop && ij->ext.op_cnt >= 2 &&
+            ij->ext.op_type[0] == EXT_OP_VEC && ij->ext.op_type[1] == EXT_OP_VEC &&
+            ij->ext.op_reg[0] == vs1 && ij->ext.op_reg[1] == vd1) {
+            if (k_shuf >= 0)
+                k_end = j;
+            break;
+        }
+        if (k_shuf < 0 && is_sha256_xmm0_hi_to_lo(ij)) {
+            k_shuf = j;
+            continue;
+        }
+        if (!is_sha256_safe_intervening(ij, vd1, vs1))
+            return 0;
+    }
+    if (k_end < 0 || !sha256_claim_v28_v29())
+        return 0;
+
+    bool hit = tr_sha256_valid && tr_sha256_abef == vs1 && tr_sha256_cdgh == vd1;
+    if (!hit) {
+        VREV64Q_32(V_S0, vs1);
+        VREV64Q_32(V_S1, vd1);
+        VZIP2Q_64(28, V_S0, V_S1); // v28 = [A0,B0,C0,D0]
+        VZIP1Q_64(29, V_S0, V_S1); // v29 = [E0,F0,G0,H0]
+    }
+    VMOVQ(V_S0, 28);               // save [A0,B0,C0,D0]
+    SHA256H(28, 29, 0);            // v28 = [A4,B4,A2,B2]
+    SHA256H2(29, V_S0, 0);         // v29 = [E4,F4,E2,F2]
+    // Materialize both architectural destinations eagerly so fault/interrupt boundaries stay exact.
+    VZIP2Q_64(vd1, 29, 28);        // [E2,F2,A2,B2]
+    VREV64Q_32(vd1, vd1);          // [F2,E2,B2,A2]
+    VZIP1Q_64(vs1, 29, 28);        // [E4,F4,A4,B4]
+    VREV64Q_32(vs1, vs1);          // [F4,E4,B4,A4]
+
+    for (int j = idx + 1; j < k_end; j++) {
+        if (list[j].op == OP_EXT)
+            emit_ext(&list[j], 0);
+        else
+            emit_sse(&list[j], 0);
+    }
+
+    tr_sha256_valid = true;
+    tr_sha256_abef = vs1;
+    tr_sha256_cdgh = vd1;
+    return k_end - idx + 1;
 }
 
 void ext_sha1_rev_flush_all(void) {
@@ -5548,6 +5742,31 @@ void emit_ext(const Insn *in, int live) {
         }
         case ZYDIS_MNEMONIC_SHA256RNDS2: {
             int vd = ex->op_reg[0];
+            if (!tr_precise_flags && !in->memop && ex->op_cnt >= 2 &&
+                ex->op_type[1] == EXT_OP_VEC && vd != ex->op_reg[1] && vd != 0 && ex->op_reg[1] != 0 &&
+                sha256_claim_v28_v29()) {
+                int vs = ex->op_reg[1];
+                bool hit = tr_sha256_valid && tr_sha256_abef == vs && tr_sha256_cdgh == vd;
+                if (!hit) {
+                    VREV64Q_32(V_S0, vs);
+                    VREV64Q_32(V_S1, vd);
+                    VZIP2Q_64(28, V_S0, V_S1); // [A0,B0,C0,D0]
+                    VZIP1Q_64(29, V_S0, V_S1); // [E0,F0,G0,H0]
+                }
+                VMOVQ(V_S0, 28);
+                VMOVQ(V_S1, 29);
+                SHA256H(28, 29, 0);
+                SHA256H2(29, V_S0, 0);
+                VZIP2Q_64(vd, 29, 28);
+                VREV64Q_32(vd, vd);
+                VEXTQ_8(28, 28, V_S0, 8); // [A2,B2,A0,B0]
+                VEXTQ_8(29, 29, V_S1, 8); // [E2,F2,E0,F0]
+                tr_sha256_valid = true;
+                tr_sha256_abef = vd;
+                tr_sha256_cdgh = vs;
+                return;
+            }
+            tr_sha256_cache_invalidate();
             int vs = ext_vec_src128(in, 1, V_MEM);
             VREV64Q_32(V_S0, vs);
             VREV64Q_32(V_S1, vd);

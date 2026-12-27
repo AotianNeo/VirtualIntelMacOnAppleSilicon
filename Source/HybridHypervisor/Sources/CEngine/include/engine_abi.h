@@ -24,7 +24,7 @@
 // Private memory. Mapped from PRIV_IPA and in every shadow root at PRIV_VA (non-canonical for x86: bit 47 set, top bits clear).
 #define PRIV_IPA 0xF00000000ULL // 60 GB; x86 RAM and device GPAs stay below it
 #define PRIV_VA 0xF00000000000ULL
-#define PRIV_SIZE (2ULL << 30) // reserved, touched lazily
+#define PRIV_SIZE (2304ULL << 20) // reserved, touched lazily (2.25 GiB to fit 128K per-view OFF_HASH)
 
 #define OFF_MON_TEXT 0ULL // EL1 rx: vectors, monitor text and rodata
 #define OFF_MON_DATA (2ULL << 20) // EL1 rw: monitor data, stack
@@ -52,8 +52,8 @@
 #define FEX_L1_BYTES (FEX_L1_ENTRIES * 16ULL)
 #define FEX_L1_MASK ((FEX_L1_ENTRIES - 1ULL) << 4)
 #define OFF_FEX_L1_END (OFF_FEX_L1 + (2ULL << 20))
-#define OFF_HASH (1024ULL << 20) // EL0 ro, per view: indirect-branch table
-#define HASH_ENTRIES (1ULL << 16)
+#define OFF_HASH (1024ULL << 20) // EL0 ro, per view: indirect-branch table (1024..1536 MB)
+#define HASH_ENTRIES (1ULL << 17)
 #define HASH_BYTES (HASH_ENTRIES * 16)
 // The gigabyte that XNU nests its shared libraries into from one page directory, whatever process maps it. Elsewhere, or under another OS, nothing is shared.
 #define SHARED_USER_BASE 0x7FFF00000000ULL // Mavericks' shared region starts at 0x7FFF80000000, and Mojave's lower
@@ -71,7 +71,7 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
     return SHARED_COMPAT_TAG | ((rip >> 21) << 35) | table;
 }
 #define MAX_VIEWS 256 // two or three per x86 address space, and one that goes takes its blocks with it: a desktop has a hundred processes
-#define OFF_RSTACKS (OFF_HASH + MAX_VIEWS * HASH_BYTES) // EL0 rw, per vCPU and view: 16 KB guard (unmapped), then a 16 KB shadow return stack (1280..1408 MB)
+#define OFF_RSTACKS (OFF_HASH + MAX_VIEWS * HASH_BYTES) // EL0 rw, per vCPU and view: 16 KB guard (unmapped), then a 16 KB shadow return stack (1536..1664 MB)
 #define OFF_BLOCKS (792ULL << 20) // EL1 ro: block table (32 MB for shared part 0), then pc maps at 824 MB
 #define BLOCKS_MAX (1ULL << 20) // 1,048,576 shared blocks = 32 MB (matches 248 MB p0)
 #define BLOCKS_MAX_PRIV (1ULL << 20) // 1,048,576 private blocks = 32 MB
@@ -83,11 +83,11 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_SHADOW_META (512ULL << 20) // EL1 rw: shadow page descriptors, hash, rmap
 #define OFF_PAGEINFO (768ULL << 20) // EL1 rw, one byte per guest page frame (16 MB = 64 GB RAM, covers all < PRIV_IPA)
 // The code cache's second part, for blocks of one view: stubs at both ends so ±128 MB B/BL reaches every word, plus its own block/pcmap tables.
-#define OFF_STUBS2 (1408ULL << 20)
-#define OFF_CC2 (1410ULL << 20)
-#define OFF_STUBS2_HI (OFF_CC2 + CC_SIZE) // 1658 MB: stub copy for upper half of OFF_CC2
-#define OFF_BLOCKS2 (1660ULL << 20) // 32 MB (1660..1692 MB)
-#define OFF_PCMAP2 (1692ULL << 20) // 128 MB (1692..1820 MB < 2048 MB PRIV_SIZE)
+#define OFF_STUBS2 (1664ULL << 20)
+#define OFF_CC2 (1666ULL << 20)
+#define OFF_STUBS2_HI (OFF_CC2 + CC_SIZE) // 1914 MB: stub copy for upper half of OFF_CC2
+#define OFF_BLOCKS2 (1916ULL << 20) // 32 MB (1916..1948 MB)
+#define OFF_PCMAP2 (1948ULL << 20) // 128 MB (1948..2076 MB < 2304 MB PRIV_SIZE)
 #define CC_PART2_WORD ((OFF_CC2 - OFF_CC) / 4)
 
 // Part 0 4-slot chronological ring-generation layout + mid-cache 4 MiB Tier-2 islands:
