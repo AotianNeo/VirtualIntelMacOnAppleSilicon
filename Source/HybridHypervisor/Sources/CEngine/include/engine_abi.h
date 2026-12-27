@@ -603,6 +603,9 @@ typedef struct {
     // or non-flat CS/SS) and is handed to the host on HC_FALLBACK. 0 = none. Append-only.
     uint32_t fallback_irq;
     uint32_t pad_fallback_irq;
+    // Translation-layer DSE compatibility mode (0 = off, 1 = whitelist, 2 = permissive). Append-only.
+    uint32_t dse_compat_mode;
+    uint32_t pad_dse_compat;
 } EngineCtx;
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {

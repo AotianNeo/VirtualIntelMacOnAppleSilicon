@@ -158,6 +158,16 @@ void engine_set_platform_msrs(EngineHandle *engine, uint64_t apic_base_msr, uint
 // Hybrid: mirror IA32_ARCH_CAPABILITIES (0x10A) and IA32_SPEC_CTRL (0x48) into EL1 fast path.
 void engine_set_spec_msrs(EngineHandle *engine, uint64_t arch_capabilities, uint64_t spec_ctrl);
 uint64_t engine_get_spec_ctrl(EngineHandle *engine);
+// Translation-layer Split-R/X DSE compatibility mode (zero guest RAM writes).
+typedef enum {
+    ENGINE_DSE_COMPAT_OFF = 0,
+    ENGINE_DSE_COMPAT_WHITELIST = 1,
+    ENGINE_DSE_COMPAT_PERMISSIVE = 2,
+} EngineDseCompatMode;
+void engine_set_dse_compat_mode(EngineHandle *engine, uint32_t mode);
+uint32_t engine_get_dse_compat_mode(EngineHandle *engine);
+bool engine_dse_compat_add_cert_sha256(EngineHandle *engine, const uint8_t sha256[32]);
+bool engine_dse_compat_add_image_sha256(EngineHandle *engine, const uint8_t sha256[32]);
 // Hybrid: shared pointers into VM-wide c0 HPET fast-read seqlock fields (read-only from EL1).
 void engine_hpet_fast_ptrs(EngineHandle *engine, uint32_t **seq_out, uint32_t **enabled_out,
                            int64_t **offset_ns_out, uint64_t **expire_ns_out, uint64_t **floor_tick_out);
