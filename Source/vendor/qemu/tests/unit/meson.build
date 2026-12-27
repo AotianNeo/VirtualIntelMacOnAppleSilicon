@@ -148,6 +148,11 @@ if have_system
       genh, qemuutil, qom
     ],
   }
+  if host_os != 'windows'
+    tests += {
+      'test-virtio-fs-posix': [qom, meson.project_source_root() / 'hw/virtio/virtio-fs-posix.c'],
+    }
+  endif
   if config_host_data.get('CONFIG_INOTIFY1')
     tests += {'test-util-filemonitor': []}
   endif

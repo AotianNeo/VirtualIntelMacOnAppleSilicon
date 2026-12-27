@@ -369,6 +369,15 @@ bool qemu_in_main_thread(void);
 void bql_lock_impl(const char *file, int line);
 
 /**
+ * bql_trylock: Try to lock the Big QEMU Lock (BQL) without blocking.
+ *
+ * Returns true if the BQL was acquired (caller must call bql_unlock()),
+ * or false if the BQL is currently held by another thread.
+ */
+#define bql_trylock() bql_trylock_impl(__FILE__, __LINE__)
+bool bql_trylock_impl(const char *file, int line);
+
+/**
  * bql_unlock: Unlock the Big QEMU Lock (BQL).
  *
  * This function unlocks the Big QEMU Lock.  The lock is taken by
