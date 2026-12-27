@@ -6,7 +6,7 @@ Signature="$Windows NT$"
 Class=Display
 ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%RHEL%
-DriverVer=12/10/2026,100.6.101.58074
+DriverVer=12/27/2026,100.6.101.58075
 CatalogFile=viogpu3d.cat
 PnpLockdown     = 1
 
@@ -24,6 +24,7 @@ neptune_umd.dll = 1,,
 neptune_umd_x86.dll = 1,,
 vgpusrv.exe = 1,,
 viogpuap.exe = 1,,
+viogpu_vm3ddevapi64.dll = 1,,
 
 [Manufacturer]
 %RHEL%=RHEL,NTamd64
@@ -38,6 +39,7 @@ viogpu3d.sys,,,2
 neptune_umd.dll,,,0
 vgpusrv.exe,,,0
 viogpuap.exe,,,0
+viogpu_vm3ddevapi64.dll,,,0
 
 [VioGpu3D_Files.UmdWow]
 neptune_umd_x86.dll,,,0
@@ -79,6 +81,7 @@ HKR,,TypesSupported,%REG_DWORD%,7
 HKR,, HWCursor,                    %REG_DWORD%, 0
 HKR,, FlexResolution,              %REG_DWORD%, 1
 HKR,, UsePhysicalMemory,           %REG_DWORD%, 0
+HKR,, DevAPIDriverName,            %REG_SZ%, %13%\viogpu_vm3ddevapi64.dll
 HKR,, UserModeDriverName,          %REG_MULTI_SZ%, "<>",%13%\neptune_umd.dll,%13%\neptune_umd.dll,%13%\neptune_umd.dll
 HKR,, UserModeDriverNameWow,       %REG_MULTI_SZ%, "<>",%13%\neptune_umd_x86.dll,%13%\neptune_umd_x86.dll,%13%\neptune_umd_x86.dll
 HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Scheduler",EnablePreemption,%REG_DWORD%,0
@@ -92,7 +95,7 @@ HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLim
 
 [Strings]
 DiskId1 = "Red Hat VirtIO GPU controller Installation Disk"
-VioGpu3D.DeviceDesc = "Red Hat VirtIO GPU 3D controller"
+VioGpu3D.DeviceDesc = "VMware SVGA 3D (VirtIO GPU)"
 VioGpuSvc.DisplayName = "VioGpu Resolution Service"
 RHEL = "Red Hat, Inc."
 
