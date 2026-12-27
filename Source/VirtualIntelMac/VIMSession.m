@@ -2273,10 +2273,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 ovmf?:@"",
                 [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/Firmware/OVMF_CODE.fd"],
                 [bios stringByAppendingPathComponent:@"OVMF_CODE.fd"],
-                root.length?[root stringByAppendingPathComponent:@"prebuilt/firmware/OVMF_CODE.fd"]:@"",
-                @"/Users/admin/.gemini/antigravity/scratch/win11-pe-test/OVMF_CODE.fd"];
+                root.length?[root stringByAppendingPathComponent:@"prebuilt/firmware/OVMF_CODE.fd"]:@""];
             BOOL ia32=[firmwareMode isEqual:@"uefi32"];
-            if(ia32)ovmfCandidates=@[[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/Firmware/OVMF_IA32_CODE.fd"],
+            if(ia32)ovmfCandidates=@[
+                [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/Firmware/OVMF_IA32_CODE.fd"],
+                root.length?[root stringByAppendingPathComponent:@"prebuilt/firmware/OVMF_IA32_CODE.fd"]:@"",
                 root.length?[root stringByAppendingPathComponent:@"Build/ntdeploy/OVMF_IA32_CODE.fd"]:@""];
             NSString *foundOVMF=nil;
             for(NSString *cand in ovmfCandidates) {
