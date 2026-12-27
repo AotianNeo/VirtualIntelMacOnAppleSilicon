@@ -1,0 +1,8 @@
+# Preserve exact byte sequences (including CRLF in .inf files) so Windows
+# Security Catalog (.cat) hashes remain valid across Git checkouts.
+*.inf -text
+*.sys -text
+*.cat -text
+*.dll -text
+*.exe -text
+*.cer -text

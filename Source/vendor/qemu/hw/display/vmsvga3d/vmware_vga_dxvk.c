@@ -270,6 +270,7 @@ struct vmsvga3d_dxvk_query_s {
     bool completion_failed;
     uint32_t completion_size;
     uint8_t *completion_data;
+    bool synthetic_zero;
     void *query;
     VMSVGA3DDxvkQuery *next;
 };
@@ -840,6 +841,7 @@ struct vmsvga3d_dxvk_surface_s {
 #define VMSVGA3D_DXVK_D3D11_CPU_ACCESS_READ 0x00020000u
 #define VMSVGA3D_DXVK_D3D11_MAP_READ 1u
 #define VMSVGA3D_DXVK_D3D11_QUERY_EVENT 0u
+#define VMSVGA3D_DXVK_D3D11_QUERY_PIPELINE_STATISTICS 4u
 #define VMSVGA3D_DXVK_D3D11_ASYNC_GETDATA_DONOTFLUSH 0x1u
 #define VMSVGA3D_DXVK_D3D11_MAP_WRITE_DISCARD 4u
 #define VMSVGA3D_DXVK_D3D11_FILTER_ANISOTROPIC 0x55u
@@ -1530,6 +1532,66 @@ typedef int32_t VMSVGA3DDxvkVkResult;
 typedef void *VMSVGA3DDxvkVkInstance;
 typedef void *VMSVGA3DDxvkVkPhysicalDevice;
 
+#define VMSVGA3D_DXVK_VK_STRUCTURE_TYPE_APPLICATION_INFO 0u
+#define VMSVGA3D_DXVK_VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO 1u
+#define VMSVGA3D_DXVK_VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO 2u
+#define VMSVGA3D_DXVK_VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO 3u
+#define VMSVGA3D_DXVK_VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO 11u
+#define VMSVGA3D_DXVK_VK_QUERY_TYPE_PIPELINE_STATISTICS 1u
+#define VMSVGA3D_DXVK_VK_QUERY_PIPELINE_STATISTIC_ALL_BITS 0x7ffu
+
+typedef void *VMSVGA3DDxvkVkDevice;
+typedef void *VMSVGA3DDxvkVkQueryPool;
+
+typedef struct vmsvga3d_dxvk_vk_device_queue_create_info_s {
+    uint32_t s_type;
+    const void *next;
+    uint32_t flags;
+    uint32_t queue_family_index;
+    uint32_t queue_count;
+    const float *queue_priorities;
+} VMSVGA3DDxvkVkDeviceQueueCreateInfo;
+
+typedef struct vmsvga3d_dxvk_vk_device_create_info_s {
+    uint32_t s_type;
+    const void *next;
+    uint32_t flags;
+    uint32_t queue_create_info_count;
+    const VMSVGA3DDxvkVkDeviceQueueCreateInfo *queue_create_infos;
+    uint32_t enabled_layer_count;
+    const char *const *enabled_layer_names;
+    uint32_t enabled_extension_count;
+    const char *const *enabled_extension_names;
+    const void *enabled_features;
+} VMSVGA3DDxvkVkDeviceCreateInfo;
+
+typedef struct vmsvga3d_dxvk_vk_query_pool_create_info_s {
+    uint32_t s_type;
+    const void *next;
+    uint32_t flags;
+    uint32_t query_type;
+    uint32_t query_count;
+    uint32_t pipeline_statistics;
+} VMSVGA3DDxvkVkQueryPoolCreateInfo;
+
+typedef void (*VMSVGA3DDxvkVkGetPhysicalDeviceFeatures)(
+    VMSVGA3DDxvkVkPhysicalDevice physical_device, uint32_t *features);
+typedef VMSVGA3DDxvkVkResult (*VMSVGA3DDxvkVkCreateDevice)(
+    VMSVGA3DDxvkVkPhysicalDevice physical_device,
+    const VMSVGA3DDxvkVkDeviceCreateInfo *create_info,
+    const void *allocator, VMSVGA3DDxvkVkDevice *device);
+typedef void (*VMSVGA3DDxvkVkDestroyDevice)(
+    VMSVGA3DDxvkVkDevice device, const void *allocator);
+typedef VMSVGA3DDxvkVkResult (*VMSVGA3DDxvkVkCreateQueryPool)(
+    VMSVGA3DDxvkVkDevice device,
+    const VMSVGA3DDxvkVkQueryPoolCreateInfo *create_info,
+    const void *allocator, VMSVGA3DDxvkVkQueryPool *query_pool);
+typedef void (*VMSVGA3DDxvkVkDestroyQueryPool)(
+    VMSVGA3DDxvkVkDevice device, VMSVGA3DDxvkVkQueryPool query_pool,
+    const void *allocator);
+
+static bool g_vmsvga3d_vk_pipeline_stats_supported = true;
+
 typedef struct vmsvga3d_dxvk_vk_application_info_s {
     uint32_t s_type;
     const void *next;
@@ -2192,6 +2254,90 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
                    "no Vulkan device satisfies DXVK D3D9 requirements "
                    "(Vulkan 1.3, VK_KHR_maintenance5, VK_EXT_robustness2)");
         goto out;
+    }
+
+    /* MoltenVK 1.4.2 advertises pipelineStatisticsQuery=1 in physical device
+     * features while vkCreateQueryPool(VK_QUERY_TYPE_PIPELINE_STATISTICS)
+     * unconditionally returns VK_ERROR_FEATURE_NOT_PRESENT (-8), which causes
+     * DXVK's DxvkGpuQueryPool::allocQuery() to dereference a NULL pool head.
+     * Probe actual query-pool creation once here so D3D11 pipeline-statistics
+     * queries fall back to synthetic zero results when unsupported (while
+     * staying native on KosmicKrisp / Linux Vulkan / fixed MoltenVK). */
+    {
+        VMSVGA3DDxvkVkGetPhysicalDeviceFeatures get_device_features = NULL;
+        VMSVGA3DDxvkVkCreateDevice create_device = NULL;
+        VMSVGA3DDxvkVkDestroyDevice destroy_device = NULL;
+        VMSVGA3DDxvkVkCreateQueryPool create_query_pool = NULL;
+        VMSVGA3DDxvkVkDestroyQueryPool destroy_query_pool = NULL;
+        bool pstats_ok = false;
+
+        if (vmsvga3d_dxvk_load_symbol(vulkan, "vkGetPhysicalDeviceFeatures",
+                                      &get_device_features,
+                                      sizeof(get_device_features), NULL) &&
+            vmsvga3d_dxvk_load_symbol(vulkan, "vkCreateDevice", &create_device,
+                                      sizeof(create_device), NULL) &&
+            vmsvga3d_dxvk_load_symbol(vulkan, "vkDestroyDevice", &destroy_device,
+                                      sizeof(destroy_device), NULL) &&
+            vmsvga3d_dxvk_load_symbol(vulkan, "vkCreateQueryPool",
+                                      &create_query_pool,
+                                      sizeof(create_query_pool), NULL) &&
+            vmsvga3d_dxvk_load_symbol(vulkan, "vkDestroyQueryPool",
+                                      &destroy_query_pool,
+                                      sizeof(destroy_query_pool), NULL)) {
+            /* VkPhysicalDeviceFeatures is 55 VkBool32 fields; index 18 is
+             * pipelineStatisticsQuery. Enable it only if advertised so strict
+             * Vulkan drivers/validation layers accept the probe device. */
+            uint32_t advertised_features[55] = { 0 };
+            uint32_t enabled_features[55] = { 0 };
+
+            get_device_features(physical_devices[i], advertised_features);
+            if (advertised_features[18] != 0) {
+                float queue_prio = 1.0f;
+                VMSVGA3DDxvkVkDeviceQueueCreateInfo queue_ci = {
+                    .s_type =
+                        VMSVGA3D_DXVK_VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                    .queue_family_index = 0,
+                    .queue_count = 1,
+                    .queue_priorities = &queue_prio,
+                };
+                VMSVGA3DDxvkVkDeviceCreateInfo dev_ci = {
+                    .s_type = VMSVGA3D_DXVK_VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                    .queue_create_info_count = 1,
+                    .queue_create_infos = &queue_ci,
+                    .enabled_features = enabled_features,
+                };
+                VMSVGA3DDxvkVkDevice probe_dev = NULL;
+
+                enabled_features[18] = 1u;
+                if (create_device(physical_devices[i], &dev_ci, NULL,
+                                  &probe_dev) == VMSVGA3D_DXVK_VK_SUCCESS &&
+                    probe_dev != NULL) {
+                    VMSVGA3DDxvkVkQueryPoolCreateInfo qp_ci = {
+                        .s_type =
+                            VMSVGA3D_DXVK_VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                        .query_type =
+                            VMSVGA3D_DXVK_VK_QUERY_TYPE_PIPELINE_STATISTICS,
+                        .query_count = 1,
+                        .pipeline_statistics =
+                            VMSVGA3D_DXVK_VK_QUERY_PIPELINE_STATISTIC_ALL_BITS,
+                    };
+                    VMSVGA3DDxvkVkQueryPool qp = NULL;
+
+                    if (create_query_pool(probe_dev, &qp_ci, NULL, &qp) ==
+                            VMSVGA3D_DXVK_VK_SUCCESS &&
+                        qp != NULL) {
+                        destroy_query_pool(probe_dev, qp, NULL);
+                        pstats_ok = true;
+                    }
+                    destroy_device(probe_dev, NULL);
+                }
+            }
+        }
+        g_vmsvga3d_vk_pipeline_stats_supported = pstats_ok;
+        VMVGA_TRACE_LOCAL(
+            VMVGA_TRACE_3D,
+            "DXVK-VK-PROBE pipeline_statistics_query_pool=%u",
+            pstats_ok ? 1u : 0u);
     }
 
     success = true;
@@ -11631,7 +11777,7 @@ bool vmsvga3d_dxvk_d3d11_query_exists(
         vmsvga3d_dxvk_d3d11_query_find(dxvk, cid, query_id, NULL);
 
 #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
-    return query != NULL && query->query != NULL;
+    return query != NULL && (query->query != NULL || query->synthetic_zero);
 #else
     (void)query;
     return false;
@@ -11716,6 +11862,28 @@ bool vmsvga3d_dxvk_d3d11_query_define(
         return false;
     }
 
+    if (d3d_query == VMSVGA3D_DXVK_D3D11_QUERY_PIPELINE_STATISTICS &&
+        (misc_flags & VMSVGA3D_D3D10_QUERY_MISC_PREDICATEHINT) == 0 &&
+        !g_vmsvga3d_vk_pipeline_stats_supported) {
+        query = g_try_new0(VMSVGA3DDxvkQuery, 1);
+        if (query == NULL) {
+            return false;
+        }
+        query->cid = cid;
+        query->query_id = query_id;
+        query->d3d_query = d3d_query;
+        query->misc_flags = misc_flags;
+        query->synthetic_zero = true;
+        query->next = dxvk->d3d11_queries;
+        dxvk->d3d11_queries = query;
+        VMVGA_TRACE_LOCAL(
+            VMVGA_TRACE_3D,
+            "DX-QUERY-NATIVE-DEFINE cid=%u query=%u d3d=%u misc=0x%08x "
+            "native=0 synthetic=zero result=OK",
+            cid, query_id, d3d_query, misc_flags);
+        return true;
+    }
+
     if ((misc_flags & VMSVGA3D_D3D10_QUERY_MISC_PREDICATEHINT) != 0) {
         if (!vmsvga3d_dxvk_get_method(
                 dxvk->d3d11_device,
@@ -11733,6 +11901,28 @@ bool vmsvga3d_dxvk_d3d11_query_define(
     query = g_try_new0(VMSVGA3DDxvkQuery, 1);
     if (query == NULL) {
         return false;
+    }
+
+    if (d3d_query == VMSVGA3D_DXVK_D3D11_QUERY_PIPELINE_STATISTICS &&
+        (misc_flags & VMSVGA3D_D3D10_QUERY_MISC_PREDICATEHINT) == 0 &&
+        !g_vmsvga3d_vk_pipeline_stats_supported) {
+        query = g_try_new0(VMSVGA3DDxvkQuery, 1);
+        if (query == NULL) {
+            return false;
+        }
+        query->cid = cid;
+        query->query_id = query_id;
+        query->d3d_query = d3d_query;
+        query->misc_flags = misc_flags;
+        query->synthetic_zero = true;
+        query->next = dxvk->d3d11_queries;
+        dxvk->d3d11_queries = query;
+        VMVGA_TRACE_LOCAL(
+            VMVGA_TRACE_3D,
+            "DX-QUERY-NATIVE-DEFINE cid=%u query=%u d3d=%u misc=0x%08x "
+            "native=0 synthetic=zero result=OK",
+            cid, query_id, d3d_query, misc_flags);
+        return true;
     }
 
     if ((misc_flags & VMSVGA3D_D3D10_QUERY_MISC_PREDICATEHINT) != 0) {
@@ -11788,11 +11978,16 @@ bool vmsvga3d_dxvk_d3d11_query_begin(
     }
 
     query = vmsvga3d_dxvk_d3d11_query_find(dxvk, cid, query_id, NULL);
-    if (query == NULL || query->query == NULL) {
+    if (query == NULL || (query->query == NULL && !query->synthetic_zero)) {
         return false;
     }
 
     if (!issue_begin) {
+        return true;
+    }
+
+    if (query->synthetic_zero) {
+        vmsvga3d_dxvk_d3d11_query_completion_reset(query);
         return true;
     }
 
@@ -11834,11 +12029,17 @@ bool vmsvga3d_dxvk_d3d11_query_end(
     }
 
     query = vmsvga3d_dxvk_d3d11_query_find(dxvk, cid, query_id, NULL);
-    if (query == NULL || query->query == NULL) {
+    if (query == NULL || (query->query == NULL && !query->synthetic_zero)) {
         return false;
     }
 
     if (!issue_end) {
+        return true;
+    }
+
+    if (query->synthetic_zero) {
+        vmsvga3d_dxvk_d3d11_query_completion_reset(query);
+        vmsvga3d_dxvk_d3d11_query_set_pending(dxvk, query, true);
         return true;
     }
 
@@ -11893,6 +12094,15 @@ bool vmsvga3d_dxvk_d3d11_query_get_data(
     }
 
     query = vmsvga3d_dxvk_d3d11_query_find(dxvk, cid, query_id, NULL);
+
+    if (query != NULL && query->synthetic_zero) {
+        memset(data, 0, data_size);
+        (void)vmsvga3d_dxvk_d3d11_query_completion_store(
+            query, data, data_size);
+        vmsvga3d_dxvk_d3d11_query_set_pending(dxvk, query, false);
+        *ready = true;
+        return true;
+    }
 
     if (query == NULL || query->query == NULL ||
         !vmsvga3d_dxvk_get_method(
@@ -11997,7 +12207,8 @@ bool vmsvga3d_dxvk_d3d11_query_pending(
     VMSVGA3DDxvkQuery *query =
         vmsvga3d_dxvk_d3d11_query_find(dxvk, cid, query_id, NULL);
 
-    return query != NULL && query->query != NULL && query->pending;
+    return query != NULL && (query->query != NULL || query->synthetic_zero) &&
+           query->pending;
 #else
     (void)dxvk;
     (void)cid;
