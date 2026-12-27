@@ -540,10 +540,31 @@ static void virgl_cmd_context_create(VirtIOGPU *g,
         }
 
 #if VIRGL_VERSION_MAJOR >= 1
-        virgl_renderer_context_create_with_flags(cc.hdr.ctx_id,
-                                                 cc.context_init,
-                                                 cc.nlen,
-                                                 cc.debug_name);
+        int ret = virgl_renderer_context_create_with_flags(cc.hdr.ctx_id,
+                                                           cc.context_init,
+                                                           cc.nlen,
+                                                           cc.debug_name);
+        if (ret == 0) {
+            VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+            uint32_t capset = cc.context_init &
+                              VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK;
+            bool is_proxy = (capset == VIRTIO_GPU_CAPSET_VENUS &&
+                             virtio_gpu_venus_enabled(g->parent_obj.conf));
+#ifdef VIRGL_RENDERER_NEPTUNE
+            is_proxy = is_proxy ||
+                       (capset == VIRTIO_GPU_CAPSET_NEPTUNE &&
+                        virtio_gpu_neptune_enabled(g->parent_obj.conf));
+#endif
+            if (gl->proxy_ctx_ids) {
+                if (is_proxy) {
+                    g_hash_table_add(gl->proxy_ctx_ids,
+                                     GUINT_TO_POINTER(cc.hdr.ctx_id));
+                } else {
+                    g_hash_table_remove(gl->proxy_ctx_ids,
+                                        GUINT_TO_POINTER(cc.hdr.ctx_id));
+                }
+            }
+        }
         return;
 #endif
     }
@@ -555,11 +576,16 @@ static void virgl_cmd_context_destroy(VirtIOGPU *g,
                                       struct virtio_gpu_ctrl_command *cmd)
 {
     struct virtio_gpu_ctx_destroy cd;
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
 
     VIRTIO_GPU_FILL_CMD(cd);
     trace_virtio_gpu_cmd_ctx_destroy(cd.hdr.ctx_id);
 
     virgl_renderer_context_destroy(cd.hdr.ctx_id);
+    if (gl->proxy_ctx_ids) {
+        g_hash_table_remove(gl->proxy_ctx_ids,
+                            GUINT_TO_POINTER(cd.hdr.ctx_id));
+    }
 }
 
 static void virtio_gpu_rect_update(VirtIOGPU *g, int idx, int x, int y,
@@ -1571,16 +1597,22 @@ static void virtio_gpu_fence_poll(void *opaque)
             struct virtio_gpu_ctrl_command *cmd;
             bool poll_needed = !QTAILQ_EMPTY(&g->cmdq);
             QTAILQ_FOREACH(cmd, &g->fenceq, next) {
-#ifdef __APPLE__
-                /* macOS vrend lacks eventfd wakeups for ring fences; keep 1ms poll. */
-                poll_needed = true;
-                break;
-#else
-                if (!(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX)) {
+                /*
+                 * Only render-server (Neptune/Venus) proxy contexts retire ring
+                 * fences asynchronously via proxy_context_sync_thread ->
+                 * async_fence_bh; keep the 100ms safety poll for them, and stay
+                 * on the 1ms poll for context-0 and non-proxy (e.g. virgl/GL)
+                 * fences even when a render server is enabled device-wide.
+                 */
+                bool is_proxy_ring =
+                    (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) &&
+                    gl->proxy_ctx_ids &&
+                    g_hash_table_contains(gl->proxy_ctx_ids,
+                                          GUINT_TO_POINTER(cmd->cmd_hdr.ctx_id));
+                if (!is_proxy_ring) {
                     poll_needed = true;
                     break;
                 }
-#endif
             }
             if (!poll_needed) {
                 period_ms = 100;
@@ -1629,6 +1661,7 @@ static bool virtio_gpu_virgl_reset(VirtIOGPU *g)
     g_clear_pointer(&gl->async_fence_bh, qemu_bh_delete);
     g_clear_pointer(&gl->print_stats, timer_free);
     g_clear_pointer(&gl->fence_poll, timer_free);
+    g_clear_pointer(&gl->proxy_ctx_ids, g_hash_table_destroy);
 
     return true;
 }
@@ -1709,6 +1742,9 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
 
     gl->fence_poll = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                   virtio_gpu_fence_poll, g);
+    if (!gl->proxy_ctx_ids) {
+        gl->proxy_ctx_ids = g_hash_table_new(g_direct_hash, g_direct_equal);
+    }
 
     if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
         gl->print_stats = timer_new_ms(QEMU_CLOCK_VIRTUAL,
