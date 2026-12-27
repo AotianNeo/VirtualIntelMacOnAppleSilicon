@@ -25,7 +25,9 @@
 #include "ui/vim-display.h"
 #endif
 
-#define VIRGL_RENDERER_UNSTABLE_APIS
+#ifndef VIRGL_RENDERER_UNSTABLE_APIS
+#define VIRGL_RENDERER_UNSTABLE_APIS 1
+#endif
 #include <virglrenderer.h>
 
 /*
