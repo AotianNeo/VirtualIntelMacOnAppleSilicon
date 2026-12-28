@@ -225,22 +225,31 @@ def main():
                 os.chmod(pc, 0o644)
                 pc.write_text(new_txt, encoding="utf-8")
 
-        for dylib in keg.rglob("*.dylib"):
-            if dylib.is_symlink() or not dylib.is_file():
-                continue
-            os.chmod(dylib, 0o755)
-            lib_id, deps = macho_id_and_deps(dylib)
-            tool_args = []
-            if lib_id:
-                new_id = rewrite_placeholder(lib_id, sysroot)
-                if new_id != lib_id:
-                    tool_args += ["-id", new_id]
-            for dep in deps:
-                new_dep = rewrite_placeholder(dep, sysroot)
-                if new_dep != dep:
-                    tool_args += ["-change", dep, new_dep]
-            if tool_args:
-                subprocess.run(["llvm-install-name-tool", *tool_args, str(dylib)], check=True)
+        if pkg_dir.name != "llvm@15":
+            for dylib in keg.rglob("*.dylib"):
+                if dylib.is_symlink() or not dylib.is_file():
+                    continue
+                os.chmod(dylib, 0o755)
+                lib_id, deps = macho_id_and_deps(dylib)
+                tool_args = []
+                if lib_id:
+                    new_id = rewrite_placeholder(lib_id, sysroot)
+                    if new_id != lib_id:
+                        tool_args += ["-id", new_id]
+                for dep in deps:
+                    new_dep = rewrite_placeholder(dep, sysroot)
+                    if new_dep != dep:
+                        tool_args += ["-change", dep, new_dep]
+                if tool_args:
+                    res = subprocess.run(
+                        ["llvm-install-name-tool", *tool_args, str(dylib)],
+                        capture_output=True, text=True,
+                    )
+                    if res.returncode != 0:
+                        if "unsupported load command" in (res.stderr or ""):
+                            print(f"  warning: skipping unsupported Mach-O load command in {dylib.name}: {res.stderr.strip()}", flush=True)
+                        else:
+                            raise subprocess.CalledProcessError(res.returncode, res.args, res.stdout, res.stderr)
 
         if pkg_dir.name not in isolated_only:
             for sub in ("include", "lib", "share", "etc"):
