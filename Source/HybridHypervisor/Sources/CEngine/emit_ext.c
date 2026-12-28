@@ -5800,36 +5800,31 @@ void emit_ext(const Insn *in, int live) {
                 }
                 ymm_dirty_run_cnt = 0;
                 u32 hi_need = tr_opt_ymm_cache ? (~(u32)(ymm_zero_mask >> 8) & 0xffu) : 0xffu;
-                if (tr_compat) {
-                    // Leave YMM8..15 intact. Once we disarm SAVE_ALL below,
-                    // the next XSAVE or host exit will use these backing slots.
-                    tr_ad_page = ~0ULL;
-                    VEORQ(27, 27, 27);
-                    movimm(AD, ymm_hi_off(0));
-                    add_reg(1, 0, 0, AD, CTX, AD, 0);
-                    for (int off = 0; off < 128; off += 32)
-                        VSTP128_I7(27, 27, AD, off);
-                } else if (__builtin_popcount(hi_need) >= 3) {
-                    tr_ad_page = ~0ULL;
-                    VEORQ(27, 27, 27);
-                    movimm(AD, ymm_hi_off(8));
-                    add_reg(1, 0, 0, AD, CTX, AD, 0);
-                    VSTP128_I7(27, 27, AD, 0);
-                    VSTP128_I7(27, 27, AD, 32);
-                    VSTP128_I7(27, 27, AD, 64);
-                    VSTP128_I7(27, 27, AD, 96);
+                // While MON_FP_AVX_YMM is clear, a trap doesn't spill q16..q23, so the next XSAVE, host exit or
+                // re-arm uses the backing slots of YMM0..7: they must be zero too, not the last spilled values.
+                bool hi_all = !tr_compat && __builtin_popcount(hi_need) >= 3;
+                tr_ad_page = ~0ULL;
+                VEORQ(27, 27, 27);
+                movimm(AD, ymm_hi_off(0));
+                add_reg(1, 0, 0, AD, CTX, AD, 0);
+                // 32-bit code leaves YMM8..15 intact.
+                for (int off = 0; off < (hi_all ? 256 : 128); off += 32)
+                    VSTP128_I7(27, 27, AD, off);
+                if (hi_all) {
                     if (tr_opt_ymm_cache)
                         ymm_zero_mask = 0xffffu;
-                } else {
+                } else if (!tr_compat) {
                     for (int r = 8; r < 16; r++)
                         ymm_zero_hi(r);
                 }
-                // Clear MON_FP_AVX_YMM & avx_active in EL0 immediately (reclaiming q16..q23 across exceptions).
+                // Clear avx_active, then MON_FP_AVX_YMM, in EL0 (reclaiming q16..q23 across exceptions). A trap
+                // between the two makes the monitor clear the mode bit itself. The other order would let it set
+                // the bit again and leave it set with avx_active 0.
+                STRx_U12(XZR, CTX, (u32)offsetof(EngineCtx, avx_active));
                 ldst(1, 4, S0, (Addr){.base = CTX, .imm = (i64)offsetof(EngineCtx, mon_fp_mode)});
                 movimm(S1, 1);
                 logic_reg(0, 0, 1, S0, S0, S1);
                 ldst(0, 4, S0, (Addr){.base = CTX, .imm = (i64)offsetof(EngineCtx, mon_fp_mode)});
-                STRx_U12(XZR, CTX, (u32)offsetof(EngineCtx, avx_active));
                 ext_ymm_armed = false;
             } else {
                 ymm_zero_mask = 0xffffu;

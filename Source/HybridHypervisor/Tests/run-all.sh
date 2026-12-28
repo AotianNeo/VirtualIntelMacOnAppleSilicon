@@ -108,6 +108,12 @@ else
     echo "FAIL page REP and interrupt-shadow retry"
     fail=1
 fi
+if python3 "$here/test-vzeroupper-xsave.py"; then
+    echo "pass VZEROUPPER across XSAVE"
+else
+    echo "FAIL VZEROUPPER across XSAVE"
+    fail=1
+fi
 rm -f "$policy/page-rep" "$policy/page-rep.c" "$policy/page-rep.json"
 rmdir "$policy"
 
@@ -151,6 +157,13 @@ for fixture in descriptor-widths kernel-far-jumps; do
         fail=1
     fi
 done
+if zsh "$here/build-cross-key-jumps.sh" "${images:A}" shared-table-reuse && \
+    ENGINE_SHARE=1 ENGINE_ALARM=60 "$engine" --kernel "$images/shared-table-reuse"; then
+    echo "pass shared-table-reuse"
+else
+    echo "FAIL shared-table-reuse"
+    fail=1
+fi
 # kernel-far-null-stack deliberately needs TCG for its transient invalid
 # Engine stack model. Compare that image under real QEMU+hybrid and plain TCG;
 # a standalone Engine pass is not the expected behavior for that fixture.
