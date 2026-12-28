@@ -1613,8 +1613,16 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
     }
 
     if (!physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE)) {
-        (void)tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr);
-        (void)tracked;
+        bool no_tbs = tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr);
+
+        /*
+         * The hybrid engine keeps RAM code-clean to observe TCG writes.
+         * Skip subsequent traps only when neither translator tracks the
+         * page. HVDBT re-protects the written ranges on handoff.
+         */
+        if (unlikely(tcg_handoff) && !tracked && no_tbs) {
+            physical_memory_set_dirty_flag(ram_addr, DIRTY_MEMORY_CODE);
+        }
     }
 
     /*

@@ -1930,6 +1930,19 @@ void memory_region_reset_dirty(MemoryRegion *mr, hwaddr addr,
 void memory_region_flush_rom_device(MemoryRegion *mr, hwaddr addr, hwaddr size);
 
 /**
+ * memory_region_invalidate_and_set_dirty: Report a direct write to RAM.
+ *
+ * Invalidate translated code and notify dirty log clients and the hybrid
+ * engine after a device writes through a RAM pointer (e.g. an atomic update).
+ *
+ * @mr: RAM region containing the write.
+ * @addr: Offset of the first written byte within @mr.
+ * @length: Length of the written range in bytes.
+ */
+void memory_region_invalidate_and_set_dirty(MemoryRegion *mr, hwaddr addr,
+                                            hwaddr length);
+
+/**
  * memory_region_set_readonly: Turn a memory region read-only (or read-write)
  *
  * Allows a memory region to be marked as read-only (turning it into a ROM).

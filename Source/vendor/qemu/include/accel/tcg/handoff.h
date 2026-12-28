@@ -46,6 +46,10 @@ typedef struct TcgHandoffOps {
      * shadowed page table). When non-NULL, cputlb calls this instead of
      * note_write and may let untracked, TB-less pages go DIRTY_MEMORY_CODE. */
     bool (*note_write_tracked)(uint64_t ram_addr, uint64_t len, bool by_tcg);
+    /* Under the BQL, let a running engine accept a local APIC vector.
+     * True means handled. Report coalesced vectors as !delivered. */
+    bool (*apic_set_irq)(CPUState *cpu, int vector, int trigger_mode,
+                         bool *delivered);
 } TcgHandoffOps;
 
 extern const TcgHandoffOps *tcg_handoff;

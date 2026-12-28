@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch, patch, and build the host macOS runtime components (ANGLE, libepoxy, DXMT, D3DMetal, virglrenderer, HybridHypervisor, QEMU)."""
+"""Fetch, patch, and build the macOS GPU, vTPM, USB, HybridHypervisor and QEMU runtime components."""
 import argparse
 import json
 import os
@@ -21,6 +21,10 @@ if sys.version_info < (3, 12):
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             os.execv(candidate, [candidate, *sys.argv])
     sys.exit('Building requires Python 3.12 or later.')
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_usb_deps as usb_deps_builder
 
 
 def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None, check: bool = True) -> subprocess.CompletedProcess:
@@ -406,10 +410,14 @@ def meson_build_install(src_dir: Path, build_dir: Path, options: list[str], env:
 
 
 def build_qemu(qemu_src: Path, qemu_build: Path, gpu_build: Path, hybrid_pkg: Path,
-               angle_include: Path, brew_prefix: Path) -> None:
+               angle_include: Path, brew_prefix: Path, usb_deps: Path | None = None) -> None:
     qemu_build.mkdir(parents=True, exist_ok=True)
     angle_lib = gpu_build / 'ANGLE.xcarchive/Products/usr/local/lib'
-    pkg_cfg = f'{gpu_build / "lib/pkgconfig"}:{brew_prefix / "lib/pkgconfig"}'
+    pkg_cfg_parts: list[str] = []
+    if usb_deps is not None:
+        pkg_cfg_parts.append(str(usb_deps / 'arm64/lib/pkgconfig'))
+    pkg_cfg_parts.extend([str(gpu_build / 'lib/pkgconfig'), str(brew_prefix / 'lib/pkgconfig')])
+    pkg_cfg = ':'.join(pkg_cfg_parts)
     env = os.environ.copy()
     env['PKG_CONFIG_PATH'] = pkg_cfg
     configure_cmd = [
@@ -424,6 +432,7 @@ def build_qemu(qemu_src: Path, qemu_build: Path, gpu_build: Path, hybrid_pkg: Pa
         '--enable-sdl',
         '--enable-coreaudio',
         '--enable-libusb',
+        *(['--enable-usb-redir'] if usb_deps is not None else []),
         '--enable-tpm',
         '--enable-tools',
         '--enable-hmp',
@@ -434,6 +443,9 @@ def build_qemu(qemu_src: Path, qemu_build: Path, gpu_build: Path, hybrid_pkg: Pa
         '--disable-plugins',
         f'--python={sys.executable}',
         f'-Dhvdbt_engine={hybrid_pkg}',
+        # --without-default-features also disables Meson's auto features.
+        '-Dvmsvga3d=enabled',
+        '-Dvmport_ext=enabled',
         '--enable-cocoa',
         '--enable-opengl',
         '--enable-virglrenderer',
@@ -442,13 +454,20 @@ def build_qemu(qemu_src: Path, qemu_build: Path, gpu_build: Path, hybrid_pkg: Pa
     ]
     run(configure_cmd, cwd=qemu_build, env=env)
     run(['ninja', '-C', str(qemu_build), 'qemu-system-x86_64', 'qemu-img'], env=env)
-    # Enforce strict GPLv2-only QEMU separation: never link Apache-2.0 OpenSSL or libtpms into QEMU.
     qemu_bin = qemu_build / 'qemu-system-x86_64'
-    qemu_deps = subprocess.check_output(['otool', '-L', str(qemu_bin)], text=True)
-    for dep_line in qemu_deps.splitlines()[1:]:
-        dep_name = Path(dep_line.strip().split(' (', 1)[0]).name.lower()
-        if any(bad in dep_name for bad in ('libcrypto', 'libssl', 'libtpms', 'libswtpm')):
-            raise RuntimeError(f'GPLv2 license boundary violation: qemu-system-x86_64 linked {dep_line.strip()}')
+    if usb_deps is None:
+        # Legacy callers can still use host libusb without usbredir. Keep
+        # their existing license check and never try to run a cross build.
+        qemu_deps = subprocess.check_output(['otool', '-L', str(qemu_bin)], text=True)
+        for dep_line in qemu_deps.splitlines()[1:]:
+            dep_name = Path(dep_line.strip().split(' (', 1)[0]).name.lower()
+            if any(bad in dep_name for bad in ('libcrypto', 'libssl', 'libtpms', 'libswtpm')):
+                raise RuntimeError(f'GPLv2 license boundary violation: qemu-system-x86_64 linked {dep_line.strip()}')
+        return
+    usb_deps_builder.verify_qemu_linkage(qemu_bin, (gpu_build / 'lib', angle_lib, brew_prefix / 'lib'))
+    usb_help = subprocess.run([str(qemu_bin), '-device', 'usb-redir,help'], capture_output=True, text=True)
+    if usb_help.returncode != 0:
+        raise RuntimeError(f'qemu-system-x86_64 lacks usb-redir device support:\n{usb_help.stdout}\n{usb_help.stderr}')
 
 
 def main() -> int:
@@ -465,12 +484,14 @@ def main() -> int:
                         help='QEMU build directory')
     parser.add_argument('--hybrid-build', type=Path, default=source_root / 'Build/HybridEngine',
                         help='HybridHypervisor build output directory')
+    parser.add_argument('--usb-deps', type=Path, default=source_root / 'Build/USBDeps-arm64',
+                        help='Prefix / output directory for static arm64 libusb and usbredir dependencies')
     parser.add_argument('--llvm-prefix', type=Path,
                         help='Path to Homebrew llvm@15 prefix (auto-detected if omitted)')
     parser.add_argument('--vulkan-sdk', type=Path,
                         help='Path to LunarG Vulkan SDK root or libvulkan_kosmickrisp.dylib (falls back to VULKAN_SDK / ~/VulkanSDK)')
     parser.add_argument('--component',
-                        choices=('all', 'gpu', 'angle', 'libepoxy', 'dxmt', 'd3dmetal', 'virglrenderer', 'kosmickrisp', 'vtpm', 'hybrid', 'qemu'),
+                        choices=('all', 'gpu', 'angle', 'libepoxy', 'dxmt', 'd3dmetal', 'virglrenderer', 'kosmickrisp', 'vtpm', 'usb', 'hybrid', 'qemu'),
                         default='all',
                         help='Build only a specific component or the full runtime')
     parser.add_argument('--skip-fetch', action='store_true',
@@ -478,6 +499,11 @@ def main() -> int:
     parser.add_argument('--skip-gpu-if-present', action='store_true',
                         help='Skip building ANGLE/libepoxy/DXMT/D3DMetal/virglrenderer when all expected outputs already exist')
     args = parser.parse_args()
+
+    usb_deps = args.usb_deps.resolve()
+    if args.component == 'usb':
+        usb_deps_builder.build_usb_deps(source_root, usb_deps, force_rebuild=True)
+        return 0
 
     manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
     src_dir = args.src_dir.resolve()
@@ -590,6 +616,11 @@ def main() -> int:
         swtpm_dir = ensure_repo('swtpm', manifest['swtpm'], src_dir, repo_root, args.skip_fetch)
         build_vtpm(libtpms_dir, swtpm_dir, gpu_build, brew_prefix)
 
+    if want_qemu:
+        # The builder verifies both the input stamp and every staged file
+        # (including the libusb license) before reusing a cached build.
+        usb_deps_builder.build_usb_deps(source_root, usb_deps)
+
     hybrid_pkg = hybrid_build / 'Package'
     if want_hybrid:
         hybrid_env = os.environ.copy()
@@ -606,7 +637,7 @@ def main() -> int:
                 f'HybridHypervisor static library missing at {hybrid_pkg / ".build/release/libEngine.a"}. '
                 'Build --component hybrid first.'
             )
-        build_qemu(source_root / 'vendor/qemu', qemu_build, gpu_build, hybrid_pkg, angle_include, brew_prefix)
+        build_qemu(source_root / 'vendor/qemu', qemu_build, gpu_build, hybrid_pkg, angle_include, brew_prefix, usb_deps=usb_deps)
 
     print('Host runtime build completed successfully.', flush=True)
     return 0

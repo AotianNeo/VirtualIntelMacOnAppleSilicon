@@ -494,6 +494,38 @@ static void tcp_chr_disconnect(Chardev *chr)
     qemu_mutex_unlock(&chr->chr_write_lock);
 }
 
+#define TCP_CHR_BULK_READ_BUF_LEN (64 * 1024)
+#define TCP_CHR_BULK_READ_MAX_BYTES (256 * 1024)
+
+static void tcp_chr_tune_unix_buffers(QIOChannelSocket *sioc)
+{
+#ifndef _WIN32
+    const int target = 512 * 1024;
+    int current = 0;
+    socklen_t optlen = sizeof(current);
+
+    if (!sioc || sioc->fd < 0) {
+        return;
+    }
+    if (sioc->localAddr.ss_family != AF_UNIX &&
+        sioc->remoteAddr.ss_family != AF_UNIX) {
+        return;
+    }
+    if (getsockopt(sioc->fd, SOL_SOCKET, SO_SNDBUF, &current, &optlen) < 0 ||
+        current < target) {
+        setsockopt(sioc->fd, SOL_SOCKET, SO_SNDBUF, &target, sizeof(target));
+    }
+    current = 0;
+    optlen = sizeof(current);
+    if (getsockopt(sioc->fd, SOL_SOCKET, SO_RCVBUF, &current, &optlen) < 0 ||
+        current < target) {
+        setsockopt(sioc->fd, SOL_SOCKET, SO_RCVBUF, &target, sizeof(target));
+    }
+#else
+    (void)sioc;
+#endif
+}
+
 static gboolean tcp_chr_read(QIOChannel *chan, GIOCondition cond, void *opaque)
 {
     Chardev *chr = CHARDEV(opaque);
@@ -503,6 +535,106 @@ static gboolean tcp_chr_read(QIOChannel *chan, GIOCondition cond, void *opaque)
 
     if ((s->state != TCP_CHARDEV_STATE_CONNECTED) ||
         s->max_size <= 0) {
+        return TRUE;
+    }
+    /* High-throughput backends (such as usb-redir, which advertises 1 MiB
+     * can_read) otherwise stall on 4 KiB per-mainloop-iteration reads and
+     * require 16+ event-loop round trips per 64 KiB USB bulk transfer.
+     * Restrict this loop to raw main-loop QIOChannelSocket channels without
+     * record/replay buffering so layered channels (e.g. WebSocket ping frames
+     * returning 0 bytes), replay-queued reads, and IOThread watches keep
+     * single-read semantics. */
+    if (s->max_size > CHR_READ_BUF_LEN &&
+        !s->do_telnetopt &&
+        !s->is_websock &&
+        !qemu_chr_replay(chr) &&
+        chr->gcontext == NULL &&
+        s->sioc != NULL &&
+        s->ioc == QIO_CHANNEL(s->sioc)) {
+        /* Refresh max_size immediately before reading in case another chardev
+         * sharing the same frontend (e.g. via chardev-hub) already consumed
+         * frontend capacity earlier in this main-loop dispatch. */
+        if (tcp_chr_read_poll(chr) <= 0) {
+            return TRUE;
+        }
+        int total = 0;
+        QIOChannel *ioc = s->ioc;
+        CharFrontend *fe = chr->fe;
+        GSource *orig_source = chr->gsource;
+        uint64_t watch_gen = s->read_watch_gen;
+        uint8_t *bulk_buf = s->bulk_read_buf;
+
+        if (bulk_buf) {
+            /* Steal ownership for the active dispatch so nested/re-entrant
+             * dispatches cannot overwrite an in-flight callback's buffer. */
+            s->bulk_read_buf = NULL;
+        } else {
+            bulk_buf = g_malloc(TCP_CHR_BULK_READ_BUF_LEN);
+        }
+        /* Frontend callbacks (e.g. gdbstub kill or handler replacement) can
+         * detach, swap watches, or finalize this chardev inside
+         * qemu_chr_be_write(). Hold a strong QOM reference and abort if the
+         * connection, frontend, or originating watch changed. */
+        object_ref(OBJECT(chr));
+        while (s->state == TCP_CHARDEV_STATE_CONNECTED &&
+               s->sioc != NULL &&
+               s->ioc == ioc &&
+               s->ioc == QIO_CHANNEL(s->sioc) &&
+               !s->is_websock &&
+               !s->do_telnetopt &&
+               !qemu_chr_replay(chr) &&
+               chr->gcontext == NULL &&
+               chr->fe == fe &&
+               chr->fe != NULL &&
+               chr->gsource == orig_source &&
+               s->read_watch_gen == watch_gen &&
+               (orig_source == NULL || !g_source_is_destroyed(orig_source)) &&
+               s->max_size > 0 &&
+               total < TCP_CHR_BULK_READ_MAX_BYTES) {
+            len = TCP_CHR_BULK_READ_BUF_LEN;
+            if (len > s->max_size) {
+                len = s->max_size;
+            }
+            if (len > TCP_CHR_BULK_READ_MAX_BYTES - total) {
+                len = TCP_CHR_BULK_READ_MAX_BYTES - total;
+            }
+            size = tcp_chr_recv(chr, (void *)bulk_buf, len);
+            if (size == 0 || (size == -1 && errno != EAGAIN)) {
+                tcp_chr_disconnect(chr);
+                break;
+            }
+            if (size < 0) {
+                break;
+            }
+            bool had_msgfds = s->read_msgfds_num > 0;
+            qemu_chr_be_write(chr, bulk_buf, size);
+            total += size;
+            if (had_msgfds ||
+                s->state != TCP_CHARDEV_STATE_CONNECTED ||
+                s->sioc == NULL ||
+                s->ioc != ioc ||
+                s->ioc != QIO_CHANNEL(s->sioc) ||
+                s->is_websock ||
+                s->do_telnetopt ||
+                qemu_chr_replay(chr) ||
+                chr->gcontext != NULL ||
+                chr->fe != fe ||
+                chr->fe == NULL ||
+                chr->gsource != orig_source ||
+                s->read_watch_gen != watch_gen ||
+                (orig_source != NULL && g_source_is_destroyed(orig_source))) {
+                break;
+            }
+            if (tcp_chr_read_poll(chr) <= 0) {
+                break;
+            }
+        }
+        if (!s->bulk_read_buf) {
+            s->bulk_read_buf = bulk_buf;
+        } else {
+            g_free(bulk_buf);
+        }
+        object_unref(OBJECT(chr));
         return TRUE;
     }
     len = sizeof(buf);
@@ -663,6 +795,7 @@ static void update_ioc_handlers(SocketChardev *s)
     }
 
     remove_fd_in_watch(chr);
+    s->read_watch_gen++;
     chr->gsource = io_add_watch_poll(chr, s->ioc,
                                      tcp_chr_read_poll,
                                      tcp_chr_read, chr,
@@ -979,6 +1112,7 @@ static int tcp_chr_new_client(Chardev *chr, QIOChannelSocket *sioc)
     if (s->do_nodelay) {
         qio_channel_set_delay(s->ioc, false);
     }
+    tcp_chr_tune_unix_buffers(sioc);
     if (s->listener) {
         qio_net_listener_set_client_func_full(s->listener, NULL, NULL,
                                               NULL, chr->gcontext);
@@ -1169,6 +1303,8 @@ static void char_socket_finalize(Object *obj)
         object_unref(OBJECT(s->tls_creds));
     }
     g_free(s->tls_authz);
+    g_free(s->bulk_read_buf);
+    s->bulk_read_buf = NULL;
     if (s->registered_yank) {
         /*
          * In the chardev-change special-case, we shouldn't unregister the yank

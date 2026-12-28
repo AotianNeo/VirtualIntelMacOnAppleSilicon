@@ -81,6 +81,8 @@ struct SocketChardev {
     bool connect_err_reported;
 
     QIOTask *connect_task;
+    uint8_t *bulk_read_buf;
+    uint64_t read_watch_gen;
 };
 typedef struct SocketChardev SocketChardev;
 

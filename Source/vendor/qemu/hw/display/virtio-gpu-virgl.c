@@ -1267,7 +1267,13 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
         break;
     }
 
-    if (cmd_suspended || cmd->finished) {
+    if (cmd_suspended) {
+        /* Keep this command on cmdq until the blob unmap completes. No
+         * renderer fence exists yet. The retry reloads the guest header. */
+        cmd->cmd_hdr.flags &= ~VIRTIO_GPU_FLAG_FENCE;
+        return;
+    }
+    if (cmd->finished) {
         return;
     }
     if (cmd->error) {
@@ -1299,14 +1305,24 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
 #endif
 
     /*
-     * Unlike other virglrenderer functions, this one returns a positive
-     * error code.
+     * Context 0 accepts only an int. Give each submission its own positive
+     * renderer ID, so even a merged completion identifies the exact end of
+     * the run when guest IDs repeat or their low 32 bits collide. Outstanding
+     * commands are bounded by the control virtqueue, far below INT_MAX.
+     * Leave the 64-bit guest ID intact for the virtio response.
      */
-    ret = virgl_renderer_create_fence(cmd->cmd_hdr.fence_id, 0);
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+    if (gl->last_virgl_fence == INT_MAX) {
+        gl->last_virgl_fence = 0;
+    }
+    cmd->virgl_fence = ++gl->last_virgl_fence;
+    ret = virgl_renderer_create_fence(cmd->virgl_fence, 0);
     if (ret) {
+        /* Unlike other virglrenderer functions this returns a positive errno. */
         qemu_log_mask(LOG_GUEST_ERROR,
                       "%s: virgl_renderer_create_fence error: %s",
                       __func__, strerror(ret));
+        virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_ERR_UNSPEC);
     }
 }
 
@@ -1334,30 +1350,12 @@ static void virgl_write_fence(void *opaque, uint32_t fence)
      * (forever, when the guest waits for it before submitting more), and
      * completes a later command with a lower id before it has run.
      *
-     * Commands sharing the id were merged into the one report, so the last
-     * of them is where the run ends.  A fence no queued command carries
-     * was retired with a later one already (its command went with that
-     * fence), and completes nothing.  virglrenderer narrows the ids to 32
-     * bits, so only their low halves are compared.
-     */
-    /*
-     * virglrenderer retires context-0 fences in submission order and narrows
-     * fence IDs to 32 bits. Match the oldest queued command carrying `fence`
-     * and extend across immediately-adjacent duplicates sharing the exact same
-     * full 64-bit fence_id (merged reports) without jumping past a distinct
-     * high-bit collision (e.g. 0x100000001).
+     * A stale completion for a command already retired with a later one
+     * has no match and completes nothing.
      */
     QTAILQ_FOREACH(cmd, &g->fenceq, next) {
-        if (!virgl_fence_is_ring(cmd) &&
-            (uint32_t)cmd->cmd_hdr.fence_id == fence) {
-            if (!last) {
-                last = cmd;
-            } else if (cmd->cmd_hdr.fence_id == last->cmd_hdr.fence_id) {
-                last = cmd;
-            } else {
-                break;
-            }
-        } else if (last && !virgl_fence_is_ring(cmd)) {
+        if (!virgl_fence_is_ring(cmd) && cmd->virgl_fence == fence) {
+            last = cmd;
             break;
         }
     }

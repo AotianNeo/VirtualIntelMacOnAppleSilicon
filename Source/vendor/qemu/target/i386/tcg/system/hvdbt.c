@@ -63,6 +63,8 @@
 static struct {
     EngineHandle *engine; /* the first vCPU's, which makes the VM and owns what is one for all: RAM notes, device memory */
     bool dead;
+    bool ap_tcg;
+    bool hpet_fast, pmtmr_fast;
     ram_addr_t ram_base;
     uint64_t ram_bytes, below_4g;
     uint64_t kernel_base, kernel_slide, kernel_data, kernel_data_bytes;
@@ -123,6 +125,8 @@ typedef struct {
     bool until_kernel; /* after a reset: firmware and boot loaders stay on TCG, as on a first boot */
     bool tcg_ran; /* normal TBs have been generated: engine writes may have made them stale, and nothing tells TCG */
     bool tlb_stale; /* engine ran since last TCG soft-TLB flush; flush lazily before TCG runs */
+    bool boundary_return; /* retry the engine before looking up an old TCG block */
+    bool qos_need_reset;
     bool fallback_quantum;
     bool fallback_isolated;
     bool fallback_hard_tripped;
@@ -278,6 +282,29 @@ static inline void hvdbt_mirror_apic_to_ctx(CPUState *cs)
     }
 }
 
+/* Paired with the monitor's store-then-rescan of the pending bitmaps. */
+static void hvdbt_raise_fast_irr_prio(HvCpu *cpu, uint32_t prio)
+{
+    uint32_t cur = __atomic_load_n(cpu->fast_irr_prio, __ATOMIC_RELAXED);
+
+    while (prio > cur &&
+           !__atomic_compare_exchange_n(cpu->fast_irr_prio, &cur, prio, true,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+        /* Retry with the priority observed by the failed exchange. */
+    }
+}
+
+/* The host posts conventional and AutoEOI vectors into disjoint bitmaps.
+ * EL1 merges both into its local IRR, with a separate AutoEOI attribute. */
+static inline uint32_t hvdbt_host_irr_word(HvCpu *cpu, int i)
+{
+    uint32_t bits = __atomic_load_n(&cpu->fast_host_irr[i], __ATOMIC_SEQ_CST);
+    if (cpu->host_auto_eoi) {
+        bits |= __atomic_load_n(&cpu->host_auto_eoi[i], __ATOMIC_SEQ_CST);
+    }
+    return bits;
+}
+
 /* Recompute fast_irr_prio after draining apic_host_irr/apic_irr (Dekker-safe with concurrent EL1 senders). */
 static void hvdbt_fast_irr_prio_recompute_host(HvCpu *cpu)
 {
@@ -286,16 +313,10 @@ static void hvdbt_fast_irr_prio_recompute_host(HvCpu *cpu)
     }
     __atomic_store_n(cpu->fast_irr_prio, 0u, __ATOMIC_SEQ_CST);
     for (int i = 7; i >= 0; i--) {
-        uint32_t bits = __atomic_load_n(&cpu->fast_host_irr[i], __ATOMIC_SEQ_CST);
+        uint32_t bits = hvdbt_host_irr_word(cpu, i);
         if (bits) {
             uint32_t prio = ((uint32_t)i * 32u + 31u - (uint32_t)clz32(bits)) & 0xf0u;
-            uint32_t cur = __atomic_load_n(cpu->fast_irr_prio, __ATOMIC_RELAXED);
-            while (prio > cur) {
-                if (__atomic_compare_exchange_n(cpu->fast_irr_prio, &cur, prio, true,
-                                                __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                    break;
-                }
-            }
+            hvdbt_raise_fast_irr_prio(cpu, prio);
             break;
         }
     }
@@ -312,8 +333,8 @@ static void hvdbt_drain_fast_ipi_to_apic(CPUState *cs, bool include_local_irr)
     bool drained = false;
     for (int i = 0; i < 8; i++) {
         uint32_t host_bits = __atomic_exchange_n(&cpu->fast_host_irr[i], 0u, __ATOMIC_SEQ_CST);
-        uint32_t host_ae = (host_bits && cpu->host_auto_eoi)
-            ? __atomic_fetch_and(&cpu->host_auto_eoi[i], ~host_bits, __ATOMIC_SEQ_CST)
+        uint32_t host_ae = cpu->host_auto_eoi
+            ? __atomic_exchange_n(&cpu->host_auto_eoi[i], 0u, __ATOMIC_SEQ_CST)
             : 0u;
         uint32_t local_bits = 0u;
         uint32_t local_ae = 0u;
@@ -323,22 +344,21 @@ static void hvdbt_drain_fast_ipi_to_apic(CPUState *cs, bool include_local_irr)
                 ? __atomic_fetch_and(&cpu->auto_eoi[i], ~local_bits, __ATOMIC_SEQ_CST)
                 : 0u;
         }
-        uint32_t bits = host_bits | local_bits;
-        uint32_t ae = (host_bits & host_ae) | (local_bits & local_ae);
+        uint32_t bits = host_bits | host_ae | local_bits;
+        /* An ordinary vector always wins when posts coalesce. */
+        uint32_t ordinary = host_bits | (local_bits & ~local_ae);
         while (bits) {
             int b = ctz32(bits);
             uint32_t mask = 1u << b;
             bits &= bits - 1u;
             int vec = i * 32 + b;
             if (vec >= 16) {
-                bool is_ae = (ae & mask) != 0;
-                /* Do not coerce an already-pending ordinary IRR vector into AutoEOI. */
-                if (is_ae && apic_get_bit(apic->irr, vec) &&
-                    !apic_get_bit(apic->auto_eoi, vec)) {
-                    is_ae = false;
-                }
-                apic_deliver_sint_irq(apic, vec, is_ae);
                 drained = true;
+                /* Preserve any pending ordinary vector's trigger mode. */
+                if (!apic_get_bit(apic->irr, vec) ||
+                    apic_get_bit(apic->auto_eoi, vec)) {
+                    apic_deliver_sint_irq(apic, vec, !(ordinary & mask));
+                }
             }
         }
     }
@@ -368,7 +388,8 @@ static void hvdbt_hpet_invalidate(void)
 static void hvdbt_hpet_maybe_calibrate(void)
 {
 #ifdef __APPLE__
-    if (!__atomic_load_n(&hv.hpet_seq, __ATOMIC_ACQUIRE) || !runstate_is_running()) {
+    if (!hv.hpet_fast || !__atomic_load_n(&hv.hpet_seq, __ATOMIC_ACQUIRE) ||
+        !runstate_is_running()) {
         return;
     }
     while (__atomic_test_and_set(&hv.hpet_cal_lock, __ATOMIC_ACQUIRE)) {
@@ -377,6 +398,18 @@ static void hvdbt_hpet_maybe_calibrate(void)
     if (__atomic_load_n(hv.hpet_enabled, __ATOMIC_RELAXED) && now_check < *hv.hpet_expire_ns) {
         __atomic_clear(&hv.hpet_cal_lock, __ATOMIC_RELEASE);
         return;
+    }
+    /* Never calibrate from RAM or another device mapped over a missing HPET. */
+    {
+        RCU_READ_LOCK_GUARD();
+        hwaddr off, len = 8;
+        MemoryRegion *mr = address_space_translate(&address_space_memory,
+            0xfed00000ULL, &off, &len, false, MEMTXATTRS_UNSPECIFIED);
+        const char *name = mr ? memory_region_name(mr) : NULL;
+        if (!name || off || len != 8 || strcmp(name, "hpet") != 0) {
+            __atomic_clear(&hv.hpet_cal_lock, __ATOMIC_RELEASE);
+            return;
+        }
     }
     uint64_t cap = 0, cfg = 0, tick = 0;
     address_space_read(&address_space_memory, 0xfed00000ULL, MEMTXATTRS_UNSPECIFIED, &cap, 8);
@@ -416,7 +449,9 @@ static void hvdbt_hpet_maybe_calibrate(void)
 
 #define HVDBT_PM_TIMER_FREQ 3579545ULL
 
-static void hvdbt_pmtmr_invalidate(void)
+/* Stop extrapolating the old calibration on pause or PCI remap. Preserve
+ * the last tick visible to EL1 until a real reset starts a new timeline. */
+static void hvdbt_pmtmr_invalidate(bool reset)
 {
     if (!__atomic_load_n(&hv.pmtmr_seq, __ATOMIC_ACQUIRE)) {
         return;
@@ -427,9 +462,22 @@ static void hvdbt_pmtmr_invalidate(void)
     __atomic_store_n(hv.pmtmr_seq, seq + 1, __ATOMIC_RELEASE);
     smp_wmb();
     __atomic_store_n(hv.pmtmr_port, 0, __ATOMIC_RELAXED);
-    *hv.pmtmr_floor_tick = 0;
+    if (reset) {
+        qatomic_set(hv.pmtmr_floor_tick, 0);
+    }
+#ifdef __APPLE__
+    else if (hv.pmtmr_was_enabled) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        int64_t ns = (int64_t)MIN(now, *hv.pmtmr_expire_ns) + hv.pmtmr_last_off;
+        if (ns > 0) {
+            uint64_t tick = muldiv64(ns, HVDBT_PM_TIMER_FREQ,
+                                     NANOSECONDS_PER_SECOND);
+            qatomic_set(hv.pmtmr_floor_tick, MAX(tick, *hv.pmtmr_floor_tick));
+        }
+    }
+#endif
     hv.pmtmr_was_enabled = false;
-    hv.pmtmr_last_port = 0;
+    qatomic_set(&hv.pmtmr_last_port, 0);
     smp_wmb();
     __atomic_store_n(hv.pmtmr_seq, seq + 2, __ATOMIC_RELEASE);
     __atomic_clear(&hv.pmtmr_cal_lock, __ATOMIC_RELEASE);
@@ -448,8 +496,8 @@ static bool hvdbt_port_is_acpi_tmr(uint16_t port)
 static void hvdbt_pmtmr_maybe_calibrate(uint16_t port)
 {
 #ifdef __APPLE__
-    if (!__atomic_load_n(&hv.pmtmr_seq, __ATOMIC_ACQUIRE) || !runstate_is_running() ||
-        getenv("LC_HVDBT_NO_FAST_PMTMR")) {
+    if (!hv.pmtmr_fast || !__atomic_load_n(&hv.pmtmr_seq, __ATOMIC_ACQUIRE) ||
+        !runstate_is_running()) {
         return;
     }
     while (__atomic_test_and_set(&hv.pmtmr_cal_lock, __ATOMIC_ACQUIRE)) {
@@ -484,10 +532,10 @@ static void hvdbt_pmtmr_maybe_calibrate(uint16_t port)
         smp_wmb();
         *hv.pmtmr_offset_ns = new_off;
         *hv.pmtmr_expire_ns = t2 + 1000000000ULL;
-        *hv.pmtmr_floor_tick = floor_tick;
+        qatomic_set(hv.pmtmr_floor_tick, floor_tick);
         __atomic_store_n(hv.pmtmr_port, (uint32_t)port, __ATOMIC_RELAXED);
         hv.pmtmr_was_enabled = true;
-        hv.pmtmr_last_port = port;
+        qatomic_set(&hv.pmtmr_last_port, port);
         hv.pmtmr_last_off = new_off;
         smp_wmb();
         __atomic_store_n(hv.pmtmr_seq, seq + 2, __ATOMIC_RELEASE);
@@ -502,7 +550,7 @@ static void hvdbt_vm_state_change(void *opaque, bool running, RunState state)
     (void)state;
     if (!running) {
         hvdbt_hpet_invalidate();
-        hvdbt_pmtmr_invalidate();
+        hvdbt_pmtmr_invalidate(false);
     }
 }
 
@@ -732,7 +780,7 @@ static void hvdbt_mmio_write(void *opaque, uint64_t gpa, unsigned size, uint64_t
         hvdbt_hpet_invalidate();
     }
     if (pcie_cfg) {
-        hvdbt_pmtmr_invalidate();
+        hvdbt_pmtmr_invalidate(false);
     }
     bql_lock();
     hvdbt_sync_eoi_to_apic(cs);
@@ -748,7 +796,7 @@ static void hvdbt_mmio_write(void *opaque, uint64_t gpa, unsigned size, uint64_t
         hvdbt_hpet_invalidate();
     }
     if (pcie_cfg) {
-        hvdbt_pmtmr_invalidate();
+        hvdbt_pmtmr_invalidate(false);
     }
     hvdbt_qos_sample_throttled(HV(cs));
 }
@@ -757,7 +805,8 @@ static uint32_t hvdbt_port_read(void *opaque, uint16_t port, unsigned size)
 {
     uint32_t v = 0;
     /* ACPI PM Timer ("acpi-tmr", typically 0x608 on Q35 or 0xb008 on PIIX4) is lockless_io: skip BQL and calibrate EL1 fast read. */
-    if (size == 4 && (port == 0x608 || port == 0xb008 || (hv.pmtmr_last_port && port == hv.pmtmr_last_port)) &&
+    if (size == 4 && (port == 0x608 || port == 0xb008 ||
+                      (port && port == qatomic_read(&hv.pmtmr_last_port))) &&
         hvdbt_port_is_acpi_tmr(port)) {
         hvdbt_pmtmr_maybe_calibrate(port);
         address_space_read(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &v, 4);
@@ -844,7 +893,7 @@ static void hvdbt_port_write(void *opaque, uint16_t port, unsigned size, uint32_
     CPUState *cs = opaque;
     bool pci_cfg = (port >= 0xcf8 && port <= 0xcff);
     if (pci_cfg) {
-        hvdbt_pmtmr_invalidate();
+        hvdbt_pmtmr_invalidate(false);
     }
     hvdbt_watch_power_ports(cs, port, size, value);
     bql_lock();
@@ -857,18 +906,113 @@ static void hvdbt_port_write(void *opaque, uint16_t port, unsigned size, uint32_
     hvdbt_after_device(cs);
     bql_unlock();
     if (pci_cfg) {
-        hvdbt_pmtmr_invalidate();
+        hvdbt_pmtmr_invalidate(false);
     }
     hvdbt_qos_sample_throttled(HV(cs));
+}
+
+/* The monitor may either forward these MSRs or fall back to TCG. Both
+ * paths must see the same per-vCPU state (see helper_{rd,wr}msr). */
+static uint64_t *hvdbt_msr_slot(CPUX86State *env, uint32_t msr)
+{
+    switch (msr) {
+    case MSR_TSC_AUX:
+        return &env->tsc_aux;
+    case MSR_PAT:
+        return &env->pat;
+    case MSR_MTRRphysBase(0) ... MSR_MTRRphysMask((MSR_MTRRcap_VCNT - 1)):
+        return (msr & 1) ? &env->mtrr_var[MSR_MTRRphysIndex(msr)].mask
+                         : &env->mtrr_var[MSR_MTRRphysIndex(msr)].base;
+    case MSR_MTRRfix64K_00000:
+        return &env->mtrr_fixed[0];
+    case MSR_MTRRfix16K_80000 ... MSR_MTRRfix16K_A0000:
+        return &env->mtrr_fixed[msr - MSR_MTRRfix16K_80000 + 1];
+    case MSR_MTRRfix4K_C0000 ... MSR_MTRRfix4K_F8000:
+        return &env->mtrr_fixed[msr - MSR_MTRRfix4K_C0000 + 3];
+    case MSR_MTRRdefType:
+        return &env->mtrr_deftype;
+    case MSR_MCG_STATUS:
+        return &env->mcg_status;
+    case MSR_IA32_MISC_ENABLE:
+        return &env->msr_ia32_misc_enable;
+    default:
+        return NULL;
+    }
+}
+
+static bool hvdbt_mce_bank(CPUX86State *env, uint32_t msr)
+{
+    uint32_t offset = msr - MSR_MC0_CTL;
+    return offset < ARRAY_SIZE(env->mce_banks) &&
+           offset < 4 * (env->mcg_cap & 0xff);
 }
 
 static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
 {
     CPUState *cs = opaque;
     CPUX86State *env = cpu_env(cs);
+    uint64_t *slot = hvdbt_msr_slot(env, msr);
+    if (slot) {
+        *value = *slot;
+        return true;
+    }
     switch (msr) {
-    case MSR_TSC_AUX:
-        *value = env->tsc_aux;
+    case MSR_APIC_START ... MSR_APIC_END: {
+        bql_lock();
+        hvdbt_sync_eoi_to_apic(cs);
+        int ret = apic_msr_read(X86_CPU(cs)->apic_state,
+                                msr - MSR_APIC_START, value);
+        bql_unlock();
+        return ret >= 0;
+    }
+    case MSR_IA32_APICBASE:
+        bql_lock();
+        *value = cpu_get_apic_base(X86_CPU(cs)->apic_state);
+        bql_unlock();
+        return true;
+    case MSR_SMI_COUNT:
+        *value = env->msr_smi_count;
+        return true;
+    case MSR_MTRRcap:
+        *value = (env->features[FEAT_1_EDX] & CPUID_MTRR)
+            ? (MSR_MTRRcap_VCNT | MSR_MTRRcap_FIXRANGE_SUPPORT |
+               MSR_MTRRcap_WC_SUPPORTED) : 0;
+        return true;
+    case MSR_MCG_CAP:
+        *value = env->mcg_cap;
+        return true;
+    case MSR_MCG_CTL:
+        *value = (env->mcg_cap & MCG_CTL_P) ? env->mcg_ctl : 0;
+        return true;
+    case MSR_IA32_UCODE_REV:
+        *value = X86_CPU(cs)->ucode_rev;
+        return true;
+    case MSR_CORE_THREAD_COUNT:
+        *value = cpu_x86_get_msr_core_thread_count(X86_CPU(cs));
+        return true;
+    case 0x17:  /* IA32_PLATFORM_ID */
+    case 0x199: /* IA32_PERF_CTL */
+    case 0x1D9: /* IA32_DEBUGCTL */
+    case 0x3F8: /* PKG_C3_RESIDENCY */
+    case 0x3F9: /* PKG_C6_RESIDENCY */
+    case 0x3FA: /* PKG_C7_RESIDENCY */
+    case 0x3FC: /* CORE_C3_RESIDENCY */
+    case 0x3FD: /* CORE_C6_RESIDENCY */
+    case 0x3FE: /* CORE_C7_RESIDENCY */
+    case 0x606: /* MSR_RAPL_POWER_UNIT */
+    case 0x60D: /* PKG_C2_RESIDENCY */
+    case 0x611: /* MSR_PKG_ENERGY_STATUS */
+    case 0x619: /* MSR_DRAM_ENERGY_STATUS */
+    case 0x61D: /* MSR_DRAM_POWER_INFO */
+    case 0x621: /* MSR_PKG_CST_CONFIG_CONTROL / RAPL */
+    case 0x630: /* PKG_C8_RESIDENCY */
+    case 0x631: /* PKG_C9_RESIDENCY */
+    case 0x632: /* PKG_C10_RESIDENCY */
+    case 0x639: /* MSR_PP0_ENERGY_STATUS */
+    case 0x641: /* MSR_PP1_ENERGY_STATUS */
+    case 0x690: /* MSR_CORE_PERF_LIMIT_REASONS */
+    case 0x6B0: /* MSR_RING_PERF_LIMIT_REASONS */
+        *value = 0;
         return true;
     case MSR_IA32_MPERF:
         *value = x86_host_freq_read_mperf(cs->cpu_index);
@@ -894,13 +1038,43 @@ static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
         hvdbt_qos_sample_throttled(HV(cs));
         return ok;
     }
+    if (hvdbt_mce_bank(env, msr)) {
+        *value = env->mce_banks[msr - MSR_MC0_CTL];
+        return true;
+    }
     return false;
 }
 
 static bool hvdbt_write_msr(void *opaque, uint32_t msr, uint64_t value)
 {
     CPUState *cs = opaque;
+    CPUX86State *env = cpu_env(cs);
+    uint64_t *slot = hvdbt_msr_slot(env, msr);
+    if (slot) {
+        *slot = value;
+        return true;
+    }
     switch (msr) {
+    case MSR_APIC_START ... MSR_APIC_END: {
+        bql_lock();
+        hvdbt_sync_eoi_to_apic(cs);
+        int ret = apic_msr_write(X86_CPU(cs)->apic_state,
+                                 msr - MSR_APIC_START, value);
+        if (ret >= 0) {
+            hvdbt_mirror_apic_to_ctx(cs);
+            hvdbt_after_device(cs);
+        }
+        bql_unlock();
+        return ret >= 0;
+    }
+    case MSR_MCG_CTL:
+        if ((env->mcg_cap & MCG_CTL_P) && (!value || value == UINT64_MAX)) {
+            env->mcg_ctl = value;
+        }
+        return true;
+    case MSR_IA32_UCODE_REV:
+    case 0x1d9: /* IA32_DEBUGCTL, ignored by TCG */
+        return true;
     case MSR_IA32_MPERF:
         x86_host_freq_write_mperf(cs->cpu_index, value);
         return true;
@@ -916,6 +1090,13 @@ static bool hvdbt_write_msr(void *opaque, uint32_t msr, uint64_t value)
         bql_unlock();
         hvdbt_qos_sample_throttled(HV(cs));
         return ok;
+    }
+    if (hvdbt_mce_bank(env, msr)) {
+        uint32_t offset = msr - MSR_MC0_CTL;
+        if ((offset & 3) || !value || value == UINT64_MAX) {
+            env->mce_banks[offset] = value;
+        }
+        return true;
     }
     return false;
 }
@@ -1217,7 +1398,7 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
     CPUX86State *env = cpu_env(cs);
     bool custom_tsc = env->user_tsc_khz > 0;
     bool lma = !!(env->hflags & HF_LMA_MASK);
-    bool pg32 = !custom_tsc && (env->cr[0] & CR0_PG_MASK);
+    bool pg32 = env->cr[0] & CR0_PG_MASK;
     uint32_t min_level = custom_tsc ? 0x15u : 0x16u;
     bool raised_basic = (lma || pg32) && env->cpuid_level < min_level;
     bool clamped_basic = raised_basic &&
@@ -1245,16 +1426,16 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
     } else {
         cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
     }
-    if (lma) {
+    if (lma || pg32) {
         if (leaf == 0) {
             if (out[0] < min_level) {
                 out[0] = min_level;
             }
-        } else if (leaf == 1) {
+        } else if (lma && leaf == 1) {
             out[0] = HVDBT_ALDER_VERSION;
         } else if (leaf == 6 && !custom_tsc && x86_host_freq_max_mhz() > 0) {
             out[2] |= CPUID_6_ECX_APERF_MPERF;
-        } else if (leaf == 7 && subleaf == 0) {
+        } else if (lma && leaf == 7 && subleaf == 0) {
             out[3] &= ~(1u << 15); /* Symmetric multi-core: never advertise Hybrid */
         } else if (leaf == 0x15 &&
                    (env->cpuid_level < 0x15 || out[0] == 0 || out[1] == 0)) {
@@ -1262,26 +1443,31 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
                                       &out[0], &out[1], &out[2], &out[3]);
         } else if (leaf == 0x16 && !custom_tsc) {
             hvdbt_fill_cpuid16(out);
-        } else if (leaf >= 0x80000002 && leaf <= 0x80000004) {
+        } else if (lma && leaf >= 0x80000002 && leaf <= 0x80000004) {
             static const char brand[48] = "12th Gen Intel(R) Core(TM) i9-12900K";
             memcpy(out, brand + (leaf - 0x80000002) * 16, 16);
-        }
-    } else if (pg32) {
-        if (leaf == 0) {
-            if (out[0] < min_level) {
-                out[0] = min_level;
-            }
-        } else if (leaf == 6 && x86_host_freq_max_mhz() > 0) {
-            out[2] |= CPUID_6_ECX_APERF_MPERF;
-        } else if (leaf == 0x15) {
-            x86_host_freq_get_cpuid15(env->user_tsc_khz,
-                                      &out[0], &out[1], &out[2], &out[3]);
-        } else if (leaf == 0x16) {
-            hvdbt_fill_cpuid16(out);
         }
     }
     if (leaf == 0x80000007) {
         out[3] |= (1u << 8); /* Invariant TSC: Apple Silicon cntvct_el0 is constant-rate */
+    }
+}
+
+/* A stop or an exclusive section may be waiting for cpu_exec_end while
+ * holding the BQL. Leave the interrupt latched in QEMU until re-entry. */
+static bool hvdbt_bql_waits(CPUState *cs)
+{
+    return qatomic_read(&cs->stop) || cpu_exclusive_pending();
+}
+
+static void hvdbt_poll_apic(CPUState *cs)
+{
+    if (cpu_test_interrupt(cs, CPU_INTERRUPT_POLL)) {
+        APICCommonState *apic = X86_CPU(cs)->apic_state;
+        cpu_reset_interrupt(cs, CPU_INTERRUPT_POLL);
+        if (apic) {
+            apic_poll_irq(apic);
+        }
     }
 }
 
@@ -1290,6 +1476,9 @@ static bool hvdbt_has_interrupt(void *opaque)
     CPUState *cs = opaque;
     bool hard;
 
+    if (hvdbt_bql_waits(cs)) {
+        return false;
+    }
     if (!cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | OTHER_INTERRUPTS)) {
         /* Most interrupts are already latched in CPU_INTERRUPT_HARD; avoid taking BQL just to read it. */
         hvdbt_qos_sample_throttled(HV(cs));
@@ -1297,13 +1486,13 @@ static bool hvdbt_has_interrupt(void *opaque)
     }
     bql_lock();
     hvdbt_sync_eoi_to_apic(cs);
-    if (cpu_test_interrupt(cs, CPU_INTERRUPT_POLL)) { /* what the IO-APIC raises from another thread, as x86_cpu_exec_interrupt handles it */
-        cpu_reset_interrupt(cs, CPU_INTERRUPT_POLL);
-        apic_poll_irq(X86_CPU(cs)->apic_state);
-    }
-    if (cpu_test_interrupt(cs, OTHER_INTERRUPTS)) { /* TCG delivers these, when the boundary stop gets back to its loop */
+    if (cpu_test_interrupt(cs, OTHER_INTERRUPTS)) {
+        /* TCG delivers these. Don't acknowledge a lower-priority IRQ first. */
         engine_request_boundary_local(HV(cs)->engine);
+        bql_unlock();
+        return false;
     }
+    hvdbt_poll_apic(cs);
     hard = cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
     bql_unlock();
     hvdbt_qos_sample_throttled(HV(cs));
@@ -1315,8 +1504,23 @@ static int hvdbt_acknowledge_interrupt(void *opaque)
     CPUState *cs = opaque;
     int vector;
 
+    if (hvdbt_bql_waits(cs)) {
+        return -1;
+    }
     bql_lock();
     hvdbt_sync_eoi_to_apic(cs);
+    /* Poll and recheck under the BQL. The line may have changed since the
+     * earlier unlocked has_interrupt_waiting() decision. */
+    hvdbt_poll_apic(cs);
+    if (cpu_test_interrupt(cs, OTHER_INTERRUPTS)) {
+        engine_request_boundary_local(HV(cs)->engine);
+        bql_unlock();
+        return -1;
+    }
+    if (!cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
+        bql_unlock();
+        return -1;
+    }
     cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
     vector = cpu_get_pic_interrupt(cpu_env(cs));
     if (vector >= 0) {
@@ -1364,7 +1568,7 @@ static inline bool hvdbt_has_fast_host_irr(HvCpu *cpu)
         return false;
     }
     for (int i = 0; i < 8; i++) {
-        if (__atomic_load_n(&cpu->fast_host_irr[i], __ATOMIC_SEQ_CST) != 0) {
+        if (hvdbt_host_irr_word(cpu, i)) {
             return true;
         }
     }
@@ -1373,7 +1577,7 @@ static inline bool hvdbt_has_fast_host_irr(HvCpu *cpu)
 
 static inline bool hvdbt_need_boundary_exit(CPUState *cs)
 {
-    return qatomic_read(&cs->stop) ||
+    return hvdbt_bql_waits(cs) ||
            qatomic_read(&cs->unplug) ||
            !cpu_can_run(cs) ||
            !cpu_work_list_empty(cs) ||
@@ -1411,8 +1615,6 @@ static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
     if (!hvdbt_hc_hlt_enabled()) {
         return false;
     }
-
-    hvdbt_qos_sample(cpu, true, false);
 
     if (hvdbt_need_boundary_exit(cs)) {
         engine_request_boundary_local(cpu->engine);
@@ -1471,8 +1673,6 @@ static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
 
     cpu_exec_start(cs);
 
-    hvdbt_qos_sample(cpu, false, true);
-
     if (need_boundary || hvdbt_need_boundary_exit(cs)) {
         engine_request_boundary_local(cpu->engine);
     }
@@ -1492,10 +1692,14 @@ static void hvdbt_apic_eoi(void *opaque, uint8_t vector)
     }
     bql_lock();
     hvdbt_sync_eoi_to_apic(cs);
-    uint32_t zero = 0;
-    address_space_write(&address_space_memory,
-                        (apic->apicbase & MSR_IA32_APICBASE_BASE) + 0xb0,
-                        MEMTXATTRS_UNSPECIFIED, &zero, 4);
+    if (is_x2apic_mode(apic)) {
+        apic_msr_write(apic, 0x0b, 0);
+    } else {
+        uint32_t zero = 0;
+        address_space_write(&address_space_memory,
+                            (apic->apicbase & MSR_IA32_APICBASE_BASE) + 0xb0,
+                            MEMTXATTRS_UNSPECIFIED, &zero, 4);
+    }
     hvdbt_mirror_apic_to_ctx(cs);
     hvdbt_after_device(cs);
     bql_unlock();
@@ -1508,12 +1712,21 @@ static void hvdbt_apic_icr(void *opaque, uint64_t icr)
     CPUState *cs = opaque;
     APICCommonState *apic = X86_CPU(cs)->apic_state;
 
+    if (!apic) {
+        return;
+    }
     bql_lock();
     hvdbt_sync_eoi_to_apic(cs);
-    apic->icr[1] = icr >> 32;
-    hvdbt_name_device(apic->apicbase & MSR_IA32_APICBASE_BASE);
-    uint32_t low = icr;
-    address_space_write(&address_space_memory, (apic->apicbase & MSR_IA32_APICBASE_BASE) + 0x300, MEMTXATTRS_UNSPECIFIED, &low, 4);
+    if (is_x2apic_mode(apic)) {
+        apic_msr_write(apic, 0x30, icr);
+    } else {
+        uint32_t low = icr;
+        apic->icr[1] = icr >> 32;
+        hvdbt_name_device(apic->apicbase & MSR_IA32_APICBASE_BASE);
+        address_space_write(&address_space_memory,
+                            (apic->apicbase & MSR_IA32_APICBASE_BASE) + 0x300,
+                            MEMTXATTRS_UNSPECIFIED, &low, 4);
+    }
     hvdbt_after_device(opaque);
     bql_unlock();
     hvdbt_qos_sample_throttled(HV(cs));
@@ -1530,8 +1743,9 @@ static void hvdbt_apic_tpr(void *opaque, uint8_t tpr)
     /* Only called by monitor.c when lowering TPR unmasks a pending IRR. */
     bql_lock();
     hvdbt_sync_eoi_to_apic(cs);
-    if ((apic->apicbase & MSR_IA32_APICBASE_ENABLE) &&
-        !(apic->apicbase & MSR_IA32_APICBASE_EXTD)) {
+    if (is_x2apic_mode(apic)) {
+        apic_msr_write(apic, 0x08, tpr);
+    } else if (apic->apicbase & MSR_IA32_APICBASE_ENABLE) {
         /* Preserve full 8-bit LAPIC TPR (bits 3:0 sub-class used by 32-bit XP halmacpi). */
         uint32_t val = tpr;
         address_space_write(&address_space_memory,
@@ -1772,6 +1986,7 @@ static void hvdbt_put_state(CPUState *cs)
     s.sysenter_esp = lma ? env->sysenter_esp : (uint32_t)env->sysenter_esp;
     s.sysenter_eip = lma ? env->sysenter_eip : (uint32_t)env->sysenter_eip;
     s.cpl = env->hflags & HF_CPL_MASK;
+    s.irq_shadow = !!(env->hflags & HF_INHIBIT_IRQ_MASK);
     update_mxcsr_from_sse_status(env);
     s.mxcsr = env->mxcsr;
     s.xcr0 = env->xcr0;
@@ -1957,6 +2172,8 @@ static void hvdbt_get_state(CPUState *cs)
     env->cr[0] = lma ? s.cr0 : (uint32_t)s.cr0;
     env->cr[2] = lma ? s.cr2 : (uint32_t)s.cr2;
     env->cr[3] = lma ? s.cr3 : (uint32_t)s.cr3;
+    /* cpu_x86_update_cr4 derives AVX eligibility from the new XCR0. */
+    env->xcr0 = s.xcr0;
     cpu_x86_update_cr4(env, s.cr4);
     env->efer = s.efer;
     env->star = s.star;
@@ -2065,11 +2282,11 @@ static void hvdbt_get_state(CPUState *cs)
     env->segs[R_FS].base = lma ? s.fs_base : (uint32_t)s.fs_base;
     env->segs[R_GS].base = lma ? s.gs_base : (uint32_t)s.gs_base;
     x86_update_hflags(env);
+    cpu_sync_bndcs_hflags(env); /* CPL changed while reloading the segments. */
     env->hflags = (env->hflags & ~HF_INHIBIT_IRQ_MASK) |
         (s.irq_shadow ? HF_INHIBIT_IRQ_MASK : 0);
 
     cpu_set_mxcsr(env, s.mxcsr);
-    env->xcr0 = s.xcr0;
     for (int i = 0; i < 16; i++) {
         env->xmm_regs[i].ZMM_Q(0) = s.xmm[i][0];
         env->xmm_regs[i].ZMM_Q(1) = s.xmm[i][1];
@@ -2137,30 +2354,58 @@ static void hvdbt_prepare_tcg(CPUState *cs)
 
 /* ---- The other direction: TCG and DMA writing what the engine translated or shadows ---- */
 
-static void hvdbt_note_write(uint64_t addr, uint64_t len, bool by_tcg)
+/* The ChimeraVM engine reports writes without returning page ownership.
+ * Only an engine that explicitly returns a tracking result can let TCG
+ * stop reporting stores to ordinary guest RAM. Never reinterpret void. */
+static inline bool hvdbt_note_write_conservative(EngineHandle *engine,
+                                                uint64_t gpa, uint64_t len)
+{
+    engine_note_write(engine, gpa, len);
+    return true;
+}
+
+static inline bool hvdbt_note_gpa(EngineHandle *engine, uint64_t gpa,
+                                  uint64_t len)
+{
+    return _Generic(&engine_note_write,
+                    bool (*)(EngineHandle *, uint64_t, uint64_t): engine_note_write,
+                    default: hvdbt_note_write_conservative)(engine, gpa, len);
+}
+
+static bool hvdbt_note_write_tracked(uint64_t addr, uint64_t len, bool by_tcg)
 {
     EngineHandle *engine = __atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE);
+    bool tracked = false;
 
-    if (!engine || !len || addr < hv.ram_base || addr >= hv.ram_base + hv.ram_bytes) {
-        return;
+    if (!engine || !len) {
+        return true;
     }
+    if (addr < hv.ram_base || addr - hv.ram_base >= hv.ram_bytes) {
+        return false; /* Device RAM is outside the engine's tracked RAM. */
+    }
+    len = MIN(len, hv.ram_bytes - (addr - hv.ram_base));
     if (by_tcg) {
         HvCpu *cpu = HV(current_cpu);
         if (!cpu->protect_all) {
-            hvdbt_write_span_note(&cpu->written, addr,
-                MIN(len, hv.ram_bytes - (addr - hv.ram_base)), TARGET_PAGE_SIZE);
+            hvdbt_write_span_note(&cpu->written, addr, len, TARGET_PAGE_SIZE);
         }
     }
     uint64_t off = addr - hv.ram_base;
     if (off < hv.below_4g) {
         uint64_t n = MIN(len, hv.below_4g - off);
-        engine_note_write(engine, off, n);
+        tracked |= hvdbt_note_gpa(engine, off, n);
         off += n;
         len -= n;
     }
     if (len) {
-        engine_note_write(engine, HIGH_RAM + off - hv.below_4g, len);
+        tracked |= hvdbt_note_gpa(engine, HIGH_RAM + off - hv.below_4g, len);
     }
+    return tracked;
+}
+
+static void hvdbt_note_write(uint64_t addr, uint64_t len, bool by_tcg)
+{
+    hvdbt_note_write_tracked(addr, len, by_tcg);
 }
 
 static void hvdbt_sync_tlb_flush(CPUState *cs)
@@ -2218,14 +2463,20 @@ static void hvdbt_protect_written(HvCpu *cpu)
 
 static bool hvdbt_mark_device(Int128 start, Int128 len, const MemoryRegion *mr, hwaddr offset, void *opaque)
 {
-    MachineState *ms = opaque;
+    EngineHandle *engine = opaque;
     uint64_t gpa = int128_get64(start), bytes = int128_get64(len);
     uint64_t expect = gpa >= HIGH_RAM ? gpa - HIGH_RAM + hv.below_4g : gpa;
 
-    if (mr != ms->ram || offset != expect) {
-        engine_mark_device(hv.engine, gpa, bytes);
+    if (mr != current_machine->ram || offset != expect) {
+        engine_mark_device(engine, gpa, bytes);
     }
     return false;
+}
+
+static const char *hvdbt_tally_path(void)
+{
+    const char *path = getenv("LC_HVDBT_TALLY");
+    return path ? path : getenv("VAG_HVDBT_TALLY");
 }
 
 static void hvdbt_log_tcg_stats(void)
@@ -2234,7 +2485,7 @@ static void hvdbt_log_tcg_stats(void)
     if (__atomic_exchange_n(&dumped, 1, __ATOMIC_ACQ_REL)) {
         return;
     }
-    const char *tally = getenv("LC_HVDBT_TALLY");
+    const char *tally = hvdbt_tally_path();
     bool log_stderr = hvdbt_tcg_stats_enabled();
     if (!tally && !log_stderr) {
         return;
@@ -2287,12 +2538,23 @@ static void hvdbt_write_tally_at_exit(void)
 static uint64_t hvdbt_qos_sample_op(void *opaque, bool hlt_enter, bool hlt_exit)
 {
     HvCpu *cpu = HV((CPUState *)opaque);
-    hvdbt_qos_sample(cpu, hlt_enter, hlt_exit);
-    if (hvdbt_qos_policy() != 3) {
+    if (!hlt_enter && !hlt_exit) {
+        hvdbt_qos_sample_throttled(cpu);
         return 0;
     }
+    hvdbt_qos_sample(cpu, hlt_enter, hlt_exit);
+    if (!hlt_enter) {
+        return 0;
+    }
+    /* Even fixed-QoS vCPUs must relinquish the compute activity when
+     * the last busy guest thread goes to sleep with no pending timer. */
     uint64_t wall_now = cpu->qos_last_wall_ns;
-    return cpu->qos_hold_until_ns > wall_now ? (cpu->qos_hold_until_ns - wall_now) : 0;
+    uint64_t until = cpu->qos_compute_hold_until_ns;
+    if (hvdbt_qos_policy() == 3 && cpu->qos_hold_until_ns > wall_now &&
+        (until <= wall_now || cpu->qos_hold_until_ns < until)) {
+        until = cpu->qos_hold_until_ns;
+    }
+    return until > wall_now ? until - wall_now : 0;
 }
 
 static void hvdbt_set_ops(EngineMachineOps *ops, CPUState *cs)
@@ -2774,7 +3036,7 @@ static bool hvdbt_vga_bar_ready(void)
 static void hvdbt_reset(void *opaque)
 {
     hvdbt_hpet_invalidate();
-    hvdbt_pmtmr_invalidate();
+    hvdbt_pmtmr_invalidate(true);
     engine_forget_all(hv.engine);
     hv.vga_bar_ready = false;
     __atomic_store_n(&hv.qos_busy_mask, 0u, __ATOMIC_SEQ_CST);
@@ -2787,6 +3049,9 @@ static void hvdbt_reset(void *opaque)
         hv_cpus[i].qos_compute_burst_start_ns = 0;
         hv_cpus[i].qos_compute_hold_until_ns = 0;
         hv_cpus[i].until_kernel = true;
+        hv_cpus[i].boundary_return = false;
+        hv_cpus[i].qos_need_reset = true;
+        hv_cpus[i].refused[0] = 0;
         hv_cpus[i].protect_all = true;
         hv_cpus[i].fallback_quantum = false;
         hv_cpus[i].fallback_isolated = false;
@@ -2825,6 +3090,12 @@ static void hvdbt_reset(void *opaque)
         if (hv_cpus[i].fast_irr) {
             memset(hv_cpus[i].fast_irr, 0, 8 * sizeof(uint32_t));
         }
+        if (hv_cpus[i].host_auto_eoi) {
+            memset(hv_cpus[i].host_auto_eoi, 0, 8 * sizeof(uint32_t));
+        }
+        if (hv_cpus[i].auto_eoi) {
+            memset(hv_cpus[i].auto_eoi, 0, 8 * sizeof(uint32_t));
+        }
         if (hv_cpus[i].cs) {
             APICCommonState *apic = X86_CPU(hv_cpus[i].cs)->apic_state;
             if (apic && apic->hvdbt_tpr) {
@@ -2846,7 +3117,7 @@ static bool hvdbt_create(CPUState *cs)
     MachineState *ms = current_machine;
     X86MachineState *x86ms = X86_MACHINE(ms);
     CPUX86State *env = cpu_env(cs);
-    const char *tally = getenv("LC_HVDBT_TALLY");
+    const char *tally = hvdbt_tally_path();
 
     if (x86ms->above_4g_mem_size && x86ms->above_4g_mem_start != HIGH_RAM) {
         error_report("hvdbt: RAM above 4 GB starts at 0x%" PRIx64 ": staying on TCG", x86ms->above_4g_mem_start);
@@ -2892,11 +3163,10 @@ static bool hvdbt_create(CPUState *cs)
     hv.vmport_present = object_resolve_path_type("", "vmport", NULL) != NULL;
     HV(cs)->protect_all = true;
     HV(cs)->engine = engine;
-    hv.engine = engine; /* hvdbt_mark_device reads it, and nothing else can until the release below */
 
     /* shortcut: the memory map as it stands at hand-off. A BAR or PAM change after this isn't seen; a low-RAM remap would need a MemoryListener. */
     WITH_RCU_READ_LOCK_GUARD() {
-        flatview_for_each_range(address_space_to_flatview(&address_space_memory), hvdbt_mark_device, ms);
+        flatview_for_each_range(address_space_to_flatview(&address_space_memory), hvdbt_mark_device, engine);
     }
     qemu_register_reset(hvdbt_reset, NULL);
     qemu_add_vm_change_state_handler(hvdbt_vm_state_change, NULL);
@@ -2954,7 +3224,10 @@ static bool hvdbt_create(CPUState *cs)
             qemu_thread_create(&bp, "hvdbt-bootprof", hvdbt_bootprof_thread, cs, QEMU_THREAD_DETACHED);
         }
     }
-    info_report("hvdbt: the engine takes over at rip 0x%" PRIx64 ", cr3 0x%" PRIx64, (uint64_t)env->eip, (uint64_t)env->cr[3]);
+    info_report("hvdbt: the engine takes over at rip 0x%" PRIx64
+                ", cr3 0x%" PRIx64 ", x87=%s", (uint64_t)env->eip,
+                (uint64_t)env->cr[3], x87_mode == ENGINE_X87_MODE_FAST ? "fast" :
+                x87_mode == ENGINE_X87_MODE_ACCURATE ? "accurate" : "balanced");
     return true;
 }
 
@@ -2964,7 +3237,7 @@ static bool hvdbt_create_secondary(CPUState *cs)
     HV(cs)->cs = cs;
     hvdbt_hlt_init_cpu(HV(cs));
     hvdbt_set_qos(cs);
-    const char *tally = getenv("LC_HVDBT_TALLY");
+    const char *tally = hvdbt_tally_path();
     EngineMachineOps ops;
 
     hvdbt_set_ops(&ops, cs);
@@ -2994,6 +3267,22 @@ static bool hvdbt_create_secondary(CPUState *cs)
     }
     info_report("hvdbt: vCPU %d joins at rip 0x%" PRIx64, cs->cpu_index, (uint64_t)cpu_env(cs)->eip);
     return true;
+}
+
+/* A secondary processor can still have the firmware's stack and descriptor
+ * tables even after enabling paging. Wait for the kernel to install the AP's
+ * own state. Vista may set OSFXSR before MCE during this transition. */
+static bool hvdbt_ap_state_live(CPUX86State *env)
+{
+    if (!(env->hflags & HF_LMA_MASK)) {
+        return (uint32_t)env->regs[R_ESP] >= 0x80000000u &&
+               (uint32_t)env->idt.base >= 0x80000000u &&
+               (uint32_t)env->gdt.base >= 0x80000000u;
+    }
+    const uint64_t kernel_min = 0xffff800000000000ULL;
+    return env->regs[R_ESP] >= kernel_min &&
+           env->idt.base >= kernel_min && env->gdt.base >= kernel_min &&
+           (env->cr[4] & (CR4_MCE_MASK | CR4_OSFXSR_MASK));
 }
 
 static bool hvdbt_has_active_debugger(CPUState *cs)
@@ -3059,6 +3348,19 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
                        ((flags & HF_CS64_MASK) && hvdbt_vga_bar_ready()) ||
                        (legacy32_enabled && legacy32_paged && (uint32_t)pc >= 0x80000000u);
     if (!cpu->engine && (!early_ready || (cs->cpu_index && !__atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE)))) {
+        cpu->tcg_ran = true;
+        return false;
+    }
+    if (cs->cpu_index && (hv.ap_tcg ||
+            ((!cpu->engine || cpu->until_kernel) && !hvdbt_ap_state_live(env)))) {
+        const char *why = hv.ap_tcg ? "ENGINE_AP_TCG" : "AP state not live";
+        if (strcmp(cpu->refused, why)) {
+            pstrcpy(cpu->refused, sizeof(cpu->refused), why);
+            info_report("hvdbt: vCPU %d stays on TCG (%s), rsp 0x%" PRIx64
+                        ", cr3 0x%" PRIx64 ", cr4 0x%" PRIx64, cs->cpu_index,
+                        why, (uint64_t)env->regs[R_ESP], (uint64_t)env->cr[3],
+                        (uint64_t)env->cr[4]);
+        }
         cpu->tcg_ran = true;
         return false;
     }
@@ -3282,6 +3584,29 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
             cflags |= CF_NO_GOTO_TB | CF_NO_GOTO_PTR;
         }
     }
+    if (unlikely(hv.ap_tcg && cs->cpu_index &&
+                 __atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE))) {
+        /* The bootstrap CPU's engine stores bypass TCG invalidation.
+         * Validate the AP's cached bytes on every normal TB entry. */
+        hvdbt_prepare_tcg(cs);
+        if (exact) {
+            return cflags;
+        }
+        unsigned count = cflags & CF_COUNT_MASK;
+        return (cflags & ~CF_COUNT_MASK) | CF_HANDOFF_GUARD |
+               CF_NO_GOTO_TB | CF_NO_GOTO_PTR | (count ? count : 256);
+    }
+    bool boundary_refused = false;
+    if (cpu->boundary_return && !exact) {
+        /* A normal interrupt or VM stop need not send us through TB lookup.
+         * Keep this armed if queued work aborts hvdbt_run before entry. */
+        if (hvdbt_want_engine(cs, pc, flags)) {
+            *handoff = true;
+            return cflags;
+        }
+        cpu->boundary_return = false;
+        boundary_refused = true;
+    }
     if (!cpu->fallback_quantum && !cpu->transition_guard) {
         hvdbt_prepare_tcg(cs);
         return cflags;
@@ -3320,7 +3645,8 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
             tripped_now = true;
         }
     }
-    if ((cpu->transition_guard || !cpu->fallback_left) && !exact) {
+    if (!boundary_refused && (cpu->transition_guard || !cpu->fallback_left) &&
+        !exact) {
         if (hvdbt_want_engine(cs, pc, flags)) {
             /* Keep the request armed until hvdbt_run actually enters the
              * engine; pending work can make it return without running. */
@@ -3394,6 +3720,7 @@ static void hvdbt_prepare_step(CPUState *cs)
         (lma || (env->cr[0] & CR0_PE_MASK)) &&
         ((env->hflags & HF_CS64_MASK) || (env->hflags & HF_CS32_MASK));
 
+    hvdbt_flush_stale_tlb(cs);
     cpu->stat_fallbacks++;
     cpu->fallback_quantum = false;
     cpu->fallback_isolated = false;
@@ -3406,10 +3733,12 @@ static void hvdbt_prepare_step(CPUState *cs)
         size_t got = hvdbt_read_guest_code(cs, pc, buf, sizeof(buf));
         int cpl = (int)(env->hflags & HF_CPL_MASK);
         bool compat = !(env->hflags & HF_CS64_MASK);
-        EngineFallbackProbe probe;
+        EngineFallbackProbe probe = { 0 };
 
-        engine_probe_fallback_lookahead(pc, buf, got, cpl, compat,
-                                        HVDBT_FALLBACK_LOOKAHEAD_INSNS, &probe);
+        if (got) {
+            engine_probe_fallback_lookahead(pc, buf, got, cpl, compat,
+                                            HVDBT_FALLBACK_LOOKAHEAD_INSNS, &probe);
+        }
 
         if (probe.current_decoded && !probe.current_is_priv_or_io) {
             uint64_t rip = pc;
@@ -3621,17 +3950,24 @@ static void hvdbt_run(CPUState *cs)
     if (!cpu->auto_eoi) {
         engine_apic_auto_eoi_ptrs(cpu->engine, &cpu->host_auto_eoi, &cpu->auto_eoi);
     }
+    if (unlikely(cpu->qos_need_reset)) {
+        cpu->qos_need_reset = false;
+        hvdbt_set_qos(cs);
+    }
     if (cpu->tcg_ran) { /* the flush runs from the work queue, then the TB miss brings control back. It is exclusive: with several vCPUs, it stops the others at a boundary */
         cpu->tcg_ran = false;
         queue_tb_flush(cs);
     }
     hvdbt_protect_written(cpu);
     qatomic_set_mb(&cpu->in_engine, true);
-    qatomic_set(&cs->hvdbt_active, true);
-    if (!cpu_can_run(cs) || !cpu_work_list_empty(cs)) {
+    /* A kick may have raced the in_engine publication. Recheck before
+     * entering HVF so an exclusive operation or a stop can make progress. */
+    if (hvdbt_bql_waits(cs) || !cpu_can_run(cs) || !cpu_work_list_empty(cs)) {
         qatomic_set(&cpu->in_engine, false);
         return;
     }
+    qatomic_set(&cs->hvdbt_active, true);
+    cpu->boundary_return = false;
     cpu->fallback_quantum = false;
     cpu->fallback_isolated = false;
     cpu->fallback_hard_tripped = false;
@@ -3653,6 +3989,7 @@ static void hvdbt_run(CPUState *cs)
     cpu_exec_end(cs);
     bql_lock();
     __atomic_store_n(cpu->fast_in_engine, 0u, __ATOMIC_SEQ_CST);
+    qatomic_set(&cs->hvdbt_active, false);
     qatomic_set_mb(&cpu->in_engine, false);
     hvdbt_get_state(cs);
 
@@ -3684,6 +4021,7 @@ static void hvdbt_run(CPUState *cs)
         }
         break;
     case ENGINE_RUN_BOUNDARY: /* whatever asked for the stop is in TCG's loop now */
+        cpu->boundary_return = true;
         break;
     case ENGINE_RUN_ERROR:
         hvdbt_flush_stale_tlb(cs);
@@ -4068,6 +4406,58 @@ static bool hvdbt_deliver_pending_irq(CPUState *cs)
     return true;
 }
 
+/*
+ * The ChimeraVM monitor can accept edge interrupts in its fast IPI bitmap.
+ * It leaves level acknowledgement and EOI broadcasts to QEMU. Never spin
+ * on the monitor's IRR lock under the BQL: a stopped vCPU may hold it.
+ * Post only during HC_HLT. The sleep lock keeps EL1 from moving a vector
+ * between IRRs while we check for coalescing. The BQL excludes TCG drain.
+ */
+static bool hvdbt_apic_try_inject(CPUState *cs, int vector, int trigger_mode,
+                                   bool *delivered)
+{
+    APICCommonState *apic = X86_CPU(cs)->apic_state;
+    unsigned word = vector >> 5;
+    uint32_t bit = 1u << (vector & 31);
+
+    if (trigger_mode != APIC_TRIGGER_EDGE || vector < 16 || vector > 255 ||
+        (unsigned)cs->cpu_index >= HVDBT_MAX_CPUS || !bql_locked() ||
+        !apic || apic->vapic_paddr ||
+        !(apic->apicbase & MSR_IA32_APICBASE_ENABLE) ||
+        (apic->apicbase & MSR_IA32_APICBASE_EXTD) ||
+        !(apic->spurious_vec & APIC_SV_ENABLE) || apic_get_bit(apic->irr, vector) ||
+        apic_get_bit(apic->tmr, vector) || apic_get_bit(apic->auto_eoi, vector)) {
+        return false;
+    }
+    HvCpu *cpu = HV(cs);
+    if (!qatomic_load_acquire(&cpu->in_engine) ||
+        !qatomic_load_acquire(&cpu->hlt_init) ||
+        !qatomic_load_acquire(&cpu->hlt_sleeping) || !cpu->fast_apic_active ||
+        !qatomic_load_acquire(cpu->fast_apic_active)) {
+        return false;
+    }
+
+    qemu_mutex_lock(&cpu->hlt_lock);
+    if (!cpu->hlt_sleeping ||
+        (cpu->host_auto_eoi && (qatomic_read(&cpu->host_auto_eoi[word]) & bit)) ||
+        (cpu->auto_eoi && (qatomic_read(&cpu->auto_eoi[word]) & bit))) {
+        qemu_mutex_unlock(&cpu->hlt_lock);
+        return false;
+    }
+    if (qatomic_read(&cpu->fast_irr[word]) & bit) {
+        *delivered = false;
+    } else {
+        uint32_t prev = __atomic_fetch_or(&cpu->fast_host_irr[word], bit,
+                                          __ATOMIC_SEQ_CST);
+        *delivered = !(prev & bit);
+        hvdbt_raise_fast_irr_prio(cpu, vector & 0xf0);
+    }
+    cpu->hlt_woken = true;
+    qemu_cond_signal(&cpu->hlt_cond);
+    qemu_mutex_unlock(&cpu->hlt_lock);
+    return true;
+}
+
 static const TcgHandoffOps hvdbt_ops = {
     .want_engine = hvdbt_want_engine,
     .select_cflags = hvdbt_select_cflags,
@@ -4075,6 +4465,8 @@ static const TcgHandoffOps hvdbt_ops = {
     .run = hvdbt_run,
     .kick = hvdbt_kick,
     .note_write = hvdbt_note_write,
+    .note_write_tracked = hvdbt_note_write_tracked,
+    .apic_set_irq = hvdbt_apic_try_inject,
     .sync_tlb_flush = hvdbt_sync_tlb_flush,
     .trip_fallback = hvdbt_trip_fallback,
     .deliver_pending_irq = hvdbt_deliver_pending_irq,
@@ -4084,6 +4476,14 @@ static const TcgHandoffOps hvdbt_ops = {
 static void __attribute__((constructor)) hvdbt_init(void)
 {
     const char *on = getenv("LC_HVDBT");
+    const char *ap_tcg = getenv("ENGINE_AP_TCG");
+    const char *hpet_fast = getenv("ENGINE_HPET_FAST");
+    const char *pmtmr_fast = getenv("ENGINE_PM_TMR_FAST");
+
+    hv.ap_tcg = ap_tcg && !strcmp(ap_tcg, "1");
+    hv.hpet_fast = !hpet_fast || strcmp(hpet_fast, "0") != 0;
+    hv.pmtmr_fast = (!pmtmr_fast || strcmp(pmtmr_fast, "0") != 0) &&
+                    !getenv("LC_HVDBT_NO_FAST_PMTMR");
 
     if (on && !strcmp(on, "1")) {
         hv.boot_t0_ns = g_get_monotonic_time() * 1000LL;

@@ -302,8 +302,13 @@ static int usbredir_write(void *priv, uint8_t *data, int count)
         return 0;
     }
 
-    /* Don't send new data to the chardev until our state is fully synced */
-    if (!runstate_check(RUN_STATE_RUNNING)) {
+    /*
+     * Don't send new data to the chardev until our state is fully synced,
+     * except during prelaunch (-S) so CLI-attached boot devices can finish
+     * their initial bidirectional hello handshake before firmware executes.
+     */
+    if (!runstate_check(RUN_STATE_RUNNING) &&
+        !runstate_check(RUN_STATE_PRELAUNCH)) {
         return 0;
     }
 
@@ -1441,8 +1446,13 @@ static int usbredir_chardev_can_read(void *opaque)
         return 0;
     }
 
-    /* Don't read new data from the chardev until our state is fully synced */
-    if (!runstate_check(RUN_STATE_RUNNING)) {
+    /*
+     * Don't read new data from the chardev until our state is fully synced,
+     * except during prelaunch (-S) so CLI-attached boot devices can finish
+     * attaching before guest firmware begins executing.
+     */
+    if (!runstate_check(RUN_STATE_RUNNING) &&
+        !runstate_check(RUN_STATE_PRELAUNCH)) {
         return 0;
     }
 
@@ -1799,7 +1809,17 @@ static void usbredir_device_connect(void *priv,
     }
 
     usbredir_check_bulk_receiving(dev);
-    timer_mod(dev->attach_timer, dev->next_attach_time);
+    if (runstate_check(RUN_STATE_PRELAUNCH)) {
+        /*
+         * In RUN_STATE_PRELAUNCH, QEMU_CLOCK_VIRTUAL is frozen at 0 and the
+         * guest has not executed any instructions yet, so any reconnect delay
+         * on attach_timer would never fire before cont.
+         */
+        dev->next_attach_time = 0;
+        usbredir_do_attach(dev);
+    } else {
+        timer_mod(dev->attach_timer, dev->next_attach_time);
+    }
 }
 
 static void usbredir_device_disconnect(void *priv)
@@ -1814,9 +1834,12 @@ static void usbredir_device_disconnect(void *priv)
         usb_device_detach(&dev->dev);
         /*
          * Delay next usb device attach to give the guest a chance to see
-         * see the detach / attach in case of quick close / open succession
+         * the detach / attach in case of quick close / open succession.
+         * While in RUN_STATE_PRELAUNCH the guest has never run yet and
+         * QEMU_CLOCK_VIRTUAL is paused, so keep next_attach_time at 0.
          */
-        dev->next_attach_time = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 200;
+        dev->next_attach_time = runstate_check(RUN_STATE_PRELAUNCH)
+            ? 0 : qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 200;
     }
 
     /* Reset state so that the next dev connected starts with a clean slate */

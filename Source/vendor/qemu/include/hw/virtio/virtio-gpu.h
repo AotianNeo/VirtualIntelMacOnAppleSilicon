@@ -155,6 +155,7 @@ struct virtio_gpu_ctrl_command {
     VirtQueue *vq;
     struct virtio_gpu_ctrl_hdr cmd_hdr;
     uint32_t error;
+    uint32_t virgl_fence;
     bool finished;
     QTAILQ_ENTRY(virtio_gpu_ctrl_command) next;
 };
@@ -269,6 +270,7 @@ struct VirtIOGPUGL {
     QEMUBH *async_fence_bh;
     QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq;
     bool async_fence_enabled;
+    uint32_t last_virgl_fence;
     /* Set of active ctx_ids initialized with a render-server proxy capset. */
     GHashTable *proxy_ctx_ids;
 

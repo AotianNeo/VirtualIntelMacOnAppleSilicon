@@ -285,7 +285,8 @@ static void apic_common_realize(DeviceState *dev, Error **errp)
      * enabling kvmvapic binary-patches 32-bit Windows XP/2003 halmacpi.dll into OUT 0x7e
      * (BQL-serialized VM exits) and disables the EL1 TPR fast path. */
     const char *hvdbt_env = getenv("LC_HVDBT");
-    if (hvdbt_env && hvdbt_env[0] == '1' && !getenv("LC_HVDBT_ALLOW_VAPIC")) {
+    if (hvdbt_env && !strcmp(hvdbt_env, "1") &&
+        !getenv("LC_HVDBT_ALLOW_VAPIC")) {
         s->vapic_control &= ~VAPIC_ENABLE_MASK;
     }
     if (!vapic && s->vapic_control & VAPIC_ENABLE_MASK &&

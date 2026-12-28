@@ -21,6 +21,7 @@
 #include "qemu/error-report.h"
 #include "hw/i386/apic_internal.h"
 #include "hw/i386/apic.h"
+#include "accel/tcg/handoff.h"
 #include "hw/intc/ioapic.h"
 #include "hw/intc/i8259.h"
 #include "hw/intc/kvm_irqcount.h"
@@ -496,7 +497,14 @@ static void apic_set_irq(APICCommonState *s, int vector_num, int trigger_mode)
 {
     bool auto_eoi = (trigger_mode == APIC_TRIGGER_AUTO_EOI);
     bool level = (trigger_mode == APIC_TRIGGER_LEVEL);
+    bool delivered;
 
+    if (unlikely(tcg_handoff && tcg_handoff->apic_set_irq) &&
+        tcg_handoff->apic_set_irq(CPU(s->cpu), vector_num, trigger_mode,
+                                  &delivered)) {
+        kvm_report_irq_delivered(delivered);
+        return;
+    }
     kvm_report_irq_delivered(!apic_get_bit(s->irr, vector_num));
 
     apic_set_bit(s->irr, vector_num);

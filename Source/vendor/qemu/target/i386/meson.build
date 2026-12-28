@@ -5,7 +5,7 @@ i386_ss.add(files(
   'helper.c',
   'host_freq.c',
   'cpu-dump.c',
-))
+), coref, iokit)
 i386_ss.add(when: 'CONFIG_SEV', if_true: files('host-cpu.c', 'confidential-guest.c'))
 
 # x86 cpu type

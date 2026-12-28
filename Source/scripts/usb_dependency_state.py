@@ -6,13 +6,20 @@ import subprocess
 
 def usb_inputs_hash(source):
     source = Path(source).resolve()
-    inputs = [source/'scripts/build-universal-dependencies.py', source/'scripts/deployment_target.py', Path(__file__).resolve(),
+    state_script = source/'scripts/usb_dependency_state.py'
+    if not state_script.is_file():
+        state_script = Path(__file__).resolve()
+    inputs = [source/'scripts/build-universal-dependencies.py', source/'scripts/deployment_target.py', state_script,
               source/'vendor/qemu-dependency-sources.sha256']
     inputs += sorted(p for p in (source/'vendor/usbredir').rglob('*') if p.is_file())
     inputs += sorted((source/'vendor/patches').glob('libusb-*.patch'))
     digest = hashlib.sha256()
     for path in inputs:
-        digest.update(path.relative_to(source).as_posix().encode()+b'\0')
+        try:
+            rel = path.relative_to(source).as_posix()
+        except ValueError:
+            rel = f'scripts/{path.name}'
+        digest.update(rel.encode()+b'\0')
         digest.update(path.read_bytes())
     return digest.hexdigest()
 
