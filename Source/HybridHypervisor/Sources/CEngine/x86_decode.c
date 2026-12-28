@@ -759,10 +759,10 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 w = 2;
             } else
                 set_bad(in, "verr, verw");
-        } else if (opc == 0x03) {
+        } else if (opc == 0x02 || opc == 0x03) {
             MODRM();
-            in->op = OP_LTR;
-            in->sub = 6; // lsl
+            in->op = opc == 0x02 ? OP_LAR : OP_LTR;
+            in->sub = opc == 0x03 ? 6 : 0; // LSL shares the VERR/VERW descriptor path
             in->writes = F_Z;
             w = sz;
         } else if (opc == 0x01) {
@@ -780,7 +780,10 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 } else {
                     in->op = OP_SERIALIZE;
                 }
-            } else if (m == 0xD0 || m == 0xD1) {
+            } else if (m == 0xD1) {
+                p++;
+                in->op = OP_XSETBV;
+            } else if (m == 0xD0) {
                 if (take_ext(rip, in, b, avail))
                     return;
                 set_bad(in, "xgetbv");
@@ -842,7 +845,7 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 MODRM();
                 in->op = OP_MOVBE;
                 in->to_reg = false;
-            } else if (mand == 0x66 && ((opc == 0x38 && (p[0] <= 0x0B || (p[0] >= 0x1C && p[0] <= 0x1E))) || (opc == 0x3A && p[0] == 0x0F))) {
+            } else if ((!mand || mand == 0x66) && ((opc == 0x38 && (p[0] <= 0x0B || (p[0] >= 0x1C && p[0] <= 0x1E))) || (opc == 0x3A && p[0] == 0x0F))) {
                 // SSSE3. macOS compilers assume it for x86_64, so real binaries contain it.
                 bool imm = opc == 0x3A;
                 opc = *p++;
@@ -1770,6 +1773,19 @@ void x86_decode(u64 rip, Insn *in) {
         in->next = fault_va;
         in->target = fault_va;
         set_bad(in, "FETCH_FAULT");
+    } else if (in->op == OP_BAD || (in->op == OP_UD && got < 15)) {
+        // An unsupported opcode can still require bytes from the next page.
+        // Preserve #PF priority and the true boundary for fallback lookahead.
+        bool ud;
+        int n = x86_ext_insn_len(b, got, tr_compat, &ud);
+        if (n < 0 && got < 15) {
+            memset(in, 0, sizeof *in);
+            in->rip = rip;
+            in->target = in->next = rip + got;
+            set_bad(in, "FETCH_FAULT");
+        } else if (n > 0 && in->op == OP_BAD && (!in->why || strcmp(in->why, "FETCH_FAULT") != 0)) {
+            in->next = rip + n;
+        }
     }
 }
 
@@ -1815,6 +1831,8 @@ bool insn_is_terminator(const Insn *in) {
         case OP_FAR:
         case OP_FXSAVE:
         case OP_FXRSTOR:
+        case OP_LAR:
+        case OP_XSETBV:
             return true;
         case OP_EXT:
             return in->sub != 0;
@@ -1835,7 +1853,9 @@ static bool x86_decode_one_buf(u64 rip, const u8 *code, size_t avail,
         *out_len = 0;
         return false;
     }
-    if (!compat && avail >= 15) {
+    // The fast decoder assumes padded input, like tr_fetch_fast. The
+    // lookahead API can also receive an exact-size buffer at a page end.
+    if (!compat && avail >= 32) {
         memset(in, 0, __builtin_offsetof(Insn, ext));
         in->rip = rip;
         in->no_index = true;
@@ -1875,7 +1895,7 @@ static bool x86_decode_one_buf(u64 rip, const u8 *code, size_t avail,
             *out_len = zlen;
             return true;
         }
-        if (in->op == OP_BAD && len > 0 && len <= n &&
+        if (zlen >= 0 && in->op == OP_BAD && len > 0 && len <= n &&
             (!in->why || strcmp(in->why, "FETCH_FAULT") != 0)) {
             *out_len = len;
             return true;
@@ -1973,7 +1993,7 @@ static bool x86_sse_natively_supported(const Insn *in) {
     bool intop = (opc >= 0x60 && opc <= 0x76) || (opc >= 0xD1 && opc <= 0xFE && opc != 0xE6);
 
     if (pfx == 0 && (intop || opc == 0x77 || opc == 0x7E || opc == 0x7F || opc == 0xC4 || opc == 0xC5)) {
-        return opc != 0xF7; /* emit_mmx handles all except maskmovq */
+        return opc != 0xF7 || in->rm_reg;
     }
     if (intop && pfx != 0x66 && !(opc == 0x6F || opc == 0x70 || opc == 0xD6 || opc == 0xF0)) {
         return false;
@@ -1982,7 +2002,7 @@ static bool x86_sse_natively_supported(const Insn *in) {
         case 0x2A:
         case 0x2C:
         case 0x2D:
-            return pfx == 0xF3 || pfx == 0xF2;
+            return pfx == 0 || pfx == 0x66 || pfx == 0xF3 || pfx == 0xF2;
         case 0x71:
         case 0x72:
         case 0x73:
@@ -1994,9 +2014,9 @@ static bool x86_sse_natively_supported(const Insn *in) {
         case 0xC5:
             return pfx == 0x66 && in->rm_reg;
         case 0xD6:
-            return pfx == 0x66;
+            return pfx == 0x66 || (in->rm_reg && (pfx == 0xF3 || pfx == 0xF2));
         case 0xF7:
-            return false;
+            return in->rm_reg && pfx == 0x66;
         default:
             return true;
     }

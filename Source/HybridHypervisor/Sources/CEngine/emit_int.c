@@ -15,6 +15,13 @@ void movimm(int rd, u64 v) {
         mov_reg(1, rd, XZR);
         return;
     }
+    if (zeros < 3 && ones < 3) {
+        u32 enc;
+        if (logimm(v, 1, &enc)) {
+            E(0xB2000000u | enc | XZR << 5 | rd); // orr x_rd, xzr, #bitmask
+            return;
+        }
+    }
     bool inv = ones > zeros, first = true;
     for (int i = 0; i < 4; i++) {
         u32 h = (v >> (i * 16)) & 0xffff;
@@ -68,8 +75,12 @@ static void and_imm_x(int rd, int rn, u64 imm) { // imm must encode
     E(0x92000000u | enc | rn << 5 | rd);
 }
 
-int addr_reg(const Insn *in) {
+void tr_ad_cache_forget(void) {
     tr_ad_page = ~0ULL;
+}
+
+int addr_reg(const Insn *in) {
+    tr_ad_cache_forget();
     int cur = XZR;
     int segr = in->seg == 1 ? R_FS : in->seg == 2 ? R_GS : -1;
     int sf = !tr_compat; // 32-bit code's sums wrap at 4 GB, and its registers already have clear top halves
@@ -303,6 +314,14 @@ void gpr_write(int reg, int sz, bool high, int src) {
 }
 
 void emit_parity(int rd) {
+    if (tr_has_isa_cssc) {
+        ubfx(0, rd, R_PF, 0, 8);
+        cnt(0, rd, rd);
+        int one = rd == S5 ? S4 : S5;
+        movimm(one, 1);
+        logic_reg(0, 0, 1, rd, one, rd);
+        return;
+    }
     logic_sh(0, 2, 0, S5, R_PF, R_PF, 1, 4);
     and_imm_w(S5, S5, 0xf);
     movimm(rd, 0x9669);
@@ -2118,7 +2137,42 @@ static void emit_bitscan(const Insn *in, int live) {
 }
 
 // ---- strings ----
-static void emit_string(const Insn *in) {
+static void emit_rle_fill_upto63(int dst_reg, int len_reg, int fill_reg) {
+    u32 *b32 = tr_cc;
+    tbz(0, len_reg, 5, 0);
+    E(0xA9000000u | (0u << 15) | ((u32)fill_reg << 10) | ((u32)dst_reg << 5) | (u32)fill_reg);
+    E(0xA9000000u | (2u << 15) | ((u32)fill_reg << 10) | ((u32)dst_reg << 5) | (u32)fill_reg);
+    add_imm(1, 0, 0, dst_reg, dst_reg, 32);
+    *b32 |= ((u32)(tr_cc - b32) & 0x3fffu) << 5;
+
+    u32 *b16 = tr_cc;
+    tbz(0, len_reg, 4, 0);
+    E(0xA9000000u | (0u << 15) | ((u32)fill_reg << 10) | ((u32)dst_reg << 5) | (u32)fill_reg);
+    add_imm(1, 0, 0, dst_reg, dst_reg, 16);
+    *b16 |= ((u32)(tr_cc - b16) & 0x3fffu) << 5;
+
+    u32 *b8 = tr_cc;
+    tbz(0, len_reg, 3, 0);
+    E(0xF8000400u | (8u << 12) | ((u32)dst_reg << 5) | (u32)fill_reg);
+    *b8 |= ((u32)(tr_cc - b8) & 0x3fffu) << 5;
+
+    u32 *b4 = tr_cc;
+    tbz(0, len_reg, 2, 0);
+    E(0xB8000400u | (4u << 12) | ((u32)dst_reg << 5) | (u32)fill_reg);
+    *b4 |= ((u32)(tr_cc - b4) & 0x3fffu) << 5;
+
+    u32 *b2 = tr_cc;
+    tbz(0, len_reg, 1, 0);
+    E(0x78000400u | (2u << 12) | ((u32)dst_reg << 5) | (u32)fill_reg);
+    *b2 |= ((u32)(tr_cc - b2) & 0x3fffu) << 5;
+
+    u32 *b1 = tr_cc;
+    tbz(0, len_reg, 0, 0);
+    E(0x38000400u | (1u << 12) | ((u32)dst_reg << 5) | (u32)fill_reg);
+    *b1 |= ((u32)(tr_cc - b1) & 0x3fffu) << 5;
+}
+
+static void emit_string(const Insn *in, int live) {
     int sz = in->sz, sub = in->sub, ls = log2sz(sz);
     if (in->addr16 || in->seg) {
         emit_stop(in->rip, "string instruction with an address-size or segment override");
@@ -2129,18 +2183,486 @@ static void emit_string(const Insn *in) {
     int sf = cnt_sf;
     u32 *start = tr_cc;
     u32 *skip = 0;
-    if (in->rep && !tr_no_bulk_rep && (sub == 0 || sub == 2) && !addr32_64) {
-        // Bulk first: a stub moves whole 32-byte chunks with exact registers between them. The plain loop below does what is left.
-        if (!cnt_sf) {
-            mov_reg(0, S0, 1); // zero-extend ECX before 64-bit threshold compare
-            add_imm(1, 1, 0, S0, S0, (u32)(32 / sz));
-        } else {
-            add_imm(1, 1, 0, S0, 1, (u32)(32 / sz)); // less than a chunk skips the stub cleanly
+    Addr rsi = {.base = addr32_64 ? S3 : 6}, rdi = {.base = addr32_64 ? AD : 7};
+    u32 *const_done = NULL, *const_done_bwd = NULL, *const_done_rle = NULL, *const_done_pg_rle = NULL;
+    bool skip_dyn_fast = false;
+    if (in->rep && !addr32_64 && ((tr_const_gpr_mask >> 1) & 1u) && (sub == 0 || sub == 2)) {
+        u64 cnt = tr_compat ? (u32)tr_const_gpr_val[1] : tr_const_gpr_val[1];
+        if (cnt == 0)
+            return;
+        if (cnt == 1) {
+            E(0xF9400000u | (u32)(offsetof(EngineCtx, df) / 8) << 10 | CTX << 5 | S4);
+            if (sub == 0) {
+                ldst(1, sz, S2, rsi);
+                ldst(0, sz, S2, rdi);
+                add_reg(sf, 0, 0, 6, 6, S4, ls);
+                add_reg(sf, 0, 0, 7, 7, S4, ls);
+            } else {
+                ldst(0, sz, 0, rdi);
+                add_reg(sf, 0, 0, 7, 7, S4, ls);
+            }
+            mov_reg(sf, 1, XZR);
+            return;
         }
-        u32 *shorter = tr_cc;
-        tbz(1, S0, 63, 0);
-        u32 *wraps[2] = {0, 0};
-        if (tr_compat) { // the stub's sums are 64 bits wide: a run that would pass 4 GB takes the plain loop, which wraps
+        if (cnt >= 2 && cnt <= 64 && cnt * (u64)sz <= 64 && !tr_no_bulk_rep) {
+            u32 bytes = (u32)(cnt * (u64)sz);
+            u32 back_off = bytes - (u32)sz;
+            E(0xF9400000u | (u32)(offsetof(EngineCtx, df) / 8) << 10 | CTX << 5 | S4);
+            u32 *bwd_df = tr_cc;
+            tbz(1, S4, 63, 0);
+            and_imm_w(S0, 7, 0xfff);
+            add_imm(0, 0, 0, S0, S0, bytes - 1);
+            u32 *slow_p1 = tr_cc;
+            tbz(1, S0, 12, 0);
+            u32 *slow_p2 = NULL;
+            u32 *slow_ovl = NULL;
+            if (sub == 0) {
+                and_imm_w(S0, 6, 0xfff);
+                add_imm(0, 0, 0, S0, S0, bytes - 1);
+                slow_p2 = tr_cc;
+                tbz(1, S0, 12, 0);
+                if (bytes >= 16) {
+                    add_reg(1, 1, 0, S0, 7, 6, 0); // x16 = rdi - rsi; bail to element loop if 0 <= rdi - rsi < 16
+                    lsr_imm(1, S0, S0, 4);
+                    slow_ovl = tr_cc;
+                    cbz(0, 1, S0, 0);
+                }
+            }
+            if (sub == 0) {
+                if (bytes >= 16) {
+                    u32 off = 0;
+                    for (; off + 16 <= bytes; off += 16) {
+                        u32 imm7 = (off / 8) & 0x7fu;
+                        E(0xA9400000u | (imm7 << 15) | ((u32)S3 << 10) | (6u << 5) | (u32)S2); // ldp x22, x23, [x6, #off]
+                        E(0xA9000000u | (imm7 << 15) | ((u32)S3 << 10) | (7u << 5) | (u32)S2); // stp x22, x23, [x7, #off]
+                    }
+                    for (u32 w = 8; w >= 1; w >>= 1) {
+                        if (bytes - off >= w) {
+                            ldst(1, (int)w, S2, (Addr){.base = 6, .imm = (i64)off});
+                            ldst(0, (int)w, S2, (Addr){.base = 7, .imm = (i64)off});
+                            off += w;
+                        }
+                    }
+                } else {
+                    for (u32 k = 0; k < (u32)cnt; k++) {
+                        Addr rs = {.base = 6, .imm = (i64)(k * (u32)sz)};
+                        Addr rd = {.base = 7, .imm = (i64)(k * (u32)sz)};
+                        ldst(1, sz, S2, rs);
+                        ldst(0, sz, S2, rd);
+                    }
+                }
+                add_imm(sf, 0, 0, 6, 6, bytes);
+            } else {
+                int fill_r = 0;
+                u64 elem_mask = (sz == 8) ? ~0ULL : ((1ULL << (sz * 8)) - 1ULL);
+                if ((tr_const_gpr_mask & 1u) && (tr_const_gpr_val[0] & elem_mask) == 0ULL) {
+                    fill_r = XZR;
+                } else if (sz != 8) {
+                    ubfx(1, S2, 0, 0, sz * 8);
+                    int stop_w = (bytes >= 8) ? 64 : (bytes >= 4) ? 32 : 16;
+                    for (int width = sz * 8; width < stop_w; width *= 2)
+                        logic_sh(1, 1, 0, S2, S2, S2, 0, width);
+                    fill_r = S2;
+                }
+                u32 off = 0;
+                for (; off + 16 <= bytes; off += 16) {
+                    u32 imm7 = (off / 8) & 0x7fu;
+                    E(0xA9000000u | (imm7 << 15) | ((u32)fill_r << 10) | (7u << 5) | (u32)fill_r); // stp fill, fill, [x7, #off]
+                }
+                for (u32 w = 8; w >= 1; w >>= 1) {
+                    if (bytes - off >= w) {
+                        ldst(0, (int)w, fill_r, (Addr){.base = 7, .imm = (i64)off});
+                        off += w;
+                    }
+                }
+            }
+            add_imm(sf, 0, 0, 7, 7, bytes);
+            mov_reg(sf, 1, XZR);
+            const_done = tr_cc;
+            b_rel(0);
+
+            // Backward (DF == -1) constant-count fast path: range [ptr - back_off .. ptr + sz - 1].
+            *bwd_df |= ((u32)(tr_cc - bwd_df) & 0x3fffu) << 5;
+            u32 *bslow[5] = {NULL, NULL, NULL, NULL, NULL};
+            and_imm_w(S0, 7, 0xfff);
+            add_imm(0, 1, 0, S1, S0, back_off);
+            bslow[0] = tr_cc;
+            tbz(1, S1, 31, 0);
+            if (sz > 1) {
+                add_imm(0, 0, 0, S0, S0, (u32)(sz - 1));
+                bslow[1] = tr_cc;
+                tbz(1, S0, 12, 0);
+            }
+            if (sub == 0) {
+                and_imm_w(S0, 6, 0xfff);
+                add_imm(0, 1, 0, S1, S0, back_off);
+                bslow[2] = tr_cc;
+                tbz(1, S1, 31, 0);
+                if (sz > 1) {
+                    add_imm(0, 0, 0, S0, S0, (u32)(sz - 1));
+                    bslow[3] = tr_cc;
+                    tbz(1, S0, 12, 0);
+                }
+                if (bytes >= 16) {
+                    add_reg(1, 1, 0, S0, 6, 7, 0); // x16 = rsi - rdi; bail if 0 <= rsi - rdi < 16
+                    lsr_imm(1, S0, S0, 4);
+                    bslow[4] = tr_cc;
+                    cbz(0, 1, S0, 0);
+                }
+                if (bytes >= 16) {
+                    add_imm(sf, 1, 0, S0, 6, back_off);
+                    add_imm(sf, 1, 0, S1, 7, back_off);
+                    u32 rem = bytes;
+                    for (u32 w = 1; w <= 4; w <<= 1) {
+                        if (rem & w) {
+                            rem -= w;
+                            ldst(1, (int)w, S2, (Addr){.base = S0, .imm = (i64)rem});
+                            ldst(0, (int)w, S2, (Addr){.base = S1, .imm = (i64)rem});
+                        }
+                    }
+                    while (rem >= 16) {
+                        rem -= 16;
+                        u32 imm7 = (rem / 8) & 0x7fu;
+                        E(0xA9400000u | (imm7 << 15) | ((u32)S3 << 10) | ((u32)S0 << 5) | (u32)S2);
+                        E(0xA9000000u | (imm7 << 15) | ((u32)S3 << 10) | ((u32)S1 << 5) | (u32)S2);
+                    }
+                    if (rem == 8) {
+                        ldst(1, 8, S2, (Addr){.base = S0});
+                        ldst(0, 8, S2, (Addr){.base = S1});
+                    }
+                } else {
+                    for (u32 k = 0; k < (u32)cnt; k++) {
+                        Addr rs = {.base = 6, .imm = -(i64)(k * (u32)sz)};
+                        Addr rd = {.base = 7, .imm = -(i64)(k * (u32)sz)};
+                        ldst(1, sz, S2, rs);
+                        ldst(0, sz, S2, rd);
+                    }
+                }
+                add_imm(sf, 1, 0, 6, 6, bytes);
+            } else {
+                int fill_r = 0;
+                u64 elem_mask = (sz == 8) ? ~0ULL : ((1ULL << (sz * 8)) - 1ULL);
+                if ((tr_const_gpr_mask & 1u) && (tr_const_gpr_val[0] & elem_mask) == 0ULL) {
+                    fill_r = XZR;
+                } else if (sz != 8) {
+                    ubfx(1, S2, 0, 0, sz * 8);
+                    int stop_w = (bytes >= 8) ? 64 : (bytes >= 4) ? 32 : 16;
+                    for (int width = sz * 8; width < stop_w; width *= 2)
+                        logic_sh(1, 1, 0, S2, S2, S2, 0, width);
+                    fill_r = S2;
+                }
+                add_imm(sf, 1, 0, S1, 7, back_off);
+                u32 off = 0;
+                for (; off + 16 <= bytes; off += 16) {
+                    u32 imm7 = (off / 8) & 0x7fu;
+                    E(0xA9000000u | (imm7 << 15) | ((u32)fill_r << 10) | ((u32)S1 << 5) | (u32)fill_r);
+                }
+                for (u32 w = 8; w >= 1; w >>= 1) {
+                    if (bytes - off >= w) {
+                        ldst(0, (int)w, fill_r, (Addr){.base = S1, .imm = (i64)off});
+                        off += w;
+                    }
+                }
+            }
+            add_imm(sf, 1, 0, 7, 7, bytes);
+            mov_reg(sf, 1, XZR);
+            const_done_bwd = tr_cc;
+            b_rel(0);
+
+            u32 *slow_ovl_not1 = NULL;
+            u32 *slow_pg_not1 = NULL;
+            u32 *slow_pg_wrap = NULL;
+            if (sub == 0 && sz == 1 && bytes >= 16 && slow_ovl) {
+                *slow_ovl |= ((u32)(tr_cc - slow_ovl) & 0x7ffffu) << 5;
+                slow_ovl = NULL;
+                add_reg(1, 1, 0, S0, 7, 6, 0);
+                add_imm(1, 1, 0, S0, S0, 1);
+                slow_ovl_not1 = tr_cc;
+                cbz(1, 1, S0, 0);
+                ldst(1, 1, S2, rsi);
+                for (int width = 8; width < 64; width *= 2)
+                    logic_sh(1, 1, 0, S2, S2, S2, 0, width);
+                u32 *same_pg_fill = tr_cc;
+                u32 off = 0;
+                for (; off + 16 <= bytes; off += 16) {
+                    u32 imm7 = (off / 8) & 0x7fu;
+                    E(0xA9000000u | (imm7 << 15) | ((u32)S2 << 10) | (7u << 5) | (u32)S2);
+                }
+                for (u32 w = 8; w >= 1; w >>= 1) {
+                    if (bytes - off >= w) {
+                        ldst(0, (int)w, S2, (Addr){.base = 7, .imm = (i64)off});
+                        off += w;
+                    }
+                }
+                add_imm(sf, 0, 0, 6, 6, bytes);
+                add_imm(sf, 0, 0, 7, 7, bytes);
+                mov_reg(sf, 1, XZR);
+                const_done_rle = tr_cc;
+                b_rel(0);
+
+                // Page-crossing RLE (bytes 16..64, rdi - rsi == 1): read [rsi] first, then fill Page A & commit before Page B.
+                *slow_p1 |= ((u32)(tr_cc - slow_p1) & 0x3fffu) << 5;
+                slow_p1 = NULL;
+                if (slow_p2) {
+                    *slow_p2 |= ((u32)(tr_cc - slow_p2) & 0x3fffu) << 5;
+                    slow_p2 = NULL;
+                }
+                add_reg(1, 1, 0, S0, 7, 6, 0);
+                add_imm(1, 1, 0, S0, S0, 1);
+                slow_pg_not1 = tr_cc;
+                cbz(1, 1, S0, 0);
+                if (tr_compat) {
+                    add_imm(1, 0, 0, S0, 7, bytes);
+                    lsr_imm(1, S0, S0, 32);
+                    slow_pg_wrap = tr_cc;
+                    cbz(1, 1, S0, 0);
+                }
+                ldst(1, 1, S2, rsi);
+                for (int width = 8; width < 64; width *= 2)
+                    logic_sh(1, 1, 0, S2, S2, S2, 0, width);
+                and_imm_w(S0, 7, 0xfff);
+                movimm(S1, 4096);
+                add_reg(0, 1, 0, S0, S1, S0, 0);
+                add_imm(0, 1, 0, S1, S0, bytes);
+                tbz(0, S1, 31, (int)(same_pg_fill - tr_cc)); // zero-NZCV: if n1 >= bytes, all dst bytes fit on 1 page
+                mov_reg(1, S3, 7);
+                emit_rle_fill_upto63(S3, S0, S2);
+                add_reg(sf, 0, 0, 6, 6, S0, 0);
+                mov_reg(sf, 7, S3);
+                add_reg(sf, 1, 0, 1, 1, S0, 0);
+                movimm(S1, bytes);
+                add_reg(0, 1, 0, S0, S1, S0, 0);
+                emit_rle_fill_upto63(S3, S0, S2);
+                add_reg(sf, 0, 0, 6, 6, S0, 0);
+                mov_reg(sf, 7, S3);
+                mov_reg(sf, 1, XZR);
+                const_done_pg_rle = tr_cc;
+                b_rel(0);
+            }
+
+            if (slow_p1)
+                *slow_p1 |= ((u32)(tr_cc - slow_p1) & 0x3fffu) << 5;
+            if (slow_p2)
+                *slow_p2 |= ((u32)(tr_cc - slow_p2) & 0x3fffu) << 5;
+            if (slow_ovl)
+                *slow_ovl |= ((u32)(tr_cc - slow_ovl) & 0x7ffffu) << 5;
+            if (slow_ovl_not1)
+                *slow_ovl_not1 |= ((u32)(tr_cc - slow_ovl_not1) & 0x7ffffu) << 5;
+            if (slow_pg_not1)
+                *slow_pg_not1 |= ((u32)(tr_cc - slow_pg_not1) & 0x7ffffu) << 5;
+            if (slow_pg_wrap)
+                *slow_pg_wrap |= ((u32)(tr_cc - slow_pg_wrap) & 0x7ffffu) << 5;
+            for (int b = 0; b < 4; b++)
+                if (bslow[b])
+                    *bslow[b] |= ((u32)(tr_cc - bslow[b]) & 0x3fffu) << 5;
+            if (bslow[4])
+                *bslow[4] |= ((u32)(tr_cc - bslow[4]) & 0x7ffffu) << 5;
+            skip_dyn_fast = true;
+        }
+    }
+    if (in->rep && (sub == 1 || sub == 4)) {
+        // Preload DF<<ls and SCAS lhs once; scan without reloading DF or computing full flags on every byte.
+        skip = tr_cc;
+        cbz(0, sf, 1, 0);
+        E(0xF9400000u | (u32)(offsetof(EngineCtx, df) / 8) << 10 | CTX << 5 | S4);
+        if (ls)
+            lsl_imm(1, S4, S4, ls);
+        int lhs = S0, rhs = S1;
+        if (sub == 4) {
+            rhs = S0;
+            if (sz == 1) {
+                and_imm_w(S3, 0, 0xff);
+                lhs = S3;
+            } else if (sz == 2) {
+                and_imm_w(S3, 0, 0xffff);
+                lhs = S3;
+            } else {
+                lhs = 0;
+            }
+        }
+        u32 *swar_br_stop = NULL;
+        u32 *cmps_swar_mismatch = NULL;
+        u32 *cmps_swar_eq_done = NULL;
+        if (in->rep == 0xF2 && sub == 4 && sz == 1 && !tr_no_bulk_rep && !addr32_64) {
+            tr_ad_cache_forget();
+            u32 *to_byte_neg = tr_cc;
+            tbz(1, S4, 63, 0);
+            add_imm(1, 1, 1, XZR, 1, 8);
+            u32 *to_byte_cnt = tr_cc;
+            b_cond(9, 0); // b.ls byte_loop (rcx <= 8)
+            and_imm_w(S0, 7, 0xfff);
+            add_imm(0, 1, 1, XZR, S0, 4088);
+            u32 *to_byte_page = tr_cc;
+            b_cond(8, 0); // b.hi byte_loop (within 8B of page end)
+            movimm(S0, 0x0101010101010101ULL);
+            mul(1, S5, S3, S0);
+            lsl_imm(1, AD, S0, 7); // AD = 0x8080808080808080
+            u32 *swar_loop = tr_cc;
+            ldst(1, 8, S1, rdi);
+            logic_reg(1, 2, 0, S1, S1, S5);
+            add_reg(1, 1, 0, S2, S1, S0, 0);
+            logic_reg(1, 0, 1, S2, S2, S1);
+            logic_reg(1, 0, 0, S2, S2, AD);
+            swar_br_stop = tr_cc;
+            cbz(1, 1, S2, 0); // cbnz S2, swar_hit
+            add_imm(sf, 0, 0, 7, 7, 8);
+            add_imm(1, 1, 0, 1, 1, 8);
+            add_imm(1, 1, 1, XZR, 1, 8);
+            u32 *swar_rem = tr_cc;
+            b_cond(9, 0); // b.ls byte_loop
+            and_imm_w(S1, 7, 0xfff);
+            add_imm(0, 1, 1, XZR, S1, 4088);
+            u32 *swar_pg2 = tr_cc;
+            b_cond(8, 0); // b.hi byte_loop
+            and_imm_w(S1, 1, 120);
+            cbz(1, 0, S1, (int)(swar_loop - tr_cc));
+            *to_byte_neg |= ((u32)(tr_cc - to_byte_neg) & 0x3fffu) << 5;
+            *to_byte_cnt |= ((u32)(tr_cc - to_byte_cnt) & 0x7ffffu) << 5;
+            *to_byte_page |= ((u32)(tr_cc - to_byte_page) & 0x7ffffu) << 5;
+            *swar_rem |= ((u32)(tr_cc - swar_rem) & 0x7ffffu) << 5;
+            *swar_pg2 |= ((u32)(tr_cc - swar_pg2) & 0x7ffffu) << 5;
+        } else if (in->rep == 0xF3 && sub == 1 && sz == 1 && !tr_no_bulk_rep && !addr32_64) {
+            u32 *c_neg = tr_cc;
+            tbz(1, S4, 63, 0);
+            lsr_imm(sf, S2, 1, 3);
+            u32 *c_cnt = tr_cc;
+            cbz(0, sf, S2, 0); // rcx < 8 -> byte loop (NZCV untouched)
+            and_imm_w(S2, 6, 0xfff);
+            add_imm(0, 0, 0, S2, S2, 7);
+            and_imm_w(S3, 7, 0xfff);
+            add_imm(0, 0, 0, S3, S3, 7);
+            logic_reg(0, 1, 0, S2, S2, S3);
+            u32 *c_page = tr_cc;
+            tbz(1, S2, 12, 0); // either pointer within 8B of page end -> byte loop
+            u32 *cmps_swar_loop = tr_cc;
+            ldst(1, 8, S0, rsi);
+            ldst(1, 8, S1, rdi);
+            logic_reg(1, 2, 0, S2, S0, S1);
+            cmps_swar_mismatch = tr_cc;
+            cbz(1, 1, S2, 0);
+            add_imm(sf, 0, 0, 6, 6, 8);
+            add_imm(sf, 0, 0, 7, 7, 8);
+            add_imm(sf, 1, 0, 1, 1, 8);
+            cmps_swar_eq_done = tr_cc;
+            cbz(0, sf, 1, 0);
+            lsr_imm(sf, S2, 1, 3);
+            u32 *c_rem = tr_cc;
+            cbz(0, sf, S2, 0);
+            and_imm_w(S2, 6, 0xfff);
+            add_imm(0, 0, 0, S2, S2, 7);
+            and_imm_w(S3, 7, 0xfff);
+            add_imm(0, 0, 0, S3, S3, 7);
+            logic_reg(0, 1, 0, S2, S2, S3);
+            u32 *c_pg2 = tr_cc;
+            tbz(1, S2, 12, 0);
+            and_imm_w(S2, 1, 120);
+            cbz(1, 0, S2, (int)(cmps_swar_loop - tr_cc));
+            *c_neg |= ((u32)(tr_cc - c_neg) & 0x3fffu) << 5;
+            *c_cnt |= ((u32)(tr_cc - c_cnt) & 0x7ffffu) << 5;
+            *c_page |= ((u32)(tr_cc - c_page) & 0x3fffu) << 5;
+            *c_rem |= ((u32)(tr_cc - c_rem) & 0x7ffffu) << 5;
+            *c_pg2 |= ((u32)(tr_cc - c_pg2) & 0x3fffu) << 5;
+        }
+        u32 *elem = tr_cc;
+        if (addr32_64) {
+            tr_ad_cache_forget();
+            if (sub == 1)
+                mov_reg(0, S3, 6); // zero-extend ESI without mutating RSI before memop
+            mov_reg(0, AD, 7);     // zero-extend EDI without mutating RDI before memop
+        }
+        if (sub == 4) {
+            ldst(1, sz, S0, rdi);
+            add_reg(sf, 0, 0, 7, 7, S4, 0);
+        } else {
+            ldst(1, sz, S0, rsi);
+            ldst(1, sz, S1, rdi);
+            add_reg(sf, 0, 0, 6, 6, S4, 0);
+            add_reg(sf, 0, 0, 7, 7, S4, 0);
+        }
+        add_imm(sf, 1, 0, 1, 1, 1);
+        logic_reg(sz == 8, 2, 0, S2, lhs, rhs);
+        u32 *br_stop = tr_cc;
+        cbz(in->rep == 0xF3 ? 1 : 0, sz == 8, S2, 0);
+        u32 *br_zero = tr_cc;
+        cbz(0, sf, 1, 0);
+        and_imm_w(S2, 1, 15);
+        cbz(1, 0, S2, (int)(elem - tr_cc));
+        // Interrupt checkpoint every 16 elements: materialize F_ARITH before jumping to start.
+        alu_value(ALU_SUB, sz, S2, lhs, rhs);
+        alu_flags(ALU_SUB, sz, F_ARITH, lhs, rhs, S2);
+        b_rel((int)(start - tr_cc));
+        if (swar_br_stop) {
+            *swar_br_stop |= ((u32)(tr_cc - swar_br_stop) & 0x7ffffu) << 5;
+            rbit(1, S2, S2);
+            clz(1, S2, S2);
+            lsr_imm(1, S2, S2, 3);
+            add_imm(1, 0, 0, S2, S2, 1);
+            add_reg(sf, 0, 0, 7, 7, S2, 0);
+            add_reg(1, 1, 0, 1, 1, S2, 0);
+            mov_reg(0, S0, S3);
+        }
+        if (cmps_swar_mismatch) {
+            *cmps_swar_mismatch |= ((u32)(tr_cc - cmps_swar_mismatch) & 0x7ffffu) << 5;
+            if (tr_has_isa_cssc)
+                ctz(1, S2, S2);
+            else {
+                rbit(1, S2, S2);
+                clz(1, S2, S2);
+            }
+            lsr_imm(1, S2, S2, 3);
+            if (live) {
+                lsl_imm(1, S3, S2, 3);
+                var_shift(1, 1, S0, S0, S3);
+                var_shift(1, 1, S1, S1, S3);
+                and_imm_w(S0, S0, 0xff);
+                and_imm_w(S1, S1, 0xff);
+            }
+            add_imm(1, 0, 0, S2, S2, 1);
+            add_reg(sf, 0, 0, 6, 6, S2, 0);
+            add_reg(sf, 0, 0, 7, 7, S2, 0);
+            add_reg(sf, 1, 0, 1, 1, S2, 0);
+            if (live)
+                b_rel(3);
+        }
+        if (cmps_swar_eq_done && live) {
+            *cmps_swar_eq_done |= ((u32)(tr_cc - cmps_swar_eq_done) & 0x7ffffu) << 5;
+            mov_reg(0, S0, XZR);
+            mov_reg(0, S1, XZR);
+        }
+        *br_stop |= ((u32)(tr_cc - br_stop) & 0x7ffffu) << 5;
+        *br_zero |= ((u32)(tr_cc - br_zero) & 0x7ffffu) << 5;
+        if (live) {
+            alu_value(ALU_SUB, sz, S2, lhs, rhs);
+            alu_flags(ALU_SUB, sz, live, lhs, rhs, S2);
+        }
+        if (cmps_swar_eq_done && !live)
+            *cmps_swar_eq_done |= ((u32)(tr_cc - cmps_swar_eq_done) & 0x7ffffu) << 5;
+        *skip |= ((u32)(tr_cc - skip) & 0x7ffffu) << 5;
+        return;
+    }
+
+    u32 *rem_done = 0;
+    u32 *pos_done1 = 0;
+    u32 *done8 = 0;
+    u32 *rle8_done = 0;
+    u32 *gen_done = 0;
+    u32 *bulk_br = NULL;
+    u32 *neg_df = NULL;
+    u32 *wraps[2] = {0, 0};
+    u32 *pos_fast_entry = NULL;
+    if (in->rep && !skip_dyn_fast) {
+        skip = tr_cc;
+        cbz(0, cnt_sf, 1, 0);
+    }
+    if (in->rep && !skip_dyn_fast && !tr_no_bulk_rep && !addr32_64 && (sub == 0 || sub == 2)) {
+        // Preload DF before length branching; keep DF==+1 (<64B) fast path active in both 64-bit and 32-bit compat.
+        E(0xF9400000u | (u32)(offsetof(EngineCtx, df) / 8) << 10 | CTX << 5 | S4);
+        neg_df = tr_cc;
+        tbz(1, S4, 63, 0); // tbnz S4, #63 -> generic loop on DF == -1
+        if (tr_compat) {
+            // Fast DF==+1 paths (bulk, 8B inline, post-index tail) advance 64-bit x6/x7 and use x1:
+            // zero-extend ECX before 64-bit checks and fall back on 4 GB wrap.
+            mov_reg(0, 1, 1);
             add_reg(1, 0, 0, S0, 7, 1, ls);
             lsr_imm(1, S0, S0, 32);
             wraps[0] = tr_cc;
@@ -2152,14 +2674,103 @@ static void emit_string(const Insn *in) {
                 cbz(1, 1, S0, 0);
             }
         }
+        u32 *to_loop8 = NULL;
+        u32 *rle8_chk = NULL;
+        if (sz < 8) {
+            pos_fast_entry = tr_cc;
+            add_imm(1, 1, 0, S0, 1, (u32)(8 / sz));
+            to_loop8 = tr_cc;
+            tbz(0, S0, 63, 0); // 8..63 bytes -> bulk check then inline 8-byte loop
+        } else {
+            add_imm(1, 1, 0, S0, 1, (u32)(64 / sz));
+            bulk_br = tr_cc;
+            tbz(0, S0, 63, 0); // tbz S0, #63 -> bulk stub when rcx >= 64/sz
+            pos_fast_entry = tr_cc;
+        }
+        u32 *pos_elem = tr_cc;
+        if (sub == 0) {
+            ldst(1, sz, S2, rsi);
+            E((u32)ls << 30 | 0x38000400u | ((u32)sz & 0x1ffu) << 12 | 7 << 5 | S2); // str [x7], #sz
+            add_imm(1, 0, 0, 6, 6, (u32)sz);
+        } else {
+            E((u32)ls << 30 | 0x38000400u | ((u32)sz & 0x1ffu) << 12 | 7 << 5 | 0);  // str [x7], #sz
+        }
+        add_imm(1, 1, 0, 1, 1, 1);
+        cbz(1, 1, 1, (int)(pos_elem - tr_cc));
+        pos_done1 = tr_cc;
+        b_rel(0);
+
+        if (sz < 8) {
+            *to_loop8 |= ((u32)(tr_cc - to_loop8) & 0x3fffu) << 5;
+            add_imm(1, 1, 0, S0, 1, (u32)(64 / sz));
+            bulk_br = tr_cc;
+            tbz(0, S0, 63, 0); // tbz S0, #63 -> bulk stub when rcx >= 64/sz
+            // Guard against crossing a 4 KB page boundary anywhere inside the <64B 8-byte loop (preserves exact #PF element state).
+            add_imm(1, 0, 0, S0, 7, 63);
+            logic_reg(1, 2, 0, S0, S0, 7);
+            tbz(1, S0, 12, (int)(pos_elem - tr_cc));
+            if (sub == 0) {
+                add_imm(1, 0, 0, S0, 6, 63);
+                logic_reg(1, 2, 0, S0, S0, 6);
+                tbz(1, S0, 12, (int)(pos_elem - tr_cc));
+                add_reg(1, 1, 0, S0, 7, 6, 0);
+                lsr_imm(1, S0, S0, 3);
+                if (sz == 1) {
+                    rle8_chk = tr_cc;
+                    cbz(0, 1, S0, 0);
+                } else {
+                    cbz(0, 1, S0, (int)(pos_elem - tr_cc)); // 0 <= rdi - rsi < 8: exact element loop
+                }
+            } else {
+                ubfx(1, S2, 0, 0, sz * 8);
+                for (int width = sz * 8; width < 64; width *= 2)
+                    logic_sh(1, 1, 0, S2, S2, S2, 0, width);
+            }
+            u32 *loop8 = tr_cc;
+            if (sub == 0) {
+                ldst(1, 8, S2, rsi);
+                E(0xF8000400u | 8u << 12 | 7u << 5 | S2); // str x22, [x7], #8
+                add_imm(1, 0, 0, 6, 6, 8);
+            } else {
+                E(0xF8000400u | 8u << 12 | 7u << 5 | S2); // str x22, [x7], #8
+            }
+            add_imm(1, 1, 0, 1, 1, (u32)(8 / sz));
+            add_imm(1, 1, 0, S0, 1, (u32)(8 / sz));
+            tbz(0, S0, 63, (int)(loop8 - tr_cc));
+            done8 = tr_cc;
+            cbz(0, 1, 1, 0);
+            b_rel((int)(pos_elem - tr_cc));
+            if (rle8_chk) {
+                *rle8_chk |= ((u32)(tr_cc - rle8_chk) & 0x7ffffu) << 5;
+                add_reg(1, 1, 0, S0, 7, 6, 0);
+                add_imm(1, 1, 0, S0, S0, 1);
+                u32 *rle8_not1 = tr_cc;
+                cbz(1, 1, S0, 0);
+                ldst(1, 1, S2, rsi);
+                for (int width = 8; width < 64; width *= 2)
+                    logic_sh(1, 1, 0, S2, S2, S2, 0, width);
+                u32 *loop_rle8 = tr_cc;
+                E(0xF8000400u | 8u << 12 | 7u << 5 | S2);
+                add_imm(1, 0, 0, 6, 6, 8);
+                add_imm(1, 1, 0, 1, 1, 8);
+                add_imm(1, 1, 0, S0, 1, 8);
+                tbz(0, S0, 63, (int)(loop_rle8 - tr_cc));
+                rle8_done = tr_cc;
+                cbz(0, 1, 1, 0);
+                *rle8_not1 |= ((u32)(tr_cc - rle8_not1) & 0x7ffffu) << 5;
+                b_rel((int)(pos_elem - tr_cc));
+            }
+        }
+
+        *bulk_br |= ((u32)(tr_cc - bulk_br) & 0x3fffu) << 5;
         movimm(S1, (u64)(32 / sz));
-        if (sub == 2) { // the pattern, in an integer register: under CR0.TS, as in a kernel's bzero, SIMD would trap
+        if (sub == 2) { // pattern in integer register: under CR0.TS, NEON would trap
             if (sz == 8)
                 mov_reg(1, S2, 0);
             else
                 ubfx(1, S2, 0, 0, sz * 8);
             for (int width = sz * 8; width < 64; width *= 2)
-                logic_sh(1, 1, 0, S2, S2, S2, 0, width); // orr x22, x22, x22, lsl #width
+                logic_sh(1, 1, 0, S2, S2, S2, 0, width);
         }
         u64 stub = tr_page_rep ? (sub == 0 ? STUB_OFF_REP_PAGE_MOVS : STUB_OFF_REP_PAGE_STOS)
                                : (sub == 0 ? STUB_OFF_REP_MOVS : STUB_OFF_REP_STOS);
@@ -2167,27 +2778,27 @@ static void emit_string(const Insn *in) {
                                     : (sub == 0 ? AOT_STUB_REP_MOVS : AOT_STUB_REP_STOS);
         tr_aot_note_stub(tr_cc, sid, true);
         bl_abs(STUB(PRIV_VA + OFF_STUBS + stub));
+        rem_done = tr_cc;
+        cbz(0, 1, 1, 0);
+        // Short tail (<64B) uses DF==+1 fast path; huge overlapping fallback uses generic interruptible loop.
+        add_imm(1, 1, 0, S0, 1, (u32)(64 / sz));
+        tbz(1, S0, 63, (int)(pos_fast_entry - tr_cc));
+        *neg_df |= ((u32)(tr_cc - neg_df) & 0x3fffu) << 5;
         for (int i = 0; i < 2; i++)
             if (wraps[i])
-                *wraps[i] |= ((u32)(tr_cc - wraps[i]) & 0x7ffff) << 5;
-        *shorter |= ((u32)(tr_cc - shorter) & 0x3fff) << 5;
+                *wraps[i] |= ((u32)(tr_cc - wraps[i]) & 0x7ffffu) << 5;
     }
-    if (in->rep) {
-        skip = tr_cc;
-        cbz(0, cnt_sf, 1, 0);
-    }
+    u32 *gen_start = tr_cc;
     E(0xF9400000u | (u32)(offsetof(EngineCtx, df) / 8) << 10 | CTX << 5 | S4);
     if (ls)
         lsl_imm(1, S4, S4, ls);
     u32 *element = tr_cc;
-    Addr rsi = {.base = addr32_64 ? S3 : 6};
-    Addr rdi = {.base = addr32_64 ? AD : 7};
     if (addr32_64) {
-        tr_ad_page = ~0ULL;
+        tr_ad_cache_forget();
         if (sub == 0 || sub == 1 || sub == 3)
-            mov_reg(0, S3, 6); // zero-extend ESI into scratch without mutating RSI before memop
+            mov_reg(0, S3, 6); // zero-extend ESI without mutating RSI before memop
         if (sub == 0 || sub == 1 || sub == 2 || sub == 4)
-            mov_reg(0, AD, 7); // zero-extend EDI into scratch without mutating RDI before memop
+            mov_reg(0, AD, 7); // zero-extend EDI without mutating RDI before memop
     }
     switch (sub) {
         case 0: // movs
@@ -2208,29 +2819,50 @@ static void emit_string(const Insn *in) {
         case 4: // scas: rax minus [rdi]
             ldst(1, sz, S0, rdi);
             add_reg(sf, 0, 0, 7, 7, S4, 0);
-            alu_value(ALU_SUB, sz, S2, 0, S0);
-            alu_flags(ALU_SUB, sz, F_ARITH, 0, S0, S2);
+            if (live) {
+                alu_value(ALU_SUB, sz, S2, 0, S0);
+                alu_flags(ALU_SUB, sz, live, 0, S0, S2);
+            }
             break;
         case 1: // cmps: [rsi] minus [rdi]
             ldst(1, sz, S0, rsi);
             ldst(1, sz, S1, rdi);
             add_reg(sf, 0, 0, 6, 6, S4, 0);
             add_reg(sf, 0, 0, 7, 7, S4, 0);
-            alu_value(ALU_SUB, sz, S2, S0, S1);
-            alu_flags(ALU_SUB, sz, F_ARITH, S0, S1, S2);
+            if (live) {
+                alu_value(ALU_SUB, sz, S2, S0, S1);
+                alu_flags(ALU_SUB, sz, live, S0, S1, S2);
+            }
             break;
     }
     if (in->rep) {
         add_imm(cnt_sf, 1, 0, 1, 1, 1);
-        if (sub == 1 || sub == 4) {
-            b_cond(in->rep == 0xF3 ? 0 : 1, (int)(start - tr_cc));
-        } else {
-            // Stay in element loop up to 16 elements; return to start every 16 for IRQ boundary.
-            ubfx(0, S0, 1, 0, 4);
-            cbz(1, 0, S0, (int)(element - tr_cc));
-            cbz(1, cnt_sf, 1, (int)(start - tr_cc));
-        }
-        *skip |= ((u32)(tr_cc - skip) & 0x7ffff) << 5;
+        // Registers are exact after every element; check for interrupts at start every 16 elements.
+        gen_done = tr_cc;
+        cbz(0, cnt_sf, 1, 0);
+        and_imm_w(S0, 1, 15);
+        cbz(1, 0, S0, (int)(element - tr_cc));
+        b_rel((int)((const_done ? gen_start : start) - tr_cc));
+        if (const_done)
+            *const_done |= (u32)(tr_cc - const_done) & 0x3ffffffu;
+        if (const_done_bwd)
+            *const_done_bwd |= (u32)(tr_cc - const_done_bwd) & 0x3ffffffu;
+        if (const_done_rle)
+            *const_done_rle |= (u32)(tr_cc - const_done_rle) & 0x3ffffffu;
+        if (const_done_pg_rle)
+            *const_done_pg_rle |= (u32)(tr_cc - const_done_pg_rle) & 0x3ffffffu;
+        if (rem_done)
+            *rem_done |= ((u32)(tr_cc - rem_done) & 0x7ffff) << 5;
+        if (pos_done1)
+            *pos_done1 |= (u32)(tr_cc - pos_done1) & 0x3ffffffu;
+        if (done8)
+            *done8 |= ((u32)(tr_cc - done8) & 0x7ffff) << 5;
+        if (rle8_done)
+            *rle8_done |= ((u32)(tr_cc - rle8_done) & 0x7ffff) << 5;
+        if (gen_done)
+            *gen_done |= ((u32)(tr_cc - gen_done) & 0x7ffff) << 5;
+        if (skip)
+            *skip |= ((u32)(tr_cc - skip) & 0x7ffff) << 5;
     }
 }
 
@@ -2442,25 +3074,39 @@ static void emit_cmpxchg(const Insn *in, int live) {
     } else {
         int addr = addr_reg(in);
         casal(sz, S0, src, addr);
-        uext(S0, S0, sz);
+        if (sz == 8 || sz == 4) {
+            int sf = (sz == 8);
+            if (live) {
+                int rreg = XZR;
+                if (live & F_P) {
+                    add_reg(sf, 1, 0, S2, S3, S0, 0);
+                    rreg = S2;
+                }
+                alu_flags(ALU_CMP, sz, live, S3, S0, rreg);
+            }
+            // Predicted-hit skip breaks the casal -> x0 loop-carried dependency on
+            // uncontended CAS and preserves RAX[63:32] on 32-bit hit (zero-extending on miss).
+            logic_reg(sf, 2, 0, S4, S0, S3);
+            cbz(0, sf, S4, 2);
+            mov_reg(sf, 0, S0);
+            return;
+        }
         logic_reg(1, 2, 0, S4, S0, S3);
         u32 *eq = tr_cc;
         cbz(0, 1, S4, 0);
         gpr_write(0, sz, false, S0);
         *eq |= ((u32)(tr_cc - eq) & 0x7ffff) << 5;
     }
-    add_reg(1, 1, 0, S2, S3, S0, 0);
-    alu_flags(ALU_CMP, sz, live, S3, S0, S2);
+    if (live) {
+        add_reg(1, 1, 0, S2, S3, S0, 0);
+        alu_flags(ALU_CMP, sz, live, S3, S0, S2);
+    }
 }
 
 static void emit_cmpxchg8b(const Insn *in, int live) {
     int addr = addr_reg(in);
     if (in->sz == 8) {
-        if (addr == AD) {
-            ubfx(1, S4, AD, 0, 4);
-            cbz(0, 1, S4, 2);
-            svc(SVC_GP0);
-        } else {
+        {
             ubfx(1, S4, addr, 0, 4);
             cbz(0, 1, S4, 2);
             svc(SVC_GP0);
@@ -2470,18 +3116,20 @@ static void emit_cmpxchg8b(const Insn *in, int live) {
         mov_reg(1, S2, 3);
         mov_reg(1, S3, 1);
         E(0x4860FC00u | S0 << 16 | addr << 5 | S2); // caspal x16, x17, x22, x23, [addr]
-        logic_reg(1, 2, 0, S4, S0, 0);
-        logic_reg(1, 2, 0, S5, S1, 2);
-        logic_reg(1, 1, 0, S4, S4, S5);
-        clz(1, S5, S4);
-        lsr_imm(1, S5, S5, 6);
-        if (live & F_Z)
-            rmif(S5, 62, 4);
-        u32 *eq = tr_cc;
-        cbz(0, 1, S4, 0);
+        if (live & F_Z) {
+            logic_reg(1, 2, 0, S4, S0, 0);
+            logic_reg(1, 2, 0, S5, S1, 2);
+            logic_reg(1, 1, 0, S4, S4, S5);
+            if (!(live & (F_N | F_C | F_V))) {
+                logic_reg(1, 3, 0, XZR, S4, S4);
+            } else {
+                clz(1, S5, S4);
+                lsr_imm(1, S5, S5, 6);
+                rmif(S5, 62, 4);
+            }
+        }
         mov_reg(1, 0, S0);
         mov_reg(1, 2, S1);
-        *eq |= ((u32)(tr_cc - eq) & 0x7ffff) << 5;
         return;
     }
     mov_reg(0, S0, 0);
@@ -2490,16 +3138,28 @@ static void emit_cmpxchg8b(const Insn *in, int live) {
     mov_reg(0, S2, 3);
     logic_sh(1, 1, 0, S2, S2, 1, 0, 32);
     casal(8, S0, S2, addr);
-    logic_reg(1, 2, 0, S4, S0, S1);
-    clz(1, S5, S4);
-    lsr_imm(1, S5, S5, 6);
-    if (live & F_Z)
-        rmif(S5, 62, 4);
-    u32 *eq = tr_cc;
-    cbz(0, 1, S4, 0);
-    mov_reg(0, 0, S0);
-    lsr_imm(1, 2, S0, 32);
-    *eq |= ((u32)(tr_cc - eq) & 0x7ffff) << 5;
+    bool have_xor = (live & F_Z) || !tr_compat;
+    if (have_xor)
+        logic_reg(1, 2, 0, S4, S0, S1);
+    if (live & F_Z) {
+        if (!(live & (F_N | F_C | F_V))) {
+            logic_reg(1, 3, 0, XZR, S4, S4);
+        } else {
+            clz(1, S5, S4);
+            lsr_imm(1, S5, S5, 6);
+            rmif(S5, 62, 4);
+        }
+    }
+    if (tr_compat) {
+        mov_reg(0, 0, S0);
+        lsr_imm(1, 2, S0, 32);
+    } else {
+        u32 *eq = tr_cc;
+        cbz(0, 1, S4, 0);
+        mov_reg(0, 0, S0);
+        lsr_imm(1, 2, S0, 32);
+        *eq |= ((u32)(tr_cc - eq) & 0x7ffff) << 5;
+    }
 }
 
 static void emit_push(const Insn *in) {
@@ -3166,7 +3826,7 @@ void emit_int(const Insn *in, int live) {
             break;
         }
         case OP_STRING:
-            emit_string(in);
+            emit_string(in, live);
             break;
         case OP_XLAT:
             if ((in->addr32 && !tr_compat) || in->addr16 || in->seg) {

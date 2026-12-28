@@ -70,7 +70,7 @@ def main():
     if not lib.is_file():
         raise SystemExit("libEngine.a not found; run build.sh release first")
     runner = RUNNER
-    for old, new in (("st.cr4 = (1ULL << 5) |", "st.cr4 = (1ULL << 18) | (1ULL << 5) |"), ("st.xcr0 = 1;", "st.xcr0 = 7;")):
+    for old, new in ((".tzcnt_lzcnt = false,", ".tzcnt_lzcnt = true,"), ("st.cr4 = (1ULL << 5) |", "st.cr4 = (1ULL << 18) | (1ULL << 5) |"), ("st.xcr0 = 1;", "st.xcr0 = 7;")):
         if old not in runner:
             raise SystemExit("FAIL: the shared runner changed")
         runner = runner.replace(old, new)

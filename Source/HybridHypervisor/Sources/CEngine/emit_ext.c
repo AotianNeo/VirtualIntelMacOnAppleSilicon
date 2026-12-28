@@ -37,23 +37,7 @@ static const ZydisDecoder *active_decoder(void) {
 // Pure x86 instruction byte-length probe (1..15) via Zydis without mutating translator state.
 // Used by static TCG fallback lookahead to advance past unsupported VEX/EVEX/x87/etc. opcodes.
 int x86_ext_insn_len(const u8 *b, int avail, bool compat, bool *out_is_ud) {
-    if (out_is_ud)
-        *out_is_ud = false;
-    if (!b || avail <= 0)
-        return 0;
-    ensure_decoders();
-    ZydisDecodedInstruction zi;
-    const ZydisDecoder *dec = compat ? &dec32 : &dec64;
-    ZyanStatus st = ZydisDecoderDecodeInstruction(dec, (ZydisDecoderContext *)0,
-                                                  b, (ZyanUSize)avail, &zi);
-    if (!ZYAN_SUCCESS(st) || zi.length == 0 || zi.length > 15 || zi.length > (u8)avail)
-        return 0;
-    if (out_is_ud && (zi.mnemonic == ZYDIS_MNEMONIC_UD0 ||
-                      zi.mnemonic == ZYDIS_MNEMONIC_UD1 ||
-                      zi.mnemonic == ZYDIS_MNEMONIC_UD2)) {
-        *out_is_ud = true;
-    }
-    return (int)zi.length;
+    return x86_zydis_insn_len(b, avail, compat, out_is_ud);
 }
 
 static int zydis_gpr_idx(ZydisRegister r, u8 *sz, bool *high) {
@@ -824,6 +808,19 @@ static int ext_vec_src128(const Insn *in, int opi, int scratch_v) {
     Addr a = addr_prepare(in, 16);
     ext_vldst(4, true, scratch_v, a);
     return scratch_v;
+}
+
+// SHA-NI and legacy GFNI require a 16-byte aligned m128 source. Check
+// alignment before accessing guest memory, after the shared #UD/#NM guards.
+static int legacy_aligned_src128(const Insn *in) {
+    if (in->ext.op_type[1] == EXT_OP_VEC || tr_alignment_known(in, 4))
+        return ext_vec_src128(in, 1, V_MEM);
+    int ar = addr_reg(in);
+    ubfx(1, S1, ar, 0, 4);
+    cbz(0, 1, S1, 2);
+    svc(SVC_GP0);
+    ext_vldst(4, true, V_MEM, (Addr){.base = ar});
+    return V_MEM;
 }
 
 static int ext_gpr_src_raw(const Insn *in, int opi, int sz, int scratch_r) {
@@ -2494,25 +2491,19 @@ static void emit_vcmp_mask(int d, int n, int s, int pred, bool isd) {
             RRR(eq, T1, s, s);
             VANDQ(d, T0, T1);
             return;
-        case 8:
-            RRR(eq, T0, n, s);
-            RRR(eq, d, n, n);
-            RRR(eq, T1, s, s);
-            VANDQ(d, d, T1);
-            RR(0x6E205800u, d, d);
+        case 8: // EQ_UQ
+        case 12: // NEQ_OQ
+            // Ordered and unequal iff n>s or s>n. Consume both sources
+            // before writing d since either input may alias d.
+            RRR(gt, T0, n, s);
+            RRR(gt, d, s, n);
             VORRQ(d, d, T0);
+            if (p == 8)
+                RR(0x6E205800u, d, d);
             return;
         case 9: RRR(ge, d, n, s); RR(0x6E205800u, d, d); return;
         case 10: RRR(gt, d, n, s); RR(0x6E205800u, d, d); return;
         case 11: VEORQ(d, d, d); return;
-        case 12:
-            RRR(eq, T0, n, s);
-            RR(0x6E205800u, T0, T0);
-            RRR(eq, d, n, n);
-            RRR(eq, T1, s, s);
-            VANDQ(d, d, T1);
-            VANDQ(d, d, T0);
-            return;
         case 13: RRR(ge, d, n, s); return;
         case 14: RRR(gt, d, n, s); return;
         default:
@@ -2894,6 +2885,26 @@ bool ext_try_emit_pmovmskb_tzcnt(const Insn *prev, const Insn *in0, const Insn *
 
 // Executes one 128-bit lane operation: vd = op(vn, vm, vc, imm).
 // Uses only T0=27, T1=28, T2=29 as internal vector scratch so caller's V_S0(24), V_S1(25), V_S2(26), V_MEM(30) are untouched.
+// Single 128-bit lane bytewise GF(2^8) multiplicative inverse mod 0x11B (inv(0) = 0) via 4x 64-byte TBL4/TBX4
+// from EL0 read-only OFF_CONST_GF2P8_INV. Uses {V_S0(24), V_S1(25), V_S2(26), 27(27)} and S0.
+// Caller guarantees dst, src, idx_tmp are pairwise distinct and all outside 24..27.
+static void emit_gf2p8inv_lane(int dst, int src, int idx_tmp) {
+    _Static_assert(V_S0 == 24 && V_S1 == 25 && V_S2 == 26,
+                   "GFNI TBL4 requires v24..v27 to be consecutive");
+    movimm(S0, PRIV_VA + OFF_CONST_GF2P8_INV);
+    for (int chunk = 0; chunk < 4; chunk++) {
+        u32 off0 = (u32)(chunk * 4);       // scaled by 16 bytes (0, 64, 128, 192)
+        u32 off1 = (u32)(chunk * 4 + 2);   // scaled by 16 bytes (32, 96, 160, 224)
+        if (chunk > 0) {
+            E(0x4F02E400u | V_S0); // movi v24.16b, #64
+            RRR(0x6E208400u, idx_tmp, chunk == 1 ? src : idx_tmp, V_S0); // sub idx_tmp.16b, prev, #64
+        }
+        E(0xAD400000u | (off0 << 15) | ((u32)V_S1 << 10) | ((u32)S0 << 5) | (u32)V_S0); // ldp q24, q25, [S0, #off]
+        E(0xAD400000u | (off1 << 15) | ((u32)27 << 10) | ((u32)S0 << 5) | (u32)V_S2); // ldp q26, q27, [S0, #off+32]
+        RRR(chunk == 0 ? 0x4E006000u : 0x4E007000u, dst, V_S0, chunk == 0 ? src : idx_tmp); // tbl / tbx {v24..v27}
+    }
+}
+
 static void emit_lane128_op(ZydisMnemonic m, int d, int n, int s, int c, int imm, bool has_imm) {
     enum { T0 = 27, T1 = 28, T2 = 29 };
     switch (m) {
@@ -2925,15 +2936,8 @@ static void emit_lane128_op(ZydisMnemonic m, int d, int n, int s, int c, int imm
         case ZYDIS_MNEMONIC_VSQRTPS: RR(0x6EA1F800u, d, n); return;
         case ZYDIS_MNEMONIC_VSQRTPD: RR(0x6EE1F800u, d, n); return;
         case ZYDIS_MNEMONIC_VRSQRTPS:
-            RR(0x6EA1D800u, T0, n);
-            RRR(0x6E20DC00u, T1, T0, T0);
-            RRR(0x4EA0FC00u, T1, n, T1);
-            RRR(0x6E20DC00u, d, T0, T1);
-            return;
         case ZYDIS_MNEMONIC_VRCPPS:
-            RR(0x4EA1D800u, T0, n);
-            RRR(0x4E20FC00u, T1, n, T0);
-            RRR(0x6E20DC00u, d, T0, T1);
+            emit_recip(d, n, m == ZYDIS_MNEMONIC_VRSQRTPS, false);
             return;
 
         // Bitwise logical
@@ -3385,6 +3389,10 @@ static void emit_lane128_op(ZydisMnemonic m, int d, int n, int s, int c, int imm
             static const u32 packed[8] = {0x4E218800u, 0x4EA18800u, 0x4E219800u, 0x4EA19800u, 0, 0, 0x6E219800u, 0x6EA19800u};
             u32 rmode = (imm & 4) ? ((imm & 8) ? 7 : 6) : fixed[imm & 3];
             bool dbl = m == ZYDIS_MNEMONIC_VROUNDPD;
+            // Fixed-mode FRINT does not set IXC. Mirror SSE ROUNDPS/PD
+            // by using FRINTX for its flags before the actual round.
+            if (!(imm & 12))
+                RR(packed[6] | (dbl ? 1u << 22 : 0), T0, n);
             RR(packed[rmode] | (dbl ? 1u << 22 : 0), d, n);
             return;
         }
@@ -3462,7 +3470,7 @@ static void emit_lane128_op(ZydisMnemonic m, int d, int n, int s, int c, int imm
         case ZYDIS_MNEMONIC_VGF2P8MULB:
         case ZYDIS_MNEMONIC_VGF2P8AFFINEQB:
         case ZYDIS_MNEMONIC_VGF2P8AFFINEINVQB: {
-            // Helper uses v24..v27 (mul/affine scratch) and v28,v29,v31 (inv chain); leaves v30 (V_MEM) untouched.
+            // Helper uses v24..v27 (mul/affine scratch) and v29,v31 (inverse); leaves v30 (V_MEM) untouched.
             if (m == ZYDIS_MNEMONIC_VGF2P8MULB) {
                 RRR(0x0E20E000u, V_S0, n, s);          // pmull  V_S0.8h, n.8b, s.8b
                 RRR(0x4E20E000u, V_S1, n, s);          // pmull2 V_S1.8h, n.16b, s.16b
@@ -3480,29 +3488,9 @@ static void emit_lane128_op(ZydisMnemonic m, int d, int n, int s, int c, int imm
             }
             int src_a = n;
             if (m == ZYDIS_MNEMONIC_VGF2P8AFFINEINVQB) {
-                // Fermat addition chain in GF(2^8) mod 0x11B: inv(x) = x^254 (inv(0) = 0).
-                // Uses {24..27} mul temps + {28, 29, 31}; preserves s (even V_MEM=30) and d.
-                vmov128(31, n);
-                static const u8 chain[11][3] = {
-                    {28, 31, 31}, {29, 28, 31}, {31, 29, 29}, {31, 31, 31},
-                    {28, 31, 28}, {29, 31, 29}, {29, 29, 29}, {29, 29, 29},
-                    {29, 29, 29}, {29, 29, 29}, {31, 29, 28}
-                };
-                for (int step = 0; step < 11; step++) {
-                    int md = chain[step][0], ma = chain[step][1], mb = chain[step][2];
-                    RRR(0x0E20E000u, V_S0, ma, mb);
-                    RRR(0x4E20E000u, V_S1, ma, mb);
-                    RRR(0x4E001800u, V_S2, V_S0, V_S1);
-                    RRR(0x4E005800u, V_S0, V_S0, V_S1);
-                    E(0x4F00E400u | ((0x1Bu & 0xE0u) << 11) | ((0x1Bu & 0x1Fu) << 5) | (u32)T0);
-                    RRR(0x0E20E000u, V_S1, V_S0, T0);
-                    RRR(0x4E20E000u, V_S0, V_S0, T0);
-                    RRR(0x4E001800u, md, V_S1, V_S0);
-                    RRR(0x4E005800u, V_S0, V_S1, V_S0);
-                    RRR(0x6E209C00u, V_S0, V_S0, T0);
-                    RRR(0x6E201C00u, md, md, V_S2);
-                    RRR(0x6E201C00u, md, md, V_S0);
-                }
+                // The affine matrix can occupy v30, and the source can be
+                // loaded into v28. Keep both intact through all four lookups.
+                emit_gf2p8inv_lane(31, n, 29);
                 src_a = 31;
             }
             E(0x4F00E400u | ((1u & 0xE0u) << 11) | ((1u & 0x1Fu) << 5) | (u32)T0);
@@ -3792,7 +3780,6 @@ static bool ext_lane_is_zero_scratch(ZydisMnemonic m, bool has_imm) {
         case ZYDIS_MNEMONIC_VUNPCKHPS: case ZYDIS_MNEMONIC_VUNPCKHPD:
         case ZYDIS_MNEMONIC_VHADDPS: case ZYDIS_MNEMONIC_VHADDPD:
         case ZYDIS_MNEMONIC_VPHADDW: case ZYDIS_MNEMONIC_VPHADDD:
-        case ZYDIS_MNEMONIC_VROUNDPS: case ZYDIS_MNEMONIC_VROUNDPD:
         case ZYDIS_MNEMONIC_VMOVSLDUP: case ZYDIS_MNEMONIC_VMOVSHDUP: case ZYDIS_MNEMONIC_VMOVDDUP:
         case ZYDIS_MNEMONIC_VAESIMC:
             return true;
@@ -3811,11 +3798,19 @@ static bool ext_lane_is_zero_scratch(ZydisMnemonic m, bool has_imm) {
 // How many Tier-1 YMM8..15 cache slots (0..6, in pool order {v24,v25,v29,v31,v26,v30}) are
 // guaranteed untouched by `in`. Returns 6 (T0/T1 only), 5 (uses V_MEM=v30), 4 (uses V_S2=v26 & V_MEM=v30),
 // or 0 (may clobber v24/v25/v29/v31 or calls monitor SVC -> flush & drop).
+static bool ext_recip_uses_tables(ZydisMnemonic m) {
+    return (!tr_fpcr_merges_scalar || tr_recip_tables) &&
+           (m == ZYDIS_MNEMONIC_VRSQRTPS || m == ZYDIS_MNEMONIC_VRCPPS ||
+            m == ZYDIS_MNEMONIC_VRSQRTSS || m == ZYDIS_MNEMONIC_VRCPSS);
+}
+
 int ext_insn_ymm_slot_limit(const Insn *in) {
     if (in->op != OP_EXT)
         return 0;
     const ExtDecoded *ex = &in->ext;
     ZydisMnemonic mnem = (ZydisMnemonic)ex->mnem;
+    if (ext_recip_uses_tables(mnem))
+        return 0;
     int fma_ord = 0, fma_kind = 0;
     bool fma_sc = false, fma_dbl = false;
     if (is_fma_mnemonic(mnem, &fma_ord, &fma_kind, &fma_sc, &fma_dbl)) {
@@ -4007,6 +4002,8 @@ bool ext_insn_v26_free(const Insn *in) {
         return false;
     const ExtDecoded *ex = &in->ext;
     ZydisMnemonic mnem = (ZydisMnemonic)ex->mnem;
+    if (ext_recip_uses_tables(mnem))
+        return false;
     int fma_ord = 0, fma_kind = 0;
     bool fma_sc = false, fma_dbl = false;
     if (is_fma_mnemonic(mnem, &fma_ord, &fma_kind, &fma_sc, &fma_dbl))
@@ -4169,6 +4166,8 @@ bool ext_insn_s5_free(const Insn *in) {
     if (in->op != OP_EXT)
         return true;
     ZydisMnemonic mnem = (ZydisMnemonic)in->ext.mnem;
+    if (ext_recip_uses_tables(mnem))
+        return false;
     switch (mnem) {
         case ZYDIS_MNEMONIC_PDEP:
         case ZYDIS_MNEMONIC_PEXT:
@@ -4302,11 +4301,15 @@ bool ext_insn_uses_ad_scratch(const Insn *in) {
             // Masked memory operations call addr_reg even for an empty mask.
             // A plain [base] needs no address calculation.
             return in->riprel || in->no_base || !in->no_index || in->disp != 0;
+        case ZYDIS_MNEMONIC_SHA1NEXTE: case ZYDIS_MNEMONIC_SHA1MSG1:
+        case ZYDIS_MNEMONIC_SHA1MSG2: case ZYDIS_MNEMONIC_SHA1RNDS4:
+        case ZYDIS_MNEMONIC_SHA256MSG1: case ZYDIS_MNEMONIC_SHA256MSG2:
+        case ZYDIS_MNEMONIC_SHA256RNDS2:
         case ZYDIS_MNEMONIC_GF2P8MULB: case ZYDIS_MNEMONIC_GF2P8AFFINEQB:
         case ZYDIS_MNEMONIC_GF2P8AFFINEINVQB:
         case ZYDIS_MNEMONIC_VGF2P8MULB: case ZYDIS_MNEMONIC_VGF2P8AFFINEQB:
         case ZYDIS_MNEMONIC_VGF2P8AFFINEINVQB:
-            // GFNI memory paths call addr_reg(in) directly (clobbering AD).
+            // Alignment guards may call addr_reg(in) directly (clobbering AD).
             return in->memop;
         default:
             return false;
@@ -4704,7 +4707,9 @@ void emit_ext(const Insn *in, int live) {
         return;
     }
     if (!tr_avx_cap && ext_insn_requires_avx(in)) {
-        svc(SVC_UD);
+        // The translating view has AVX disabled. This is a known #UD even
+        // for a valid VEX opcode, so deliver it without retrying on TCG.
+        svc(SVC_UD2);
         return;
     }
     if (tr_is_fp_trap() && !ext_insn_is_pure_gpr(ex->mnem)) {
@@ -4913,6 +4918,36 @@ void emit_ext(const Insn *in, int live) {
         return;
     }
 
+    if ((mnem == ZYDIS_MNEMONIC_VRSQRTPS || mnem == ZYDIS_MNEMONIC_VRCPPS) && ext_recip_uses_tables(mnem)) {
+        // v24..v27 are table scratch. Fetch both halves before committing
+        // anything, including when the source aliases the destination.
+        bool wide = ex->op_bytes[0] == 32;
+        int d = ex->op_reg[0], src = ex->op_reg[1];
+        int lo = src, hi = 28;
+        if (ex->op_type[1] == EXT_OP_MEM) {
+            lo = V_MEM;
+            if (wide)
+                ext_load256_pair(in, lo, hi);
+            else
+                ext_vldst(4, true, lo, addr_prepare(in, 16));
+        } else if (wide) {
+            int vr = ymm_resident(src);
+            if (vr < 0)
+                ymm_load_hi(hi, src);
+            else
+                hi = vr;
+        }
+        bool rsqrt = mnem == ZYDIS_MNEMONIC_VRSQRTPS;
+        emit_recip(d, lo, rsqrt, false);
+        if (wide) {
+            emit_recip(28, hi, rsqrt, false);
+            ymm_store_hi(28, d);
+        } else {
+            ymm_zero_hi(d);
+        }
+        return;
+    }
+
     if (is_lanewise_vex(mnem)) {
         u8 vbytes = ex->op_bytes[0];
         int d = ex->op_reg[0];
@@ -4967,7 +5002,7 @@ void emit_ext(const Insn *in, int live) {
         if (mnem == ZYDIS_MNEMONIC_VGF2P8MULB ||
             mnem == ZYDIS_MNEMONIC_VGF2P8AFFINEQB ||
             mnem == ZYDIS_MNEMONIC_VGF2P8AFFINEINVQB) {
-            // GFNI helper uses {v24..v27} (plus {v28,v29,v31} for AFFINEINVQB); leaves v30 (V_MEM) untouched.
+            // GFNI helper uses {v24..v27} (plus {v29,v31} for AFFINEINVQB); leaves v30 (V_MEM) untouched.
             // Flush and drop cached YMM high slots so live values in {v24,v25,v26,v29,v31} are never clobbered.
             ext_ymm_cache_flush_and_drop();
             if (vbytes == 16) {
@@ -5013,7 +5048,7 @@ void emit_ext(const Insn *in, int live) {
             int d_home = ymm_resident(d);
             int out_h = d_home >= 0 ? d_home : 28;
             emit_lane128_op(mnem, out_h, n_hi, s_hi, 0, imm, has_imm);
-            // Store high half before low lane runs (VGF2P8AFFINEINVQB overwrites v28 in its Fermat chain).
+            // Store high half before low lane runs.
             if (d_home < 0)
                 ymm_store_hi(out_h, d);
             else
@@ -5239,18 +5274,7 @@ void emit_ext(const Insn *in, int live) {
         case ZYDIS_MNEMONIC_GF2P8AFFINEINVQB: {
             ext_ymm_cache_flush_and_drop();
             int vd = ex->op_reg[0];
-            int vs;
-            if (ex->op_type[1] == EXT_OP_VEC) {
-                vs = ex->op_reg[1];
-            } else {
-                // Intel SDM: legacy 128-bit GFNI memory operand requires 16-byte alignment (#GP(0) otherwise).
-                int ar = addr_reg(in);
-                E(0x92400C00u | ((u32)ar << 5) | (u32)S1); // and xS1, xar, #0xf (preserves NZCV)
-                cbz(0, 1, S1, 2); // aligned -> skip svc(SVC_GP0)
-                svc(SVC_GP0);
-                ext_vldst(4, true, V_MEM, (Addr){.base = ar, .imm = 0});
-                vs = V_MEM;
-            }
+            int vs = legacy_aligned_src128(in);
             ZydisMnemonic vm = mnem == ZYDIS_MNEMONIC_GF2P8MULB ? ZYDIS_MNEMONIC_VGF2P8MULB
                              : mnem == ZYDIS_MNEMONIC_GF2P8AFFINEQB ? ZYDIS_MNEMONIC_VGF2P8AFFINEQB
                              : ZYDIS_MNEMONIC_VGF2P8AFFINEINVQB;
@@ -5644,7 +5668,7 @@ void emit_ext(const Insn *in, int live) {
                 tr_sha1_rev_mask |= (u16)(1u << vd);
                 return;
             }
-            int vs = ext_vec_src128(in, 1, V_MEM);
+            int vs = legacy_aligned_src128(in);
             VDUPQ_32(V_S0, vd, 3);
             SHA1H(V_S0, V_S0);
             VEXTQ_8(V_S0, V_S0, V_S0, 4);
@@ -5663,7 +5687,7 @@ void emit_ext(const Insn *in, int live) {
                 tr_sha1_rev_mask |= (u16)(1u << vd);
                 return;
             }
-            int vs = ext_vec_src128(in, 1, V_MEM);
+            int vs = legacy_aligned_src128(in);
             VEXTQ_8(V_S0, vs, vd, 8);
             VEORQ(vd, vd, V_S0);
             return;
@@ -5678,7 +5702,7 @@ void emit_ext(const Insn *in, int live) {
                 tr_sha1_rev_mask |= (u16)(1u << vd);
                 return;
             }
-            int vs = ext_vec_src128(in, 1, V_MEM);
+            int vs = legacy_aligned_src128(in);
             vrev128_32(V_S0, vd);
             vrev128_32(V_S1, vs);
             SHA1SU1(V_S0, V_S1);
@@ -5710,7 +5734,7 @@ void emit_ext(const Insn *in, int live) {
                 tr_sha1_rev_mask |= (u16)(1u << vd);
                 return;
             }
-            int vs = ext_vec_src128(in, 1, V_MEM);
+            int vs = legacy_aligned_src128(in);
             vrev128_32(V_S0, vd);
             vrev128_32(V_S1, vs);
             movimm(S0, sha1_k[func]);
@@ -5728,13 +5752,13 @@ void emit_ext(const Insn *in, int live) {
         }
         case ZYDIS_MNEMONIC_SHA256MSG1: {
             int vd = ex->op_reg[0];
-            int vs = ext_vec_src128(in, 1, V_MEM);
+            int vs = legacy_aligned_src128(in);
             SHA256SU0(vd, vs);
             return;
         }
         case ZYDIS_MNEMONIC_SHA256MSG2: {
             int vd = ex->op_reg[0];
-            int vs = ext_vec_src128(in, 1, V_MEM);
+            int vs = legacy_aligned_src128(in);
             VEORQ(V_S0, V_S0, V_S0);
             VZIP2Q_64(V_S1, V_S0, vs);
             SHA256SU1(vd, V_S0, V_S1);
@@ -5767,7 +5791,7 @@ void emit_ext(const Insn *in, int live) {
                 return;
             }
             tr_sha256_cache_invalidate();
-            int vs = ext_vec_src128(in, 1, V_MEM);
+            int vs = legacy_aligned_src128(in);
             VREV64Q_32(V_S0, vs);
             VREV64Q_32(V_S1, vd);
             VZIP2Q_64(V_S2, V_S0, V_S1);
@@ -5838,6 +5862,18 @@ void emit_ext(const Insn *in, int live) {
         case ZYDIS_MNEMONIC_VMOVNTDQ: case ZYDIS_MNEMONIC_VMOVNTDQA:
         case ZYDIS_MNEMONIC_VMOVNTPS: case ZYDIS_MNEMONIC_VMOVNTPD:
         case ZYDIS_MNEMONIC_VLDDQU: {
+            if (in->memop && (mnem == ZYDIS_MNEMONIC_VMOVAPS || mnem == ZYDIS_MNEMONIC_VMOVAPD ||
+                              mnem == ZYDIS_MNEMONIC_VMOVDQA || mnem == ZYDIS_MNEMONIC_VMOVNTDQ ||
+                              mnem == ZYDIS_MNEMONIC_VMOVNTDQA || mnem == ZYDIS_MNEMONIC_VMOVNTPS ||
+                              mnem == ZYDIS_MNEMONIC_VMOVNTPD)) {
+                int bits = ex->op_bytes[0] == 32 ? 5 : 4;
+                if (!tr_alignment_known(in, bits)) {
+                    int ar = addr_reg(in);
+                    ubfx(1, S0, ar, 0, bits);
+                    cbz(0, 1, S0, 2);
+                    svc(SVC_GP0);
+                }
+            }
             if (ex->op_type[0] == EXT_OP_VEC) {
                 u8 vbytes = ex->op_bytes[0];
                 int d = ex->op_reg[0];
@@ -6083,26 +6119,22 @@ void emit_ext(const Insn *in, int live) {
             return;
         }
 
-        // Approximate reciprocal / reciprocal-sqrt. Not bit-exact; one Newton step.
         case ZYDIS_MNEMONIC_VRSQRTSS:
         case ZYDIS_MNEMONIC_VRCPSS: {
-            enum { T0 = 27, T1 = 28 };
             int d = ex->op_reg[0], n = ex->op_reg[1];
             int s = ex->op_type[2] == EXT_OP_VEC
                         ? ex->op_reg[2]
                         : (ext_vldst(2, true, V_MEM, addr_prepare(in, 4)), V_MEM);
-            if (mnem == ZYDIS_MNEMONIC_VRSQRTSS) {
-                RR(0x7EA1D800u, T0, s);          // frsqrte
-                RRR(0x1E200800u, T1, T0, T0);    // y*y
-                RRR(0x5EA0FC00u, T1, s, T1);     // frsqrts
-                RRR(0x1E200800u, T0, T0, T1);
-            } else {
-                RR(0x5EA1D800u, T0, s);          // frecpe
-                RRR(0x5E20FC00u, T1, s, T0);     // frecps
-                RRR(0x1E200800u, T0, T0, T1);
-            }
+            // Preserve the first operand's upper lanes and any aliased source.
+            // The upper lanes come from n below. In the hardware path
+            // write the estimate directly to the uncached temporary, so
+            // scalar_fp_result does not alias a live v24 YMM cache slot.
+            if (ext_recip_uses_tables(mnem))
+                emit_recip(28, s, mnem == ZYDIS_MNEMONIC_VRSQRTSS, true);
+            else
+                RR(mnem == ZYDIS_MNEMONIC_VRSQRTSS ? 0x7EA1D800u : 0x5EA1D800u, 28, s);
             vmov128(d, n);
-            ins_elem(d, 0, T0, 0, 4);
+            ins_elem(d, 0, 28, 0, 4);
             ymm_zero_hi(d);
             return;
         }

@@ -20,11 +20,29 @@ final class CMachine: EngineMachine {
         ops.cpuid(ops.opaque, leaf, subleaf, &out)
         return (out[0], out[1], out[2], out[3])
     }
+    func cpuidEx(leaf: UInt32, subleaf: UInt32, argsVA: UInt64,
+                 cr3: UInt64, cr0: UInt64, cr4: UInt64, efer: UInt64, xcr0: UInt64, cpl: UInt32)
+        -> (eax: UInt32, ebx: UInt32, ecx: UInt32, edx: UInt32) {
+        if let fn = ops.cpuid_ex {
+            var out: [UInt32] = [0, 0, 0, 0]
+            fn(ops.opaque, leaf, subleaf, argsVA, cr3, cr0, cr4, efer, xcr0, cpl, &out)
+            return (out[0], out[1], out[2], out[3])
+        }
+        return cpuid(leaf: leaf, subleaf: subleaf)
+    }
     func acknowledgeInterrupt() -> UInt8? {
         let v = ops.acknowledge_interrupt(ops.opaque)
         return v < 0 ? nil : UInt8(truncatingIfNeeded: v)
     }
     func hasInterruptWaiting() -> Bool { ops.has_interrupt_waiting(ops.opaque) }
+    func pollAndAckInterrupt(canAck: Bool) -> (vector: UInt8?, stillWaiting: Bool)? {
+        if let fn = ops.poll_and_ack_interrupt {
+            var waiting = false
+            let v = fn(ops.opaque, canAck, &waiting)
+            return (v < 0 ? nil : UInt8(truncatingIfNeeded: v), waiting)
+        }
+        return nil
+    }
     func waitForInterrupt(deadlineNanos: UInt64) -> Bool { ops.wait_for_interrupt(ops.opaque, deadlineNanos) }
     func apicEOI(vector: UInt8) { ops.apic_eoi(ops.opaque, vector) }
     func apicICR(_ icr: UInt64) { ops.apic_icr(ops.opaque, icr) }
@@ -195,8 +213,29 @@ public func engine_mark_device(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt6
 @_cdecl("engine_note_write")
 public func engine_note_write(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64) { handle(h).engine.noteWrite(gpa: gpa, bytes: bytes) }
 
+@_cdecl("engine_note_write_tracked")
+public func engine_note_write_tracked(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64) -> Bool {
+    handle(h).engine.noteWrite(gpa: gpa, bytes: bytes)
+}
+
 @_cdecl("engine_set_irq_line")
 public func engine_set_irq_line(_ h: OpaquePointer, _ level: Bool) { engine_ctx_set_irq_line(handle(h).engine.ctx, level) }
+
+@_cdecl("engine_get_tpr")
+public func engine_get_tpr(_ h: OpaquePointer) -> UInt32 { engine_ctx_get_tpr(handle(h).engine.ctx) }
+
+@_cdecl("engine_set_irr_prio")
+public func engine_set_irr_prio(_ h: OpaquePointer, _ prio: UInt32) { engine_ctx_set_irr_prio(handle(h).engine.ctx, prio) }
+
+@_cdecl("engine_set_hpet")
+public func engine_set_hpet(_ h: OpaquePointer, _ enabled: Bool, _ baseNs: UInt64) {
+    engine_ctx_set_hpet(handle(h).engine.firstContext, enabled, baseNs)
+}
+
+@_cdecl("engine_set_pm_tmr")
+public func engine_set_pm_tmr(_ h: OpaquePointer, _ enabled: Bool, _ baseNs: UInt64, _ floorTick: UInt64) {
+    engine_ctx_set_pm_tmr(handle(h).engine.firstContext, enabled, baseNs, floorTick)
+}
 
 @_cdecl("engine_apic_shared_ptrs")
 public func engine_apic_shared_ptrs(
@@ -212,16 +251,22 @@ public func engine_apic_shared_ptrs(
 @_cdecl("engine_apic_eoi_ptrs")
 public func engine_apic_eoi_ptrs(
     _ h: OpaquePointer,
-    _ isrOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
-    _ tmrOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
-    _ vapicOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
-    _ eoiPendingOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>
+    _ isr: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>?,
+    _ tmr: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>?,
+    _ vapic: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>?,
+    _ pending: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>?
 ) {
-    let raw = UnsafeMutableRawPointer(handle(h).engine.ctx)
-    isrOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_isr)!).assumingMemoryBound(to: UInt32.self)
-    tmrOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_tmr)!).assumingMemoryBound(to: UInt32.self)
-    vapicOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_apic_vapic)!).assumingMemoryBound(to: UInt32.self)
-    eoiPendingOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_eoi_pending)!).assumingMemoryBound(to: UInt32.self)
+    engine_ctx_apic_eoi_ptrs(handle(h).engine.ctx, isr, tmr, vapic, pending)
+}
+
+@_cdecl("engine_apic_sync_from_host")
+public func engine_apic_sync_from_host(_ h: OpaquePointer, _ state: UnsafePointer<EngineApicState>) {
+    handle(h).engine.apicSyncFromHost(state.pointee)
+}
+
+@_cdecl("engine_apic_sync_to_host")
+public func engine_apic_sync_to_host(_ h: OpaquePointer, _ state: UnsafeMutablePointer<EngineApicState>) {
+    state.pointee = handle(h).engine.apicSyncToHost()
 }
 
 @_cdecl("engine_apic_fast_ipi_ptrs")
@@ -327,8 +372,9 @@ public func engine_set_tsc(_ h: OpaquePointer, _ nsOffset: UInt64, _ tscOffset: 
 
 @_cdecl("engine_tally_start")
 public func engine_tally_start(_ h: OpaquePointer, _ path: UnsafePointer<CChar>) {
-    let tally = Tally(engine: handle(h).engine, path: String(cString: path))
-    handle(h).engine.tally = tally
+    let engine = handle(h).engine
+    let tally = Tally(engine: engine, path: String(cString: path))
+    engine.enableTally(tally)
     tally.startWriting()
 }
 
@@ -404,6 +450,9 @@ public func engine_request_boundary(_ h: OpaquePointer) { handle(h).engine.reque
 @_cdecl("engine_request_boundary_local")
 public func engine_request_boundary_local(_ h: OpaquePointer) { handle(h).engine.requestBoundaryLocal() }
 
+@_cdecl("engine_set_stop")
+public func engine_set_stop(_ h: OpaquePointer) { engine_ctx_set_stop(handle(h).engine.ctx) }
+
 @_cdecl("engine_kick")
 public func engine_kick(_ h: OpaquePointer) { handle(h).engine.interruptRequested() }
 
@@ -475,6 +524,13 @@ public func engine_try_post_vector(
     return res.handled
 }
 
+@_cdecl("engine_try_post_vector_ex")
+public func engine_try_post_vector_ex(_ h: OpaquePointer, _ vector: UInt8, _ level: Bool, _ autoEOI: Bool, _ deliveredOut: UnsafeMutablePointer<Bool>?) -> Bool {
+    let res = handle(h).engine.tryPostVector(vector, level: level, autoEOI: autoEOI)
+    deliveredOut?.pointee = res.delivered
+    return res.handled
+}
+
 extension Engine {
     /// The x86 CPU state at a boundary, in QEMU's terms.
     public func state() -> EngineX86State {
@@ -512,6 +568,11 @@ extension Engine {
         readXMM(into: &s)
         s.xcr0 = c.pointee.xcr0
         s.ymm_hi = c.pointee.ymm_hi
+        // EL1 spills YMM0..7 only while they are resident. v16..v23 can
+        // hold scratch values when the guest's AVX state is inactive.
+        if c.pointee.avx_active != 0 && (s.cr4 & (1 << 18)) != 0 && (s.xcr0 & 6) == 6 {
+            readPinnedYMM(into: &s)
+        }
         s.mm = c.pointee.mm
         s.fp_exp = c.pointee.fp_exp
         s.fp_top = c.pointee.fp_top
@@ -548,6 +609,7 @@ extension Engine {
         s.sysenter_cs = c.pointee.sysenter_cs
         s.sysenter_esp = c.pointee.sysenter_esp
         s.sysenter_eip = c.pointee.sysenter_eip
+        s.tsc_aux = c.pointee.tsc_aux
         s.dr = c.pointee.dr
         s.pending_irq = c.pointee.fallback_irq
         return s
@@ -592,11 +654,17 @@ extension Engine {
         c.pointee.hybrid_apic_page = s.hybrid_apic_page
         c.pointee.apic_icr_lo = s.hybrid_icr_lo
         c.pointee.apic_icr_hi = s.hybrid_icr_hi
-        c.pointee.apic_tpr = s.hybrid_tpr
+        c.pointee.apic_tpr = options.hybrid && c.pointee.apic_enabled == 0 ? s.hybrid_tpr : s.apic_tpr
         c.pointee.resume_mxcsr = s.mxcsr
         writeXMM(from: s)
         c.pointee.xcr0 = s.xcr0
         c.pointee.ymm_hi = s.ymm_hi
+        if (s.cr4 & (1 << 18)) != 0 && (s.xcr0 & 6) == 6 {
+            writePinnedYMM(from: s)
+        }
+        // The incoming 80-bit state supersedes every live double shadow.
+        c.pointee.fp_d_valid = 0
+        c.pointee.x87_fast = 0
         c.pointee.mm = s.mm
         c.pointee.compat = s.compat
         c.pointee.seg_bad = s.seg_bad
@@ -615,6 +683,8 @@ extension Engine {
         c.pointee.fds = s.fds
         c.pointee.fip = s.fip
         c.pointee.fdp = s.fdp
+        c.pointee.irq_shadow_rip = s.irq_shadow != 0 ? s.rip : ~0
+        c.pointee.tsc_aux = s.tsc_aux
         c.pointee.dr = s.dr
         c.pointee.fallback_irq = s.pending_irq
         c.pointee.req_r.0 = s.rip

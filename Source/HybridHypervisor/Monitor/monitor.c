@@ -12,6 +12,7 @@
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
+typedef int32_t i32;
 typedef uint64_t u64;
 typedef int64_t i64;
 
@@ -38,13 +39,51 @@ static inline void sysreg_isb(void) { __asm__ volatile("isb"); }
 
 void *memset(void *d, int v, unsigned long n) {
     u8 *p = d;
+    u8 b = (u8)v;
+    if (n >= 16 && !((u64)p & 7)) {
+        u64 w = (u64)b * 0x0101010101010101ULL;
+        u64 *p64 = (u64 *)p;
+        while (n >= 32) {
+            p64[0] = w;
+            p64[1] = w;
+            p64[2] = w;
+            p64[3] = w;
+            p64 += 4;
+            n -= 32;
+        }
+        while (n >= 8) {
+            *p64++ = w;
+            n -= 8;
+        }
+        p = (u8 *)p64;
+    }
     while (n--)
-        *p++ = (u8)v;
+        *p++ = b;
     return d;
 }
 void *memcpy(void *d, const void *s, unsigned long n) {
     u8 *p = d;
     const u8 *q = s;
+    if (n >= 16 && !(((u64)p | (u64)q) & 7)) {
+        u64 *p64 = (u64 *)p;
+        const u64 *q64 = (const u64 *)q;
+        while (n >= 32) {
+            u64 v0 = q64[0], v1 = q64[1], v2 = q64[2], v3 = q64[3];
+            p64[0] = v0;
+            p64[1] = v1;
+            p64[2] = v2;
+            p64[3] = v3;
+            p64 += 4;
+            q64 += 4;
+            n -= 32;
+        }
+        while (n >= 8) {
+            *p64++ = *q64++;
+            n -= 8;
+        }
+        p = (u8 *)p64;
+        q = (const u8 *)q64;
+    }
     while (n--)
         *p++ = *q++;
     return d;
@@ -83,6 +122,7 @@ typedef struct {
     u32 lock_depth, rs_epoch;
     u64 smc_held; // frame + 1: this vCPU's one-off store to a code frame hasn't run yet, so nobody may protect that frame again
     u64 shadow_step_rip;
+    bool hw_bp_ok, hw_bp_active;
     bool shadow_stepping; // stepping an x86 instruction in the interrupt shadow, not just its first ARM word
     bool tracked_new; // a fill just started protecting a guest table, so what it read of that table may predate the protection
     u32 pin[3]; // view index + 1 of the current address space, by CPL 0 or 3, then the CPL 0 one before: a kernel with its own page tables crosses between two at every syscall. Eviction leaves these alone, so none of those crossings needs the lock
@@ -133,7 +173,7 @@ typedef struct {
     u32 pool_slab[POOL_SLAB_CAP];
     u32 rmap_slab_cnt;
     u32 rmap_slab[RMAP_SLAB_CAP];
-    u8 fx_area[512] __attribute__((aligned(16))); // the x87 save formats, one at a time
+    u8 fx_area[832] __attribute__((aligned(16))); // the x87 save formats, one at a time
     // Per-vCPU 16-slot CPUID cache, invalidated on any non-HC_CPUID hostcall or CR4/XCR0/LMA change.
     struct {
         u64 stamp;
@@ -141,7 +181,7 @@ typedef struct {
     } cpuid_seen[16];
     u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0, cpuid_lma;
     u32 tsc_aux;
-    bool tsc_aux_valid;
+    bool tsc_aux_valid, tsc_aux_host;
     u8 xgetbv1_state; // 0=unknown, 1=absent (#GP(0)), 2=supported (CPUID.(0DH,1):EAX[2])
     u64 rng_state;
     // Per-vCPU SYSENTER/SYSEXIT & 64-bit SYSCALL/SYSRET translation micro-caches, invalidated by ring_tx_epoch / rs_epoch / SVC_DEAD.
@@ -150,14 +190,16 @@ typedef struct {
     u64 sysenter_eip, sysenter_arm, sysenter_tx_epoch;
     u32 sysenter_view, sysenter_pad;
     u64 sysexit_rip, sysexit_arm, sysexit_tx_epoch;
-    u32 sysexit_view, sysexit_pad;
+    u32 sysexit_view, sysenter_rgen, sysexit_rgen;
     struct {
         u64 rip, arm, tx_epoch;
-        u32 view, pad;
+        u32 view, lstar_rgen;
     } syscall_cache[4], sysret_cache[8];
     // Backup of 64-bit XMM8..15 while WOW64 compat borrows d8..d15 for resident x87.
     u64 wow64_xmm8_15[8][2] __attribute__((aligned(16)));
     bool wow64_xmm_saved;
+    bool deopt_synced;
+    u64 deopt_synced_elr;
     // Directory entries this vCPU cleared in its own address space from a 32-bit kernel (6984c9f9).
     u64 retain_cr3, retain_slot[4], retain_val[4];
     u32 retain_n;
@@ -515,11 +557,14 @@ static inline void mon_lock(void) {
     me->lock_from = now;
     me->lock_site = 0;
 }
+static void inv_batch_flush(void);
 static inline void mon_unlock(void) {
     if (smp && me->lock_depth && !--me->lock_depth) {
         u32 site = me->lock_site;
         u64 held = RSR(cntvct_el0) - me->lock_from;
         u32 next_seq = __atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED) + 1u;
+        if (c->inv_count)
+            inv_batch_flush();
         __atomic_store_n(&mon_lock_word, next_seq, __ATOMIC_RELEASE);
         me->mon_hold_accum[site] += held;
         if (!(++me->mon_stat_ticks & 63))
@@ -555,6 +600,8 @@ static inline void mon_unlock_all(void) {
     if (me->lock_depth) {
         me->lock_depth = 0;
         u32 next_seq = __atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED) + 1u;
+        if (c->inv_count)
+            inv_batch_flush();
         __atomic_store_n(&mon_lock_word, next_seq, __ATOMIC_RELEASE);
         mon_flush_stats();
     }
@@ -583,6 +630,7 @@ static inline void hostcall(u64 code) {
 #define IPA_TO_VA(ipa) (PRIV_VA + ((ipa) - PRIV_IPA))
 #define VA_TO_IPA(va) (PRIV_IPA + ((va) - PRIV_VA))
 #define SPSR_NZCV_C (1ULL << 29)
+#define SPSR_I (1ULL << 7)
 #define SPSR_SS (1ULL << 21)
 
 #define PTE_BLOCK 1ULL
@@ -630,7 +678,7 @@ static inline bool is_block_desc(u64 e) { return (e & 3ULL) == PTE_BLOCK; }
 typedef struct {
     u64 cr3; // masked: table address
     u32 cpl, valid; // cpl: 4 added in compatibility mode, whose code at any rip decodes differently
-    u32 sees_shared, pad_shared; // sees_shared: its lookup table may hold blocks of a shared domain
+    u32 sees_shared, rs_gen; // sees_shared: its lookup table may hold blocks of a shared domain
     u64 root0, root1; // VA of shadow roots
     u64 ttbr0, ttbr1;
     u64 hash_va;
@@ -653,6 +701,7 @@ typedef struct {
     u32 level; // 3 root .. 0 leaf table
     u32 next_mirror; // pool index + 1: next shadow table mirroring the same guest frame
     u32 writes; // guest writes since the last walk through this table
+    u32 xmark_count; // number of live PTE_X_MARK entries in this leaf table
     u64 *parent; // the shadow entry pointing here; null for roots
 } ShadowDesc;
 
@@ -691,7 +740,16 @@ static inline u32 pool_index(const void *p) { return (u32)(((u64)p - POOL_VA) >>
 // ram_size is the top of RAM: below it there can be holes, which belong to devices.
 // Direct-mapped PCI BARs (e.g. VRAM/FIFO) may sit above ram_size on <=3 GB VMs or 64-bit BARs, up to PRIV_IPA (60 GB < 64 GB page_info).
 static inline bool is_ram(u64 gpa) { return gpa < c->ram_size && (page_info[gpa >> 12] & PI_RAM); }
-static inline bool is_direct(u64 gpa) { return gpa < PRIV_IPA && (page_info[gpa >> 12] & PI_DIRECT); }
+static inline bool is_direct(u64 gpa) {
+    if (gpa < PRIV_IPA)
+        return (page_info[gpa >> 12] & PI_DIRECT) != 0;
+    for (u32 i = 0; i < 4; i++) {
+        u64 end = __atomic_load_n(&c0->high_direct_end[i], __ATOMIC_ACQUIRE);
+        if (end && gpa >= c0->high_direct_base[i] && gpa < end)
+            return true;
+    }
+    return false;
+}
 
 
 #define POOL_MARGIN 16u
@@ -821,6 +879,7 @@ static u32 pool_alloc(u32 view, u32 level, u64 guest_table, u64 va_base) {
     d->level = level;
     d->next_mirror = 0;
     d->writes = 0;
+    d->xmark_count = 0;
     d->parent = 0;
     if (guest_table != ~0ULL && guest_table < c->ram_size) {
         u32 fr = (u32)(guest_table >> 12);
@@ -883,7 +942,7 @@ typedef struct {
 
 static inline bool canonical(u64 va) { return (u64)((i64)(va << 16) >> 16) == va; }
 
-// Permission logic mirrors the SDM for CR0.WP=1 (enforced at CR0 writes) without SMAP (not advertised, stopped at CR4 writes).
+// Supervisor writes honor CR0.WP. SMAP is not advertised and stops at CR4 writes.
 // access: bit 1 write, bit 2 user, bit 4 fetch.
 static void track_root(View *v, u64 va, const Walk *w);
 // walk_any_tables: the tables may be a dead process's, freed and poisoned: a slot pointing outside RAM just ends the walk
@@ -1519,12 +1578,23 @@ static bool rep_page_site(u64 pc, bool *movs) {
     return false;
 }
 
+static inline bool in_x87_stub(u64 pc) {
+    u64 s = stubs_of(pc);
+    return pc >= s + STUB_OFF_X87_START && pc < s + STUB_OFF_X87_END;
+}
+
 static u64 rip_of_pc(u64 pc, bool *exact, bool *found) {
     if (in_rep_stub(pc)) { // inside a rep instruction, called from its block; the loop heads are boundaries
         bool e;
         u64 s = stubs_of(pc), rip = rip_of_pc(c->x[R_LR] - 4, &e, found);
         *exact = pc == s + STUB_OFF_REP_MOVS_HEAD || pc == s + STUB_OFF_REP_STOS_HEAD ||
                  pc == s + STUB_OFF_REP_PAGE_MOVS_HEAD || pc == s + STUB_OFF_REP_PAGE_STOS_HEAD;
+        return rip;
+    }
+    if (in_x87_stub(pc)) { // inside an EL0 x87 stub called via bl from its block
+        bool e;
+        u64 rip = rip_of_pc(c->x[R_LR] - 4, &e, found);
+        *exact = false;
         return rip;
     }
     BlockEntry *b = find_block(pc);
@@ -1543,7 +1613,7 @@ static u64 rip_of_pc(u64 pc, bool *exact, bool *found) {
             break;
     }
     *exact = m[best].arm_word == word;
-    return b->rip + m[best].rip_off;
+    return b->rip + (int16_t)m[best].rip_off;
 }
 
 static u64 rip_here(u64 pc) {
@@ -1801,6 +1871,148 @@ static void mon_x87_prepare_enter(void) {
 
 // A stop this instruction can come back from, in hybrid mode. The state is precise at every rip passed to stop: nothing guest-visible changes
 // before an instruction's last access. Stops with no rip are about the engine's own limits, and stay final.
+// Chimera Tier-2 uses BlockEntry.pad for the source ring slot; deferred
+// flag and MMX records apply only to native Tier-1 blocks.
+u64 mon_read_d28(void);
+static inline u64 deopt_read_reg(u8 r, u64 saved_pf, u64 saved_af) {
+    if (r == FDEOPT_REG_PF)
+        return saved_pf;
+    if (r == FDEOPT_REG_AF)
+        return saved_af;
+    return c->x[r & 15u];
+}
+
+static void rflags_sync_deferred(void) {
+    if (me->deopt_synced && me->deopt_synced_elr == c->elr)
+        return;
+    BlockEntry *b = find_block(c->elr);
+    if ((u64)b >= PRIV_VA + OFF_BLOCKS_T2 && (u64)b < PRIV_VA + OFF_META_T2)
+        return;
+    if (!b || !(b->pad & 0xFFu))
+        return;
+    u32 word = (u32)((c->elr - (PRIV_VA + OFF_CC)) >> 2) - b->arm_off;
+    u32 cnt = b->pad & 0xFFu;
+    FlagDeopt *d = (FlagDeopt *)PRIV(OFF_FLAG_DEOPT) + (b->pad >> 8);
+    u64 saved_pf = c->x[R_PF], saved_af = c->x[R_AF];
+    bool matched = false;
+    for (u32 j = 0; j < cnt; j++) {
+        if (word >= d[j].arm_lo && word < d[j].arm_hi) {
+            matched = true;
+            if (d[j].op == FDEOPT_MMX_SPILL) {
+                c->fp_d_valid &= ~(1ULL << (d[j].dst & 7u));
+                c->mm[d[j].dst & 7u] = mon_read_d28();
+                c->fp_exp[d[j].dst & 7u] = 0xFFFFu;
+                continue;
+            }
+            if (d[j].op == FDEOPT_CONST_EQ) {
+                c->spsr = (c->spsr & ~(0xFULL << 28)) | (1ULL << 30) | SPSR_NZCV_C;
+                c->x[R_PF] = 0;
+                c->x[R_AF] = 0;
+                continue;
+            }
+            if (d[j].op == FDEOPT_IMUL_NO_OVF) {
+                c->spsr = (c->spsr & ~(SPSR_NZCV_C | (1ULL << 28))) | SPSR_NZCV_C;
+                continue;
+            }
+            if (d[j].op == FDEOPT_IMUL) {
+                u64 sv = deopt_read_reg(d[j].src, saved_pf, saved_af);
+                bool ovf;
+                if (d[j].sz == 8) {
+                    __int128 prod = (__int128)(i64)sv * (__int128)(i64)d[j].imm;
+                    ovf = (prod != (__int128)(i64)prod);
+                } else {
+                    i64 prod = (i64)(i32)sv * (i64)d[j].imm;
+                    ovf = (prod != (i64)(i32)prod);
+                }
+                c->spsr = (c->spsr & ~(SPSR_NZCV_C | (1ULL << 28))) | (ovf ? (1ULL << 28) : SPSR_NZCV_C);
+                continue;
+            }
+            if (d[j].op == FDEOPT_ROL || d[j].op == FDEOPT_ROR) {
+                bool w64 = (d[j].sz == 8);
+                u64 mask = w64 ? ~0ULL : 0xFFFFFFFFULL;
+                int sbit = w64 ? 63 : 31;
+                u64 nd = deopt_read_reg(d[j].dst, saved_pf, saved_af) & mask;
+                int n = (int)((u32)d[j].imm & (u32)sbit);
+                if (n == 0)
+                    continue;
+                u64 cf = (d[j].op == FDEOPT_ROL) ? (nd & 1ULL) : ((nd >> sbit) & 1ULL);
+                u64 spsr_clr = SPSR_NZCV_C, spsr_set = !cf ? SPSR_NZCV_C : 0ULL;
+                if (n == 1) {
+                    u64 of = (d[j].op == FDEOPT_ROL) ? (((nd >> sbit) ^ cf) & 1ULL)
+                                                     : (((nd >> sbit) ^ (nd >> (sbit - 1))) & 1ULL);
+                    spsr_clr |= (1ULL << 28);
+                    spsr_set |= (of << 28);
+                }
+                c->spsr = (c->spsr & ~spsr_clr) | spsr_set;
+                continue;
+            }
+            bool w64 = (d[j].sz == 8);
+            u64 mask = w64 ? ~0ULL : 0xFFFFFFFFULL;
+            int sbit = w64 ? 63 : 31;
+            u64 nd = ((d[j].flags & FDEOPT_F_MEMVAL) ? saved_pf : deopt_read_reg(d[j].dst, saved_pf, saved_af)) & mask;
+            u64 s = (d[j].flags & FDEOPT_F_IMM) ? ((u64)(i64)d[j].imm & mask) : (deopt_read_reg(d[j].src, saved_pf, saved_af) & mask);
+            if (d[j].op == FDEOPT_LOGIC && (d[j].flags & FDEOPT_F_CMP))
+                nd = (nd & s) & mask;
+            u64 cf = 0, of = 0, af = 0;
+            if (d[j].op == FDEOPT_ADD) {
+                u64 od = (nd - s) & mask;
+                cf = (nd < od) ? 1ULL : 0ULL;
+                of = ((~(od ^ s) & (od ^ nd)) >> sbit) & 1ULL;
+                af = ((od ^ s ^ nd) >> 4) & 1ULL;
+            } else if (d[j].op == FDEOPT_SUB) {
+                u64 od = (d[j].flags & FDEOPT_F_CMP) ? nd : ((nd + s) & mask);
+                if (d[j].flags & FDEOPT_F_CMP)
+                    nd = (od - s) & mask;
+                cf = (od < s) ? 1ULL : 0ULL;
+                of = (((od ^ s) & (od ^ nd)) >> sbit) & 1ULL;
+                af = ((od ^ s ^ nd) >> 4) & 1ULL;
+            } else if (d[j].op == FDEOPT_INC) {
+                u64 od = (nd - 1ULL) & mask;
+                cf = (d[j].flags & FDEOPT_F_CF0) ? 0ULL : (!(c->spsr & SPSR_NZCV_C) ? 1ULL : 0ULL);
+                of = ((~(od ^ 1ULL) & (od ^ nd)) >> sbit) & 1ULL;
+                af = ((od ^ 1ULL ^ nd) >> 4) & 1ULL;
+            } else if (d[j].op == FDEOPT_DEC) {
+                u64 od = (nd + 1ULL) & mask;
+                cf = (d[j].flags & FDEOPT_F_CF0) ? 0ULL : (!(c->spsr & SPSR_NZCV_C) ? 1ULL : 0ULL);
+                of = (((od ^ 1ULL) & (od ^ nd)) >> sbit) & 1ULL;
+                af = ((od ^ 1ULL ^ nd) >> 4) & 1ULL;
+            } else if (d[j].op == FDEOPT_SHL || d[j].op == FDEOPT_SHR || d[j].op == FDEOPT_SAR ||
+                       d[j].op == FDEOPT_SHL_CL || d[j].op == FDEOPT_SHR_CL || d[j].op == FDEOPT_SAR_CL) {
+                int bits = w64 ? 64 : 32;
+                bool is_cl = (d[j].op >= FDEOPT_SHL_CL && d[j].op <= FDEOPT_SAR_CL);
+                int n = is_cl ? (int)(deopt_read_reg(d[j].src, saved_pf, saved_af) & (u64)(bits - 1))
+                              : (int)((u32)d[j].imm & (u32)(bits - 1));
+                if (n == 0)
+                    continue;
+                u64 ov = ((d[j].flags & FDEOPT_F_OLD_PF) ? saved_pf : deopt_read_reg(d[j].src, saved_pf, saved_af)) & mask;
+                if (d[j].op == FDEOPT_SHL || d[j].op == FDEOPT_SHL_CL) {
+                    nd = (ov << n) & mask;
+                    cf = (ov >> (bits - n)) & 1ULL;
+                    of = (is_cl || n == 1) ? (((nd >> sbit) ^ cf) & 1ULL) : 0ULL;
+                } else if (d[j].op == FDEOPT_SHR || d[j].op == FDEOPT_SHR_CL) {
+                    nd = ov >> n;
+                    cf = (ov >> (n - 1)) & 1ULL;
+                    of = (is_cl || n == 1) ? ((ov >> sbit) & 1ULL) : 0ULL;
+                } else {
+                    nd = (w64 ? (u64)((i64)ov >> n) : (u64)(u32)((i32)(u32)ov >> n)) & mask;
+                    cf = (ov >> (n - 1)) & 1ULL;
+                    of = 0ULL;
+                }
+            }
+            u64 zf = (nd == 0) ? 1ULL : 0ULL;
+            u64 sf = (nd >> sbit) & 1ULL;
+            c->spsr = (c->spsr & ~(0xFULL << 28)) |
+                      (sf << 31) | (zf << 30) | (!cf ? SPSR_NZCV_C : 0ULL) | (of << 28);
+            c->x[R_PF] = nd & 0xFFULL;
+            c->x[R_AF] = (nd & 0xFFULL) ^ (af ? 0x10ULL : 0ULL);
+        }
+    }
+    if (matched) {
+        me->deopt_synced = true;
+        me->deopt_synced_elr = c->elr;
+    }
+}
+
 static void x87_flush_fast_cache(void);
 static void x87_fast_sync(void);
 static void irq_deliver_now(u64 rip, u32 apic_vector);
@@ -1814,6 +2026,7 @@ static void hv_stimer_snapshot_handoff(void);
 static void hv_stimer_clear_handoff(void);
 static void hv_stimer_commit_staged_after_boundary(void);
 _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d) {
+    rflags_sync_deferred();
     t2_sync_on_trap();
     fex_unspill_state();
     if (reason == STOP_MONITOR_FAULT)
@@ -1860,6 +2073,7 @@ void mon_bug(void) {
 static inline u32 parity_even(u64 v) { return !(__builtin_popcountll(v & 0xff) & 1); }
 
 static u64 rflags_get(void) {
+    rflags_sync_deferred();
     u64 nz = c->spsr, r = c->rflags_sys;
     if (!(nz & SPSR_NZCV_C))
         r |= RF_CF;
@@ -1955,13 +2169,32 @@ static void view_rs_prepare(u32 idx) {
     sent[1] = 0;
 }
 
+
+// Each cache belongs to one view. Switches drop the local tags. Invalidated
+// ancestors clear all matching vCPUs before the synchronous HC_VIEW_FORGET.
+static inline void clear_shared_slots(EngineCtx *ctx) {
+    __atomic_store_n(&ctx->shared_slot_active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx->shared_pt_epoch, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx->kern_pml4_active, 0, __ATOMIC_RELEASE);
+}
+
+static void view_shared_slots_clear(u32 view) {
+    for (u32 i = 0; i < c0->vcpu_count; i++) {
+        EngineCtx *ctx = (EngineCtx *)PRIV(OFF_CTX + (u64)i * CTX_SLOT);
+        if (__atomic_load_n(&ctx->view, __ATOMIC_ACQUIRE) == view)
+            clear_shared_slots(ctx);
+    }
+}
+
 static void view_build(u32 idx, u64 key, u32 cpl) {
     View *v = &views[idx];
     __atomic_store_n(&fex_view_gen[idx], __atomic_add_fetch(&fex_gen_seq, 1, __ATOMIC_ACQ_REL), __ATOMIC_RELEASE);
     pic_bump_view_epoch_el1(idx);
+    __atomic_add_fetch(&v->rs_gen, 1u, __ATOMIC_RELEASE);
     v->cr3 = key;
     v->cpl = cpl;
     v->ring_peer = 0;
+    v->sees_shared = 0;
     bool leg32 = (cpl & 8u) != 0;
     u64 r0_gt = leg32 ? (key & ~0xfffULL) : (key & X_ADDR);
     u64 r1_gt = leg32 ? ~0ULL : (key & X_ADDR);
@@ -2008,6 +2241,7 @@ static u32 view_evict(void) {
 static void view_drop(u32 best) {
     View *v = &views[best];
     c->stat_view_evictions++;
+    view_shared_slots_clear(best);
     // Code marks need no invalidation one by one: the host drops all the view's own blocks together.
     evicting = true;
     zap_table(pool_index((void *)v->root0));
@@ -2159,6 +2393,10 @@ static inline u32 view_mode(void) {
         m |= 32u;
     if (c->cr0 & 0xCULL)
         m |= 64u;
+    // Supervisor mappings installed by a WP=0 vCPU must never be reused
+    // as writable by a WP=1 peer sharing CR3. This bit is EL1-local.
+    if (c->cpl == 0 && !(c->cr0 & (1ULL << 16)))
+        m |= 128u;
     return m;
 }
 
@@ -2294,6 +2532,7 @@ static void view_activate_core(View *v) {
         c->x[R_HASH] = v->hash_va;
     }
     u32 vi = (u32)(v - views);
+    clear_shared_slots(c);
     __atomic_store_n(&c->view, vi, __ATOMIC_SEQ_CST);
     pic_sync_vcpu_epoch(vi);
     WSR(ttbr0_el1, view_ttbr0(v, asid));
@@ -2321,6 +2560,7 @@ static inline void view_activate_ring_fast(u32 old_idx, const View *old, u32 vi,
     c->rs_top = view_rs_top(vi);
     c->x[R_RS] = next_rs;
     c->x[R_HASH] = v->hash_va;
+    clear_shared_slots(c);
     __atomic_store_n(&c->view, vi, __ATOMIC_SEQ_CST);
     pic_sync_vcpu_epoch(vi);
     WSR(ttbr0_el1, view_ttbr0(v, asid));
@@ -2477,7 +2717,10 @@ static void mark_x_slot(View *v, u64 va, const Walk *w) {
     u64 *slot = shadow_slot(v, va, w, 0, 0);
     if ((*slot & 1) && (*slot & PTE_CONT))
         break_cont_group(slot, &desc[pool_index(slot)], true);
-    *slot |= PTE_X_MARK;
+    if (!(*slot & PTE_X_MARK)) {
+        *slot |= PTE_X_MARK;
+        desc[pool_index(slot)].xmark_count++;
+    }
 }
 
 static inline bool walk_upper_write(const Walk *w) {
@@ -2726,6 +2969,32 @@ static u64 view_lookup(u64 rip) {
     return 0;
 }
 
+static u64 shared_hash_lookup(u32 key, u64 rip) {
+    const SharedHashEntry *t = (const SharedHashEntry *)PRIV(OFF_SHARED_HASH);
+    u32 h;
+    u64 hk = rip ^ ((u64)key << 40);
+    __asm__ volatile(".arch_extension crc\n crc32cx %w0, wzr, %x1" : "=r"(h) : "r"(hk));
+    h &= (u32)(SHARED_HASH_ENTRIES - 1);
+    for (u32 n = 0; n < SHARED_HASH_ENTRIES; n++, h = (h + 1) & (u32)(SHARED_HASH_ENTRIES - 1)) {
+        u64 seq1 = __atomic_load_n(&t[h].seq, __ATOMIC_ACQUIRE);
+        u64 erip = __atomic_load_n(&t[h].rip, __ATOMIC_ACQUIRE);
+        if (!erip)
+            return 0;
+        if (erip == rip && __atomic_load_n(&t[h].key, __ATOMIC_RELAXED) == key) {
+            if (seq1 & 1ULL)
+                return 0;
+            u64 arm = __atomic_load_n(&t[h].arm, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&t[h].seq, __ATOMIC_RELAXED) == seq1 &&
+                __atomic_load_n(&t[h].rip, __ATOMIC_RELAXED) == rip &&
+                __atomic_load_n(&t[h].key, __ATOMIC_RELAXED) == key)
+                return arm;
+            return 0;
+        }
+    }
+    return 0;
+}
+
 static inline void code_changed(u32 *word) {
     __asm__ volatile("dc cvau, %0\n dsb ish\n ic ivau, %0\n dsb ish\n isb" : : "r"(word) : "memory");
 }
@@ -2765,7 +3034,8 @@ static void link_here(u64 site, u32 kind, u64 arm, u64 target) {
     bool valid_site = (kind == SVC_CALL)
                           ? ((was & 0xFC000000u) == 0x94000000u)
                           : ((was & 0xFFE0001Fu) == 0xD4000001u);
-    if (site == arm || !valid_site || !to || to->rip != target ||
+    if (site == arm || !valid_site || !to || to->rip != target || !*(u32 *)arm ||
+        *(u32 *)arm == (0xD4000001u | (SVC_DEAD << 5)) ||
         (PRIV_VA + OFF_CC + (u64)to->arm_off * 4ULL) != arm)
         return; // as in tr_link: a dead block's entry may have come back or target changed
     bool bad_ring = bad_ring_link(site, arm);
@@ -2822,16 +3092,13 @@ static bool view_shadows_table(u32 view, u64 table, u32 level, u64 va) {
 }
 
 // Whether the rip's directory is shared, deciding it now if a second address space has just reached it. Returns its row, or -1.
-static int shared_row(const Walk *w, const View *v, u64 rip) {
-    bool compat = c->compat && engine_shared_compat_address(rip);
-    if (!c->share_user || is_legacy32() || (c->cpl != 3 && !(compat && c->cpl == 0)) ||
-        (!compat && (c->compat || rip < SHARED_USER_BASE || rip >= SHARED_USER_END - 4096)) ||
-        w->leaf_level > (compat ? 0 : 1))
-        return -1;
-    u64 table = w->read[compat ? 1 : 2] & X_ADDR;
-    u64 directory = compat ? engine_shared_compat_domain(rip, table) : table;
-    if (compat && c->cpl == 0)
-        directory |= SHARED_COMPAT_KERNEL;
+static inline bool view_avx_disabled(void) {
+    return c->avx_cap != 0 && !((c->cr4 & (1ULL << 18)) != 0 && (c->xcr0 & 6ULL) == 6ULL);
+}
+
+static int shared_row_lookup_or_add(u64 directory, const View *v, u64 rip) {
+    bool is_pt = (directory & SHARED_COMPAT_TAG) || engine_shared_is_user_pt_domain(directory);
+    u64 table = directory & 0xFFFFFFFFFULL; // 36-bit GPA, without the virtual-slot tags
     for (u32 i = 0; i < shared_seen_used; i++) {
         if (shared_seen[i].directory != directory)
             continue;
@@ -2841,12 +3108,14 @@ static int shared_row(const Walk *w, const View *v, u64 rip) {
         if (shared_seen[i].first_cr3 == v->cr3 || c0->shared_dir_count == SHARED_USER_DIRS)
             return -1;
         View *first = &views[shared_seen[i].first_view];
-        if (!first->valid || first->cr3 != shared_seen[i].first_cr3 || !view_shadows_table(shared_seen[i].first_view, table, compat ? 0 : 1, rip)) {
+        if (!first->valid || first->cr3 != shared_seen[i].first_cr3 || !view_shadows_table(shared_seen[i].first_view, table, is_pt ? 0 : 1, rip)) {
             shared_seen[i].first_cr3 = v->cr3; // the first let the table go and this one took it over: nothing is shared
             shared_seen[i].first_view = (u32)(v - views);
             return -1;
         }
-        c0->shared_dirs[c0->shared_dir_count++] = directory;
+        u32 nd = c0->shared_dir_count;
+        c0->shared_dirs[nd] = directory;
+        __atomic_store_n(&c0->shared_dir_count, nd + 1, __ATOMIC_RELEASE);
         shared_seen[i].keeper = first->cpl == v->cpl ? shared_seen[i].first_view : (u32)(v - views);
         views[shared_seen[i].keeper].keeper = 1;
         return (int)i;
@@ -2868,12 +3137,36 @@ static int shared_row(const Walk *w, const View *v, u64 rip) {
     return -1;
 }
 
+static int shared_row(const Walk *w, const View *v, u64 rip) {
+    bool compat = c->compat && engine_shared_compat_address(rip);
+    if (is_legacy32() || view_avx_disabled() || (c->cr0 & 0xC) || !c->share_user || (c->cpl != 3 && !(compat && c->cpl == 0)) ||
+        (!compat && (c->compat || !engine_shared_user_address(rip))) ||
+        w->leaf_level > (compat ? 0 : 1))
+        return -1;
+    if (compat) {
+        u64 directory = engine_shared_compat_domain(rip, w->read[1] & X_ADDR);
+        if (c->cpl == 0)
+            directory |= SHARED_COMPAT_KERNEL;
+        return shared_row_lookup_or_add(directory, v, rip);
+    }
+    int row = shared_row_lookup_or_add(w->read[2] & X_ADDR, v, rip);
+    if (row >= 0)
+        return row;
+    if (w->leaf_level == 0 && engine_shared_user_pt_address(rip))
+        return shared_row_lookup_or_add(engine_shared_user_pt_domain(rip, w->read[1] & X_ADDR), v, rip);
+    return -1;
+}
+
 static inline u64 shared_domain_of_walk(const Walk *own, u64 va, u64 directory) {
     bool compat = (directory & SHARED_COMPAT_TAG) != 0;
-    if (!own->ok || own->leaf_level > (compat ? 0 : 1))
+    bool user_pt = engine_shared_is_user_pt_domain(directory);
+    bool is_l1 = compat || user_pt;
+    if (!own->ok || own->leaf_level > (is_l1 ? 0 : 1))
         return ~0ULL; // matches no domain: a failed walk must never pass for one, or shadow_slot follows its missing entries
     if (compat)
         return engine_shared_compat_domain(va, own->read[1] & X_ADDR) | (directory & SHARED_COMPAT_KERNEL);
+    if (user_pt)
+        return engine_shared_user_pt_domain(va, own->read[1] & X_ADDR);
     return own->read[2] & X_ADDR;
 }
 
@@ -2978,19 +3271,104 @@ static inline void stack_check(void) {
     }
 }
 
+static void apic_merge_host(void);
+static void apic_timer_check(void);
+static void hv_stimer_check(void);
+static void sync_host_irq(bool can_acknowledge);
+static u32 apic_ready_vector(void);
+
+// Publish only after the final mapping check, with mon_lock held.
+static void cache_shared_domain(u64 rip, u64 arm, const Walk *w, int row) {
+    if (is_legacy32() || c->compat || !c->share_user || view_avx_disabled() || (c->cr0 & 0xC))
+        return;
+    BlockEntry *b = find_block(arm);
+    if (!b || b->rip != rip || (PRIV_VA + OFF_CC + (u64)b->arm_off * 4ULL) != arm)
+        return;
+    if (c->cpl == 0 && (rip >> 47)) {
+        u32 key = 0x40000000u | (u32)((w->read[3] & X_ADDR) >> 12);
+        if (b->key != key)
+            return;
+        u32 idx = (u32)((rip >> 39) & 0x1ff);
+        if (!c->kern_pml4_active) {
+            memset(c->kern_pml4_idx, 0, sizeof(c->kern_pml4_idx));
+            memset(c->kern_pml4_key, 0, sizeof(c->kern_pml4_key));
+        }
+        for (u32 i = 0; i < 4; i++) {
+            if (c->kern_pml4_idx[i] && c->kern_pml4_idx[i] != idx)
+                continue;
+            c->kern_pml4_idx[i] = idx;
+            c->kern_pml4_key[i] = key;
+            __atomic_store_n(&c->kern_pml4_active, 1, __ATOMIC_RELEASE);
+            break;
+        }
+    } else if (row >= 0 && c->cpl == 3 && engine_shared_user_address(rip)) {
+        u64 directory = shared_seen[row].directory;
+        if (engine_shared_is_user_pt_domain(directory)) {
+            u32 n = b->key & 0x3FFFFFFFu;
+            if (((u32)b->key >> 30) != 3u || n >= c0->shared_dir_count || c0->shared_dirs[n] != directory)
+                return;
+            if (!c->shared_pt_epoch)
+                memset(c->shared_pt_cache, 0, sizeof(c->shared_pt_cache));
+            u32 slot = (u32)((rip - SHARED_USER_BASE) >> 21);
+            c->shared_pt_cache[slot & 255u] = ((u64)((1u << 14) | slot) << 32) | (u32)b->key;
+            __atomic_store_n(&c->shared_pt_epoch, 1, __ATOMIC_RELEASE);
+        } else if (b->key == (0x40000000u | (u32)(directory >> 12))) {
+            if (!c->shared_slot_active)
+                memset(c->shared_slot_key, 0, sizeof(c->shared_slot_key));
+            c->shared_slot_key[(rip - SHARED_USER_BASE) >> 30] = b->key;
+            __atomic_store_n(&c->shared_slot_active, 1, __ATOMIC_RELEASE);
+        }
+    }
+}
+
 static u64 translate_here(u64 rip, u64 site, u32 kind, bool single) {
     stack_check();
     if (is_legacy32())
         rip = (u32)rip;
     u32 attempts = 0;
+    bool no_busy = false;
 again:;
     View *v = view_current();
     if (!single) {
-        u64 hit = view_lookup(rip);
-        if (hit && in_code_cache(hit, 4) && *(const u32 *)hit != (0xD4000001u | (SVC_DEAD << 5))) {
+        u64 hit = c->tr_flushed ? 0 : view_lookup(rip);
+        if (hit && in_code_cache(hit, 4) && *(const u32 *)hit && *(const u32 *)hit != (0xD4000001u | (SVC_DEAD << 5))) {
             if (site && kind)
                 link_here(site, kind, hit, rip);
             return hit;
+        }
+        // Lock-free fast path targeting an already-validated shared kernel PML4 or shared 1 GB user directory
+        // in this view: avoids x86_walk() and mon_lock() for both direct links and indirect/return lookups.
+        if (!is_legacy32() && !c->tr_flushed && !view_avx_disabled() && !(c->cr0 & 0xC)) {
+            u32 fast_key = 0;
+            if (c->cpl == 0 && (rip >> 47) && c->kern_pml4_active) {
+                u32 pml4 = (u32)((rip >> 39) & 0x1ff);
+                for (u32 s = 0; s < 4; s++) {
+                    if (c->kern_pml4_idx[s] == pml4) {
+                        fast_key = c->kern_pml4_key[s];
+                        break;
+                    }
+                }
+            } else if (c->cpl == 3 && !c->compat && c->shared_slot_active && engine_shared_user_address(rip)) {
+                fast_key = c->shared_slot_key[(rip - SHARED_USER_BASE) >> 30];
+            }
+            if (!fast_key && c->cpl == 3 && !c->compat && c->shared_pt_epoch && engine_shared_user_pt_address(rip)) {
+                u32 slot2m = (u32)((rip - SHARED_USER_BASE) >> 21);
+                u64 entry = c->shared_pt_cache[slot2m & 255u];
+                if ((u32)(entry >> 32) == ((c->shared_pt_epoch << 14) | slot2m))
+                    fast_key = (u32)entry;
+            }
+            if (fast_key) {
+                u64 arm = shared_hash_lookup(fast_key, rip);
+                if (arm && in_code_cache(arm, 4) && *(u32 *)arm != 0 && *(u32 *)arm != (0xD4000001u | SVC_DEAD << 5)) {
+                    if (!site || !kind)
+                        return arm;
+                    i64 d = ((i64)arm - (i64)site) >> 2;
+                    if (d >= -(1 << 25) && d < (1 << 25)) {
+                        link_here(site, kind, arm, rip);
+                        return arm;
+                    }
+                }
+            }
         }
         if (!site && !kind)
             kind = SVC_LOOKUP_MISS;
@@ -3017,6 +3395,67 @@ again:;
                 stop(STOP_FALLBACK, rip, FB_DR, i, bp_va);
         }
     }
+    // EL1 fast path for same-page direct links inside PFN-shared Windows DLLs:
+    // avoids HC_TRANSLATE + global translatorLock when target is already live in OFF_SHARED_HASH.
+    if (!single && c->hybrid && !c->tr_flushed &&
+        site != 0 && kind != 0 && is_ram(w.gpa)) {
+        bool is_leg32_kern = is_legacy32() && c->cpl == 0 && (u32)rip >= 0x80000000u;
+        u64 fgpa = w.gpa & ~0xfffULL;
+        u64 pfn = fgpa >> 12;
+        if ((c->cpl == 3 || is_leg32_kern) && pfn <= 0x00FFFFFFULL &&
+            (__atomic_load_n(&page_info[pfn], __ATOMIC_ACQUIRE) & PI_CODE)) {
+            u32 pfn_key = KEY_PFN_USER | (c->compat ? KEY_PFN_COMPAT : 0u) |
+                          (is_leg32_kern ? KEY_PFN_KERN : 0u) | (is_legacy32() ? KEY_PFN_LEGACY : 0u) |
+                          ((c->cr0 & 0xC) ? KEY_PFN_FP_TRAP : 0u) |
+                          (view_avx_disabled() ? KEY_PFN_AVX_OFF : 0u) | (u32)pfn;
+            u64 arm = shared_hash_lookup(pfn_key, rip);
+            if (arm && in_code_cache(arm, 4) && *(u32 *)arm != 0 && *(u32 *)arm != (0xD4000001u | SVC_DEAD << 5)) {
+                BlockEntry *from = find_block(site);
+                BlockEntry *to = find_block(arm);
+                i64 d = ((i64)arm - (i64)site) >> 2;
+                if (from && to && from->key == pfn_key && to->key == pfn_key &&
+                    to->rip == rip && (PRIV_VA + OFF_CC + (u64)to->arm_off * 4ULL) == arm &&
+                    (from->rip & ~0xfffULL) == (rip & ~0xfffULL) &&
+                    d >= -(1 << 25) && d < (1 << 25)) {
+                    bool tracked = false;
+                    {
+                        mon_lock();
+                        me->lock_site = 3;
+                        bool held_by_peer = false;
+                        for (u32 cpu = 0; smp && cpu < c0->vcpu_count; cpu++) {
+                            MonCpu *m = (MonCpu *)(PRIV_VA + OFF_MON_CPU + cpu * CTX_SLOT);
+                            if (m != me && __atomic_load_n(&m->smc_held, __ATOMIC_ACQUIRE) == fgpa + 1) {
+                                held_by_peer = true;
+                                break;
+                            }
+                        }
+                        if (!held_by_peer && (page_info[pfn] & PI_CODE)) {
+                            pool_reclaim();
+                            track_root(v, rip, &w);
+                            mark_x_slot(v, rip, &w);
+                            bool moved = false;
+                            if (smp) {
+                                Walk now = x86_walk(c->cr3, rip, 16 | (c->cpl == 3 ? 4 : 0), true);
+                                moved = !now.ok || (now.gpa & ~0xfffULL) != fgpa;
+                            }
+                            if (moved) {
+                                mon_unlock();
+                                goto again;
+                            }
+                            if (*(u32 *)arm != 0 && *(u32 *)arm != (0xD4000001u | SVC_DEAD << 5)) {
+                                tracked = true;
+                            }
+                        }
+                        mon_unlock();
+                    }
+                    if (tracked) {
+                        link_here(site, kind, arm, rip);
+                        return arm;
+                    }
+                }
+            }
+        }
+    }
     int shared = -1;
     if (!single && c->share_user && !is_legacy32()) {
         bool maybe_compat = c->compat && engine_shared_compat_address(rip);
@@ -3033,10 +3472,27 @@ again:;
     c->req_a[1] = rip;
     c->req_a[2] = site;
     c->req_a[3] = kind;
-    c->req_a[4] = single;
+    // rip is an x86 boundary with all state in place: while another vCPU holds the translator, an interrupt may be
+    // taken here instead of waiting for it, and the instruction asks again on return.
+    bool may_busy = c->hybrid && smp && !single && !no_busy && (c->rflags_sys & RF_IF) && rip != c->irq_shadow_rip;
+    c->req_a[4] = (u64)single | (may_busy ? 2 : 0);
     c->req_a[5] = c->cr3;
     hostcall(HC_TRANSLATE);
-    u64 fault = c->req_r[1];
+    if (may_busy && c->req_r[3] == TR_BUSY && !c->req_r[0] && !c->req_r[1]) {
+        apic_merge_host();
+        apic_timer_check();
+        hv_stimer_check();
+        if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) && !c->irq_pending)
+            sync_host_irq(true);
+        u32 vector = apic_ready_vector();
+        if (vector || c->irq_pending) {
+            irq_deliver_now(rip, c->irq_pending ? 0 : vector);
+            mon_restart();
+        }
+        no_busy = true; // nothing to take after all: wait for the translator this time
+        goto again;
+    }
+    u64 fault = c->req_r[0] ? 0 : c->req_r[1];
     if (fault) {
         if (!c->model_kernel)
             shim_fault(14, 0x10, rip, fault - 1);
@@ -3051,11 +3507,12 @@ again:;
         code_cache_reset = true;
         reset_all_return_stacks();
     }
+    // A folded call can depend on a second, non-contiguous code page.
+    u64 next_va = c->req_r[1] ? c->req_r[1] : (rip & ~0xfffULL) + 4096ULL;
+    if (is_legacy32())
+        next_va = (u32)next_va;
     if (single) {
         if (c->req_r[3]) {
-            u64 next_va = (rip & ~0xfffULL) + 4096ULL;
-            if (is_legacy32())
-                next_va = (u32)next_va;
             x86_walk(c->cr3, next_va, 16u | (c->cpl == 3 ? 4u : 0u), true);
         }
         return c->req_r[0]; // runs once and stays unregistered: nothing to protect, and its page must stay writable
@@ -3119,9 +3576,6 @@ again:;
     }
     track_root(v, rip, &w);
     u32 fetch_access = 16u | (c->cpl == 3 ? 4u : 0u);
-    u64 next_va = (rip & ~0xfffULL) + 4096ULL;
-    if (is_legacy32())
-        next_va = (u32)next_va;
     bool missed_x_mark = false;
     if (shared >= 0) { // this view just needs its own path built, so that a change to its slot above the directory reaches zap_entry
         shadow_slot(v, rip, &w, 0, 0);
@@ -3196,6 +3650,8 @@ again:;
         single = ++attempts >= 8;
         goto again;
     }
+    if (!tr_f1 && (shared >= 0 || (c->cpl == 0 && (rip >> 47))))
+        cache_shared_domain(rip, tr_arm, &w, shared);
     mon_unlock();
     return tr_arm;
 }
@@ -3209,6 +3665,25 @@ static inline void mmu_xmark_zap(u64 old, u32 view) {
 }
 
 #define in_zap_table (me->in_zap_table_local)
+
+static void inv_batch_flush(void) {
+    if (!c->inv_count)
+        return;
+    hostcall(HC_VIEW_INVALIDATE_BATCH);
+    c->inv_count = 0;
+    reset_all_return_stacks();
+}
+
+static void inv_batch_queue(u32 view, u64 va, u32 why, bool unmoved, bool keeper) {
+    u32 n = c->inv_count;
+    if (n >= INV_BATCH_MAX) {
+        inv_batch_flush();
+        n = 0;
+    }
+    c->inv_va[n] = va;
+    c->inv_meta[n] = (u64)(view & 0xffffu) | ((u64)(why & 0xffu) << 16) | ((u64)(unmoved ? 1u : 0u) << 24) | ((u64)(keeper ? 1u : 0u) << 25);
+    c->inv_count = n + 1;
+}
 
 static void zap_entry(u64 *e, const ShadowDesc *d) {
     u64 v = *e;
@@ -3227,6 +3702,8 @@ static void zap_entry(u64 *e, const ShadowDesc *d) {
             if (!evicting && !in_zap_table)
                 tlbi_va(view_asid(d->view), va);
         }
+        if (v & PTE_X_MARK)
+            desc[pool_index(e)].xmark_count--;
         if ((v & PTE_X_MARK) && !evicting) {
             mmu_xmark_zap(v, d->view);
             walk_any_tables = true;
@@ -3242,13 +3719,9 @@ static void zap_entry(u64 *e, const ShadowDesc *d) {
                     smc_hits[old_fr] = 0;
                 }
             }
-            c->req_a[0] = d->view;
-            c->req_a[1] = va;
-            c->req_a[2] = zap_why;
-            c->req_a[3] = unmoved; // the guest's mapping of this page has not moved
-            c->req_a[4] = views[d->view].keeper || !c->share_user;
-            hostcall(HC_VIEW_INVALIDATE_VA);
-            reset_all_return_stacks();
+            inv_batch_queue(d->view, va, zap_why, unmoved, views[d->view].keeper || !c->share_user);
+            if (!smp || !me->lock_depth)
+                inv_batch_flush();
         }
     } else if (d->level == 1 && is_block_desc(v)) {
         if ((v & AP_RO) == AP_RW && (v & PTE_ADDR) < c->ram_size)
@@ -3256,7 +3729,8 @@ static void zap_entry(u64 *e, const ShadowDesc *d) {
         if (!evicting && !in_zap_table)
             tlbi_va(view_asid(d->view), pte_va(e, d));
     } else if (is_table_desc(v)) {
-        bool kernel_slot = d->level == 3 && (((u64)e & 0xfff) >> 3) >= 256;
+        View *vv = &views[d->view];
+        bool kernel_slot = (vv->cpl & 3) == 0 && d->level == 3 && (((u64)e & 0xfff) >> 3) >= 256;
         bool compat_parent = false;
         // Follow the actual shared-table edge, not every low-address parent
         // mutation. XNU's based copy windows change unrelated kernel mappings
@@ -3275,7 +3749,11 @@ static void zap_entry(u64 *e, const ShadowDesc *d) {
                 }
             }
         }
-        if ((kernel_slot || compat_parent || (d->level == 2 && pte_va(e, d) >= SHARED_USER_BASE && pte_va(e, d) < SHARED_USER_END)) && views[d->view].sees_shared && !evicting) { // what its lookups mean may have changed
+        bool user_parent = (d->level == 1 || d->level == 2) &&
+                           pte_va(e, d) >= SHARED_USER_BASE && pte_va(e, d) < SHARED_USER_END;
+        if ((kernel_slot || compat_parent || user_parent) && views[d->view].sees_shared && !evicting) { // what its lookups mean may have changed
+            view_shared_slots_clear(d->view);
+            __atomic_add_fetch(&vv->rs_gen, 1u, __ATOMIC_RELEASE);
             views[d->view].sees_shared = 0;
             // Publish new generation BEFORE HC_VIEW_FORGET so any vCPU switching into d->view concurrently either
             // observes the new fex_view_gen in view_switch or is seen in vc_ctx->view by fex_l1_clear_view.
@@ -3336,10 +3814,9 @@ static void zap_table(u32 idx) {
 // it, or every store to it would trap for as long as the frame lives.
 #define PT_FLOOD_WRITES 64u
 static inline u32 pt_flood_threshold(const ShadowDesc *d, bool nobody_home, bool is_wide_zero) {
-    (void)d;
     (void)nobody_home;
     (void)is_wide_zero;
-    return PT_FLOOD_WRITES;
+    return c->hybrid && d->level == 0 && d->xmark_count ? 128u : PT_FLOOD_WRITES;
 }
 static inline bool pt_flood_decision_ex(ShadowDesc *d, bool nobody_home, bool is_wide_zero) {
     if (!(d->level < 3 && d->parent))
@@ -3353,6 +3830,9 @@ static inline bool pt_flood_decision_ex(ShadowDesc *d, bool nobody_home, bool is
         }
         c->stat_keeper_inactive_threshold_fallbacks++;
     }
+    u32 nh_limit = c->hybrid && d->level == 0 && d->xmark_count ? 32u : c->nobody_home_flood_writes;
+    if (nobody_home && !views[d->view].keeper && nh_limit && d->writes <= nh_limit)
+        return false;
     if (!(threshold || nobody_home))
         return false;
     if (c->profile_mmu_observations) {
@@ -3406,14 +3886,16 @@ static void root_untrack(u32 fr) {
 // entry left in place never would. Windows moves a live kernel stack page this way (MiSwapStackPageNoDpc): clear A, flush, copy the
 // page, then swap the PTE only if A is still clear. With the bit lost, the thread runs on in the old page and its writes are gone.
 static inline bool pte_a_cleared(u64 old, u64 next) { return (old & X_A) && !(next & X_A); }
-static inline bool pte_arch_same(u64 old, u64 next, u32 level) {
-    if (!(old & X_P) || pte_a_cleared(old, next))
+static inline bool pte_arch_same(u64 old_val, u64 next_val, u32 lvl) {
+    if (!(old_val & X_P) && !(next_val & X_P))
+        return true;
+    u64 mask = lvl == 0u ? (X_P | X_RW | X_US | X_NX | X_ADDR) : (X_P | X_RW | X_US | X_PS | X_NX | X_ADDR);
+    if (lvl == 0u || (old_val & X_PS))
+        mask |= X_D;
+    if (((old_val ^ next_val) & mask) != 0)
         return false;
-    if (level == 0)
-        return (old & X_ARCH_LEAF) == (next & X_ARCH_LEAF);
-    if (old & X_PS)
-        return (old & (X_ARCH_UPPER | X_D)) == (next & (X_ARCH_UPPER | X_D));
-    return (old & X_ARCH_UPPER) == (next & X_ARCH_UPPER);
+    // Reject X_A 1->0 (working-set aging) so future accesses fault back to EL1 and re-set X_A.
+    return !((old_val & X_A) && !(next_val & X_A));
 }
 
 // Downgrades all writable (AP_RW) shadow data mappings under a higher-level entry to AP_RO
@@ -4074,7 +4556,7 @@ static bool try_emulate_pt_wide_store(u64 far) {
 
 // ---- Virtual local APIC ----
 // The hot registers answer here without leaving the VM. Registers that need another CPU or a level-triggered EOI go to the host.
-static inline bool vapic_owns(u64 gpa) { return c->apic_enabled && (gpa & ~0xfffULL) == c->apic_base; }
+static inline bool vapic_owns(u64 gpa) { return c->apic_enabled && !c->apic_x2apic && (gpa & ~0xfffULL) == c->apic_base; }
 
 static inline u32 apic_highest(const u32 *bits) {
     for (int i = 7; i >= 0; i--)
@@ -4142,6 +4624,26 @@ static inline void apic_irr_lock_rel(void) {
     __atomic_store_n(&c->apic_irr_lock, 0u, __ATOMIC_RELEASE);
 }
 
+static void apic_update_pending_flag(void) {
+    u32 local_any = 0;
+    for (int i = 0; i < 8; i++)
+        local_any |= c->apic_irr[i];
+    if (local_any) {
+        __atomic_store_n(&c->apic_irr_pending, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    // Dekker store-then-scan paired with engine_ctx_post_vector_ex()'s SEQ_CST
+    // fetch_or-then-store so apic_irr_pending can never stay 0 while a host vector
+    // sits queued in apic_host_*.
+    __atomic_store_n(&c->apic_irr_pending, 0, __ATOMIC_SEQ_CST);
+    u32 host_any = 0;
+    for (int i = 0; i < 8; i++)
+        host_any |= __atomic_load_n(&c->apic_host_irr[i], __ATOMIC_SEQ_CST) |
+                    __atomic_load_n(&c->apic_host_auto_eoi[i], __ATOMIC_SEQ_CST);
+    if (host_any)
+        __atomic_store_n(&c->apic_irr_pending, 1, __ATOMIC_RELEASE);
+}
+
 static void apic_merge_host(void) {
     for (int i = 0; i < 8; i++) {
         u32 edge = __atomic_load_n(&c->apic_host_irr[i], __ATOMIC_RELAXED);
@@ -4152,6 +4654,7 @@ static void apic_merge_host(void) {
             aeoi = __atomic_exchange_n(&c->apic_host_auto_eoi[i], 0, __ATOMIC_ACQ_REL);
             if (edge | aeoi) {
                 c->apic_irr[i] |= (edge | aeoi);
+                __atomic_store_n(&c->apic_irr_pending, 1, __ATOMIC_RELEASE);
                 // If an ordinary edge/level IPI and an AutoEOI SINT coalesce on the same vector,
                 // keep ordinary non-AutoEOI semantics so the EOI is never swallowed.
                 c->apic_auto_eoi[i] = (c->apic_auto_eoi[i] | aeoi) & ~edge;
@@ -4163,7 +4666,7 @@ static void apic_merge_host(void) {
 
 // The vector that may be delivered now, or 0.
 static u32 apic_ready_vector(void) {
-    if (c->hybrid) {
+    if (c->hybrid && !c->apic_enabled) {
         if (!c->hybrid_apic_active)
             return 0;
     } else {
@@ -4181,6 +4684,7 @@ static inline void apic_set_irr_ex(u32 vector, bool auto_eoi) {
     u32 bit = 1u << (vector & 31);
     apic_irr_lock_acq();
     c->apic_irr[word] |= bit;
+    __atomic_store_n(&c->apic_irr_pending, 1, __ATOMIC_RELEASE);
     if (auto_eoi)
         c->apic_auto_eoi[word] |= bit;
     else
@@ -4295,12 +4799,41 @@ static inline u64 apic_cnt(void) { return RSR(cntvct_el0); }
 // The APIC timer runs at 1 GHz before its divider, like the TSC here: 125/3 of the 24 MHz counter.
 static inline u64 apic_ticks_to_cnt(u64 ticks) { return ticks * 3 / 125; }
 
-static void apic_timer_arm(void) {
-    if (c->apic_deadline_cnt) {
-        WSR(cntv_cval_el0, c->apic_deadline_cnt);
+static inline u64 min_nonzero_u64(u64 a, u64 b) {
+    if (!a)
+        return b;
+    if (!b)
+        return a;
+    return a < b ? a : b;
+}
+
+static inline u64 hv_stimer_earliest_deadline(void) {
+    u64 best = 0;
+    for (int i = 0; i < 4; i++) {
+        u64 d = me->stimer[i].deadline_cnt;
+        if (d != 0 && (best == 0 || d < best))
+            best = d;
+    }
+    return best;
+}
+
+static void vtimer_arm_earliest(void) {
+    u64 apic_dl = (c->apic_deadline_cnt && !(c->apic_lvt_timer & 0x10000))
+        ? c->apic_deadline_cnt : 0ULL;
+    u64 st_dl = hv_stimer_earliest_deadline();
+    __atomic_store_n(&c->hv_stimer_deadline_cnt, st_dl, __ATOMIC_RELEASE);
+    u64 best = min_nonzero_u64(apic_dl, st_dl);
+    me->stimer_vtimer_armed = (st_dl != 0);
+    if (best != 0) {
+        WSR(cntv_cval_el0, best);
         WSR(cntv_ctl_el0, 1);
-    } else
+    } else {
         WSR(cntv_ctl_el0, 2);
+    }
+}
+
+static void apic_timer_arm(void) {
+    vtimer_arm_earliest();
 }
 
 static void apic_timer_start(void) {
@@ -4333,140 +4866,357 @@ static void apic_timer_check(void) {
     apic_timer_arm();
 }
 
-static u32 vapic_read(u32 off) {
-    u32 reg = off & 0xff0;
-    if (reg >= 0x100 && reg < 0x180)
-        return c->apic_isr[(reg - 0x100) >> 4];
-    if (reg >= 0x180 && reg < 0x200)
-        return c->apic_tmr[(reg - 0x180) >> 4];
+static bool vapic_read_reg(u32 reg, u64 *out, bool is_msr) {
+    if (reg >= 0x100 && reg < 0x180) {
+        *out = c->apic_isr[(reg - 0x100) >> 4];
+        return true;
+    }
+    if (reg >= 0x180 && reg < 0x200) {
+        *out = c->apic_tmr[(reg - 0x180) >> 4];
+        return true;
+    }
     if (reg >= 0x200 && reg < 0x280) {
         apic_merge_host();
-        return c->apic_irr[(reg - 0x200) >> 4];
+        *out = c->apic_irr[(reg - 0x200) >> 4];
+        return true;
     }
     switch (reg) {
         case 0x20:
-            return c->apic_id;
+            *out = c->apic_x2apic ? c->apic_id_x2 : c->apic_id;
+            return true;
         case 0x30:
-            return 0x00050014;
+            *out = 0x00050014;
+            return true;
         case 0x80:
-            return c->apic_tpr;
+            *out = c->apic_tpr;
+            return true;
+        case 0x90:
+            *out = 0;
+            return true;
         case 0xA0:
-            return apic_ppr();
+            *out = apic_ppr();
+            return true;
+        case 0xB0:
+            *out = 0;
+            return true;
         case 0xD0:
-            return c->apic_ldr;
+            *out = c->apic_ldr;
+            return true;
         case 0xE0:
-            return c->apic_dfr;
+            if (is_msr)
+                return false;
+            *out = c->apic_dfr;
+            return true;
         case 0xF0:
-            return c->apic_svr;
+            *out = c->apic_svr;
+            return true;
         case 0x280:
-            return 0;
+            *out = 0;
+            return true;
         case 0x300:
-            return c->apic_icr_lo;
+            *out = is_msr ? (((u64)c->apic_icr_hi << 32) | c->apic_icr_lo) : c->apic_icr_lo;
+            return true;
         case 0x310:
-            return c->apic_icr_hi;
+            if (is_msr)
+                return false;
+            *out = c->apic_icr_hi;
+            return true;
         case 0x320:
-            return c->apic_lvt_timer;
+            *out = c->apic_lvt_timer;
+            return true;
         case 0x330:
         case 0x340:
         case 0x350:
         case 0x360:
         case 0x370:
-            return c->apic_lvt[(reg - 0x330) >> 4];
+            *out = c->apic_lvt[(reg - 0x330) >> 4];
+            return true;
         case 0x380:
-            return c->apic_tmict;
+            *out = c->apic_tmict;
+            return true;
         case 0x390: {
-            if (!c->apic_deadline_cnt)
-                return 0;
+            if (!c->apic_deadline_cnt) {
+                *out = 0;
+                return true;
+            }
             u64 now = apic_cnt();
-            if (now >= c->apic_deadline_cnt)
-                return 0;
-            return (u32)((c->apic_deadline_cnt - now) * 125 / 3 >> c->apic_timer_shift);
+            if (now >= c->apic_deadline_cnt) {
+                *out = 0;
+                return true;
+            }
+            *out = (u32)((c->apic_deadline_cnt - now) * 125 / 3 >> c->apic_timer_shift);
+            return true;
         }
         case 0x3E0:
-            return c->apic_tdcr;
+            *out = c->apic_tdcr;
+            return true;
         default:
-            return 0;
+            *out = 0;
+            return !is_msr;
     }
 }
 
-static void vapic_write(u32 off, u32 v) {
-    u32 reg = off & 0xff0;
+static u32 vapic_read(u32 off) {
+    u64 out = 0;
+    vapic_read_reg(off & 0xff0, &out, false);
+    return (u32)out;
+}
+
+static bool vapic_write_reg(u32 reg, u64 val, bool is_msr) {
+    u32 v = (u32)val;
     switch (reg) {
         case 0x20:
+            if (is_msr)
+                return false;
             c->apic_id = v;
-            break;
+            return true;
+        case 0x30:
+        case 0x90:
+        case 0xA0:
+            return true;
         case 0x80:
             c->apic_tpr = v & 0xff;
-            break;
+            return true;
         case 0xB0: { // EOI
             u32 vec = apic_highest(c->apic_isr);
             if (vec) {
                 c->apic_isr[vec / 32] &= ~(1u << (vec & 31));
-                if (c->apic_tmr[vec / 32] & (1u << (vec & 31))) { // a level-triggered source lives in the host's IO-APIC
-                    c->apic_tmr[vec / 32] &= ~(1u << (vec & 31));
+                // Do not clear apic_tmr on EOI: hardware and QEMU keep TMR until that
+                // vector is re-accepted with a different trigger mode, so level-triggered
+                // IO-APIC interrupts still broadcast EOI if handed back to TCG mid-flight.
+                if ((c->apic_tmr[vec / 32] & (1u << (vec & 31))) && !(c->apic_svr & 0x1000)) {
                     c->req_a[0] = vec;
                     hostcall(HC_APIC_EOI);
                 }
             }
-            break;
+            return true;
         }
         case 0xD0:
+            if (is_msr)
+                return false;
             c->apic_ldr = v;
-            break;
+            return true;
         case 0xE0:
+            if (is_msr)
+                return false;
             c->apic_dfr = v;
-            break;
+            return true;
         case 0xF0:
-            c->apic_svr = v;
-            break;
+            c->apic_svr = v & 0x13ff;
+            return true;
+        case 0x280:
+            return true;
         case 0x300: {
+            u32 hi = is_msr ? (u32)(val >> 32) : c->apic_icr_hi;
             c->apic_icr_lo = v & ~0x1000u; // delivery status always idle
-            u32 mode = (v >> 8) & 7, shorthand = (v >> 18) & 3, vec = v & 0xff;
-            bool self = shorthand == 1 || (shorthand == 0 && (c->apic_icr_hi >> 24) == (c->apic_id >> 24));
-            if (mode == 0 && self) {
-                apic_set_irr(vec);
-                c->stat_ipi_self++;
-            } else {
-                c->req_a[0] = (u64)c->apic_icr_hi << 32 | v;
-                hostcall(HC_APIC_ICR);
+            c->apic_icr_hi = hi;
+            u32 mode = (v >> 8) & 7, dest_mode = (v >> 11) & 1, shorthand = (v >> 18) & 3, vec = v & 0xff;
+            if (mode == 0 && vec >= 16) {
+                u32 me_idx = cpu_index(), ncpu = c0->vcpu_count;
+                u64 remote_mask = 0;
+                bool send_self = false, matched = false;
+                if (shorthand == 1) {
+                    send_self = true;
+                    matched = true;
+                } else if (shorthand == 2) {
+                    send_self = true;
+                    remote_mask = (ncpu < 64 ? ((1ULL << ncpu) - 1) : ~0ULL) & ~(1ULL << me_idx);
+                    matched = true;
+                } else if (shorthand == 3) {
+                    remote_mask = (ncpu < 64 ? ((1ULL << ncpu) - 1) : ~0ULL) & ~(1ULL << me_idx);
+                    matched = true;
+                } else if (dest_mode == 0) {
+                    u32 dest = is_msr ? hi : (hi >> 24);
+                    bool bcast = is_msr ? (dest == 0xffffffffu) : (dest == 0xffu);
+                    for (u32 i = 0; i < ncpu; i++) {
+                        EngineCtx *ec = (EngineCtx *)(PRIV_VA + OFF_CTX + (u64)i * CTX_SLOT);
+                        if (!__atomic_load_n(&ec->apic_enabled, __ATOMIC_ACQUIRE)) {
+                            if (bcast) {
+                                matched = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if (bcast || (is_msr ? (ec->apic_id_x2 == dest) : ((ec->apic_id >> 24) == dest))) {
+                            matched = true;
+                            if (i == me_idx)
+                                send_self = true;
+                            else
+                                remote_mask |= 1ULL << i;
+                        }
+                    }
+                } else {
+                    // Logical destination mode (x2APIC cluster, xAPIC flat DFR==0xF, xAPIC cluster DFR==0x0).
+                    u32 dest = is_msr ? hi : (hi >> 24);
+                    for (u32 i = 0; i < ncpu; i++) {
+                        EngineCtx *ec = (EngineCtx *)(PRIV_VA + OFF_CTX + (u64)i * CTX_SLOT);
+                        if (!__atomic_load_n(&ec->apic_enabled, __ATOMIC_ACQUIRE)) {
+                            matched = false;
+                            break;
+                        }
+                        bool hit = false;
+                        if (is_msr) {
+                            u32 ldr = ec->apic_ldr;
+                            hit = ((ldr >> 16) == (dest >> 16)) && ((ldr & 0xffffu & dest) != 0);
+                        } else {
+                            u32 dfr = ec->apic_dfr >> 28;
+                            u32 ldr = ec->apic_ldr >> 24;
+                            if (dfr == 0xfu)
+                                hit = (ldr & dest) != 0;
+                            else if (dfr == 0x0u)
+                                hit = (((dest >> 4) == 0xfu) || ((ldr >> 4) == (dest >> 4))) &&
+                                      ((ldr & 0xfu & dest) != 0);
+                        }
+                        if (hit) {
+                            matched = true;
+                            if (i == me_idx)
+                                send_self = true;
+                            else
+                                remote_mask |= 1ULL << i;
+                        }
+                    }
+                }
+                // Standalone machines sleep on their own semaphore in
+                // waitForInterrupt(), which apicICR signals. HC_APIC_KICK
+                // wakes the managed hybrid condition variable only.
+                if (matched && (c->hybrid || !remote_mask)) {
+                    if (remote_mask) {
+                        c->req_a[0] = remote_mask;
+                        c->req_a[1] = vec;
+                        hostcall(HC_APIC_KICK);
+                        if (c->req_r[0]) { // one or more targets are on TCG: let QEMU deliver atomically
+                            c->req_a[0] = (u64)hi << 32 | v;
+                            hostcall(HC_APIC_ICR);
+                            return true;
+                        }
+                    }
+                    if (send_self) {
+                        apic_set_irr(vec);
+                        c->stat_ipi_self++;
+                    }
+                    return true;
+                }
             }
-            break;
+            c->req_a[0] = (u64)hi << 32 | v;
+            hostcall(HC_APIC_ICR);
+            return true;
         }
         case 0x310:
+            if (is_msr)
+                return false;
             c->apic_icr_hi = v;
-            break;
+            return true;
         case 0x320:
             c->apic_lvt_timer = v;
-            break;
+            apic_timer_arm();
+            return true;
         case 0x330:
         case 0x340:
         case 0x350:
         case 0x360:
         case 0x370:
             c->apic_lvt[(reg - 0x330) >> 4] = v;
-            break;
+            return true;
         case 0x380:
             c->apic_tmict = v;
             apic_timer_start();
-            break;
-        case 0x3E0:
-            c->apic_tdcr = v;
-            break;
+            return true;
+        case 0x390:
+            return true;
+        case 0x3E0: {
+            c->apic_tdcr = v & 0xb;
+            u32 shift = (c->apic_tdcr & 3) | ((c->apic_tdcr >> 1) & 4);
+            c->apic_timer_shift = shift == 7 ? 0 : shift + 1;
+            return true;
+        }
+        case 0x3F0:
+            if (!is_msr)
+                return false;
+            apic_set_irr(v & 0xff);
+            c->stat_ipi_self++;
+            return true;
         default:
-            break;
+            if (reg >= 0x100 && reg < 0x280)
+                return true;
+            return !is_msr;
     }
 }
 
+static void vapic_write(u32 off, u32 v) {
+    vapic_write_reg(off & 0xff0, v, false);
+}
+
 // ---- Faults ----
+static u64 next_boundary_pc(u64 pc) {
+    if (in_x87_stub(pc))
+        return c->x[R_LR];
+    if (in_rep_stub(pc))
+        return 0;
+    BlockEntry *b = find_block(pc);
+    if (!b || !b->map_count)
+        return 0;
+    PcMap *m = (PcMap *)PRIV(OFF_PCMAP) + b->map_off;
+    u32 word = (u32)((pc - (PRIV_VA + OFF_CC)) >> 2) - b->arm_off;
+    u32 next_idx;
+    if (word < m[0].arm_word) {
+        // Block entry SMP nop (word == 0, m[0].arm_word == 1): stop at the first x86 instruction, not the second.
+        next_idx = 0;
+    } else {
+        u32 best = 0;
+        for (u32 i = 0; i < b->map_count; i++) {
+            if (m[i].arm_word <= word)
+                best = i;
+            else
+                break;
+        }
+        if (m[best].arm_word == word || best + 1 >= b->map_count)
+            return 0;
+        next_idx = best + 1;
+    }
+    u64 target = (PRIV_VA + OFF_CC) + ((u64)b->arm_off + m[next_idx].arm_word) * 4;
+    if (target <= pc || target - pc > 256)
+        return 0;
+    for (u64 a = pc; a < target; a += 4) {
+        u32 w = *(u32 *)a;
+        if ((w & 0xFFE0001Fu) == 0xD4000001u || (w & 0xFE000000u) == 0xD6000000u || (w & 0xFC000000u) == 0x94000000u)
+            return 0;
+        u64 dst = 0;
+        if ((w & 0xFC000000u) == 0x14000000u)
+            dst = (u64)((i64)a + ((i64)((int32_t)(w << 6) >> 6)) * 4);
+        else if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u)
+            dst = (u64)((i64)a + ((i64)((int32_t)(w << 8) >> 13)) * 4);
+        else if ((w & 0x7E000000u) == 0x36000000u)
+            dst = (u64)((i64)a + ((i64)((int32_t)(w << 13) >> 18)) * 4);
+        else
+            continue;
+        if (dst <= a || dst > target)
+            return 0;
+    }
+    return target;
+}
+
+static inline void bp_off(void) {
+    if (me->hw_bp_active) {
+        WSR(dbgbcr0_el1, 0);
+        WSR(mdscr_el1, 0);
+        me->hw_bp_active = false;
+        c->spsr &= ~SPSR_I;
+    }
+}
 static void step_on(void) {
+    // A standalone boundary kick also asks mon_irq to acknowledge a
+    // machine vector. Keep IRQs unmasked until that kick is observed.
     c->spsr |= SPSR_SS;
+    if (c->hybrid || pt_step_slot)
+        c->spsr |= SPSR_I;
     if (!c->stepping) { // MDSCR_EL1.SS with SPSR.SS clear would trap at once, so it is only on while stepping
         WSR(mdscr_el1, 1);
         c->stepping = 1;
     }
 }
 static void step_off(void) {
-    c->spsr &= ~SPSR_SS;
+    bp_off();
+    c->spsr &= ~(SPSR_SS | SPSR_I);
     if (c->stepping) {
         WSR(mdscr_el1, 0);
         c->stepping = 0;
@@ -4521,28 +5271,35 @@ static inline void mmu_observe_store(u32 kind, u64 before, u64 after) {
 // Every walked paging-structure entry that carries an Accessed bit must still have it set:
 // a shadow mapping installed after the guest cleared A would never set it again.
 static inline bool walk_still_valid(const Walk *w) {
+    // Allow only a concurrent 0->1 X_A set by another walker; reject X_A cleared 1->0
+    // (e.g. working-set aging) and any other bit change.
     if (w->walk_mode == 2) {
         for (int l = 1; l >= w->leaf_level; l--) {
             u32 cur = __atomic_load_n((const u32 *)w->chain[l], __ATOMIC_ACQUIRE);
-            if (!(cur & (u32)X_A) || (cur & ~(u32)X_A) != ((u32)w->read[l] & ~(u32)X_A))
+            u32 orig = (u32)w->read[l];
+            if (((cur ^ orig) & ~(u32)X_A) != 0 || ((orig & (u32)X_A) && !(cur & (u32)X_A)))
                 return false;
         }
         return true;
     }
     if (w->walk_mode == 1) {
-        if (__atomic_load_n(w->chain[2], __ATOMIC_ACQUIRE) != w->read[2])
+        if (!(w->retained & (1u << 2)) && __atomic_load_n(w->chain[2], __ATOMIC_ACQUIRE) != w->read[2])
             return false;
         for (int l = 1; l >= w->leaf_level; l--) {
             u64 cur = __atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE);
-            if (!(cur & X_A) || (cur & ~X_A) != (w->read[l] & ~X_A))
+            u64 orig = w->read[l];
+            if (((cur ^ orig) & ~X_A) != 0 || ((orig & X_A) && !(cur & X_A)))
                 return false;
         }
         return true;
     }
     for (int l = 3; l >= w->leaf_level; l--) {
-        u64 cur = __atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE);
-        if (!(cur & X_A) || (cur & ~X_A) != (w->read[l] & ~X_A))
-            return false;
+        if (!(w->retained & (1u << l))) {
+            u64 cur = __atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE);
+            u64 orig = w->read[l];
+            if (((cur ^ orig) & ~X_A) != 0 || ((orig & X_A) && !(cur & X_A)))
+                return false;
+        }
     }
     return true;
 }
@@ -4717,6 +5474,7 @@ static inline void shadow_init_l0_concurrent(u32 idx, u32 vi, u64 gt, u64 va_bas
     d->level = 0;
     d->next_mirror = 0;
     d->writes = 0;
+    d->xmark_count = 0;
     d->parent = l1_slot;
     if (gt != ~0ULL && gt < c->ram_size) {
         u32 fr = (u32)(gt >> 12);
@@ -5220,7 +5978,8 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                     mon_read_unlock();
                     return false;
                 }
-                if (views[d->view].sees_shared && (views[d->view].cpl & 4) && d->va_base < (1ULL << 32)) {
+                if (views[d->view].sees_shared && (((views[d->view].cpl & 4) && d->va_base < (1ULL << 32)) ||
+                    (d->va_base >= SHARED_USER_BASE && d->va_base < SHARED_USER_END))) {
                     pt_locks_release_all();
                     mirror_locks_release_all();
                     mon_read_unlock();
@@ -5269,7 +6028,8 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                 mon_read_unlock();
                 return false;
             }
-            if (views[d->view].sees_shared && (views[d->view].cpl & 4) && pte_va(&t[slot_i], d) < (1ULL << 32)) {
+            if (views[d->view].sees_shared && (((views[d->view].cpl & 4) && pte_va(&t[slot_i], d) < (1ULL << 32)) ||
+                (pte_va(&t[slot_i], d) >= SHARED_USER_BASE && pte_va(&t[slot_i], d) < SHARED_USER_END))) {
                 pt_locks_release_all();
                 mirror_locks_release_all();
                 mon_read_unlock();
@@ -5454,6 +6214,7 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                                 }
                             }
                             if ((sv & PTE_X_MARK) && n_xinv < MAX_CONC_XINV) {
+                                d->xmark_count--;
                                 ConcXInv *xi = &xinv[n_xinv++];
                                 xi->view = d->view;
                                 xi->why = KILL_PT_LEAF;
@@ -5557,7 +6318,7 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
             }
         }
         walk_any_tables = false;
-        // Execute HC_VIEW_INVALIDATE_VA while holding shared mon_read_lock() (after releasing mirror/pt locks):
+        // Execute HC_VIEW_INVALIDATE_BATCH while holding shared mon_read_lock() (after releasing mirror/pt locks):
         // blocks exclusive view_drop()/mark_x_slot() races, allows concurrent readers, preserves mon_read_lock -> translatorLock order.
         for (u32 xi = 0; xi < n_xinv; xi++) {
             zap_why = xinv[xi].why;
@@ -5569,15 +6330,10 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                     smc_hits[old_fr] = 0;
                 }
             }
-            c->req_a[0] = xinv[xi].view;
-            c->req_a[1] = xinv[xi].va;
-            c->req_a[2] = xinv[xi].why;
-            c->req_a[3] = xinv[xi].same_gpa;
-            c->req_a[4] = xinv[xi].is_priv;
-            hostcall(HC_VIEW_INVALIDATE_VA);
+            inv_batch_queue(xinv[xi].view, xinv[xi].va, xinv[xi].why, xinv[xi].same_gpa, xinv[xi].is_priv);
         }
         zap_why = KILL_PT_LEAF;
-        reset_all_return_stacks();
+        inv_batch_flush();
     }
 
     mon_read_unlock();
@@ -5660,6 +6416,7 @@ static void handle_data_abort(bool lower) {
         u64 cur_start = cur_b ? (PRIV_VA + OFF_CC + (u64)cur_b->arm_off * 4ULL) : 0ULL;
         u64 cur_end = cur_b ? (cur_start + (u64)cur_b->arm_words * 4ULL) : 0ULL;
         if (!me->wrap_single_arm || !cur_b || c->elr < cur_start || c->elr >= cur_end || cur_start != me->wrap_single_arm) {
+            rflags_sync_deferred();
             t2_sync_on_trap();
             for (int i = 0; i < 8; i++)
                 c->x[i] = (u32)c->x[i];
@@ -5730,7 +6487,13 @@ static void handle_data_abort(bool lower) {
                 }
             }
         }
-        if (reg == 0x20 && a.load && me->hybrid_apic_id_cached) {
+        if (vapic_owns(w.gpa)) {
+            if (a.load)
+                r = vapic_read((u32)(w.gpa & 0xfff));
+            else
+                vapic_write((u32)(w.gpa & 0xfff), (u32)val);
+            c->stat_mmio_vm++;
+        } else if (reg == 0x20 && a.load && me->hybrid_apic_id_cached) {
             r = me->hybrid_apic_id_val;
             c->stat_mmio_vm++;
         } else if (reg == 0x30 && a.load && me->hybrid_apic_ver_cached) {
@@ -5764,12 +6527,6 @@ static void handle_data_abort(bool lower) {
                 }
             }
             c->stat_mmio_vm++;
-        } else if (vapic_owns(w.gpa)) {
-            if (a.load)
-                r = vapic_read((u32)(w.gpa & 0xfff));
-            else
-                vapic_write((u32)(w.gpa & 0xfff), (u32)val);
-            c->stat_mmio_vm++;
         } else {
             if (reg == 0x20 && !a.load)
                 me->hybrid_apic_id_cached = 0;
@@ -5801,7 +6558,7 @@ static void handle_data_abort(bool lower) {
     // Lock-free fast path for aligned 64-bit guest page-table updates that do not invalidate any shadow mapping:
     // (A) Arch-bit-preserving updates on present PTEs that do not clear Accessed (e.g. software bits)
     // (B) Populating a brand-new present RAM PTE into a previously non-present slot, verified via mon_lock_word + per-frame mirror seqlock.
-    if (smp && !is_nonpae32() && write && is_ram(w.gpa) && !(w.gpa & 7ULL) && !c->profile_mmu_observations && !c->pte_same64 && !in_rep_stub(c->elr)) {
+    if (smp && !me->retain_n && !is_nonpae32() && write && is_ram(w.gpa) && !(w.gpa & 7ULL) && !c->profile_mmu_observations && !c->pte_same64 && !in_rep_stub(c->elr)) {
         u32 fr_fast = (u32)(w.gpa >> 12);
         u8 pi_fast = __atomic_load_n(&page_info[fr_fast], __ATOMIC_ACQUIRE);
         if ((pi_fast & PI_PT) && !(pi_fast & (PI_CODE | PI_NOTE))) {
@@ -5906,10 +6663,10 @@ static void handle_data_abort(bool lower) {
     if (smp && !c->global_mon_lock && !is_nonpae32()) {
         u64 gpa_peek = w.gpa & ~0xfffULL;
         u8 pi_peek = gpa_peek < PRIV_IPA ? __atomic_load_n(&page_info[gpa_peek >> 12], __ATOMIC_ACQUIRE) : 0;
-        if (!(write && (pi_peek & (PI_CODE | PI_PT)))) {
+        if (!me->retain_n && !(write && (pi_peek & (PI_CODE | PI_PT)))) {
             if (handle_data_abort_fill_concurrent(v, far, &w, access, write, perm))
                 return;
-        } else if (write && (pi_peek & PI_PT) && !(pi_peek & PI_CODE) &&
+        } else if (!me->retain_n && write && (pi_peek & PI_PT) && !(pi_peek & PI_CODE) &&
                    !c->profile_mmu_observations && !c->pte_same64 && !in_rep_stub(c->elr)) {
             if (handle_data_abort_pt_write_concurrent(far, &w, access))
                 return;
@@ -5918,7 +6675,7 @@ static void handle_data_abort(bool lower) {
     mon_lock();
     me->lock_site = 4;
     pool_reclaim();
-    if (smp && !walk_still_valid(&w)) { // Fast 4-load validation; rewalk only if a guest table entry changed.
+    if (smp && (me->retain_n || !walk_still_valid(&w))) { // Fast 4-load validation; rewalk only if a guest table entry changed.
         walk_sample = mmu_walk_begin(true);
         w = x86_walk(c->cr3, far, access, true);
         mmu_walk_end(true, walk_sample);
@@ -5928,8 +6685,9 @@ static void handle_data_abort(bool lower) {
         }
     }
     u64 gpa = w.gpa & ~0xfffULL;
-    u8 pi = __atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE);
+    u8 pi = gpa < PRIV_IPA ? __atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE) : PI_DIRECT;
     if (write && (pi & PI_CODE)) {
+        rflags_sync_deferred();
         // Opt-in JIT-on-JIT SMC fast paths (LC_HVDBT_HOT_SMC=1, STRICTLY CPL=3 64-bit user-mode writers ONLY).
         // Default OFF so V8 W^X / bump-allocated JIT pages take the 1-trap unprotect + dead_slots reuse path
         // without PI_HOT_SMC block fragmentation or private p1 code-cache exhaustion.
@@ -6307,7 +7065,8 @@ static void handle_data_abort(bool lower) {
         c->stat_dirty++;
         tlbi_va(view_asid(c->view), is_block_desc(*installed) ? (far & ~0x1fffffULL) : far);
     } else {
-        shadow_prefetch_l0(&w, far, installed, pi);
+        if (!me->retain_n)
+            shadow_prefetch_l0(&w, far, installed, pi);
         c->stat_fills++;
         __asm__ volatile("dsb ishst");
     }
@@ -6517,6 +7276,7 @@ _Noreturn static void deliver_unsupported_legacy32(u64 fault_rip, u64 a, u64 b) 
 }
 
 static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int) {
+    rflags_sync_deferred();
     t2_sync_on_trap();
     bool was_fex = (c->x[R_FS] == (u64)c + 32768ULL);
     fex_unspill_state();
@@ -6780,14 +7540,17 @@ static void irq_deliver_now(u64 rip, u32 apic_vector) {
             c->apic_auto_eoi[word] &= ~bit;
         else
             c->apic_isr[word] |= bit;
+        apic_update_pending_flag();
         apic_irr_lock_rel();
-        if (c->hybrid) {
+        if (c->hybrid && !c->apic_enabled) {
             c->apic_tmr[word] &= ~bit;
             if (!is_aeoi)
                 __atomic_store_n(&c->hybrid_eoi_pending, 1u, __ATOMIC_SEQ_CST);
             hybrid_fast_irr_prio_recompute();
         } else if (!is_aeoi && (c->apic_host_level[word] & bit)) {
             c->apic_tmr[word] |= bit;
+        } else {
+            c->apic_tmr[word] &= ~bit;
         }
     } else {
         vector = c->irq_pending - 1;
@@ -6886,6 +7649,9 @@ static void hv_stimer_check(void);
 // The host may have run instructions: anything the monitor derives from x86 state is stale.
 static void host_resync(void) {
     u64 entry = c->req_r[0];
+    me->deopt_synced = false;
+    c->seg_fast_mask = 0;
+    me->cpuid_stamp++;
     pt_retain_release();
     mxcsr_apply(c->resume_mxcsr);
     fp_trap_sync();
@@ -6904,7 +7670,8 @@ static void host_resync(void) {
     x87_fast_sync();
     mon_x87_prepare_enter();
     view_switch(cr3_key(c->cr3), view_mode());
-    c->irq_shadow_rip = ~0ULL;
+    if (c->irq_shadow_rip != entry)
+        c->irq_shadow_rip = ~0ULL;
     me->shadow_stepping = false;
     me->tsc_aux_valid = false;
     me->xgetbv1_state = 0;
@@ -6949,7 +7716,13 @@ static inline bool hybrid_fast_beats_host(u32 apic_vector) {
 //      before consuming/acknowledging), and if a host ack yields no deliverable
 //      vector, fall back to delivering any ready fast IPI unless stop_requested.
 // Returns true iff an interrupt was delivered (c->elr now points to its handler).
+static inline u64 hlt_deadline(void) {
+    u64 apic = (c->apic_lvt_timer & 0x10000) ? 0 : c->apic_deadline_cnt;
+    return min_nonzero_u64(apic, hv_stimer_earliest_deadline());
+}
+
 static bool hlt_try_deliver_hybrid(u64 next) {
+    apic_timer_check();
     hv_stimer_check();
     hv_stimer_drain_pending();
     apic_merge_host();
@@ -7099,6 +7872,7 @@ again:
             c->stop_requested = 0;
             c->req_a[0] = rip;
             c->req_r[0] = rip;
+            rflags_sync_deferred();
             bool from_t2 = t2_sync_on_trap();
             if (in_fex)
                 fex_unspill_state();
@@ -7132,6 +7906,19 @@ again:
         me->shadow_step_rip = rip;
     }
     c->stat_steps++;
+    if (me->hw_bp_ok && !in_fex && !in_t2_code_region(c->elr) && !pt_step_slot && !me->shadow_stepping) {
+        u64 bp = next_boundary_pc(c->elr);
+        if (bp) {
+            WSR(dbgbvr0_el1, bp);
+            WSR(dbgbcr0_el1, (0xFu << 5) | (2u << 1) | 1u);
+            WSR(mdscr_el1, (1u << 15));
+            me->hw_bp_active = true;
+            c->spsr &= ~(SPSR_SS | (1ULL << 9));
+            if (c->hybrid)
+                c->spsr |= SPSR_I;
+            return;
+        }
+    }
     step_on();
 }
 
@@ -7178,6 +7965,7 @@ static void do_syscall(void) {
             me->syscall_cache[sc_slot].arm && me->syscall_cache[sc_slot].view == c->view &&
             me->syscall_cache[sc_slot].rip == lstar &&
             me->syscall_cache[sc_slot].tx_epoch == me->ring_tx_epoch &&
+            me->syscall_cache[sc_slot].lstar_rgen == __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&rs_epoch_shared, __ATOMIC_RELAXED) == me->rs_epoch &&
             *(const u32 *)me->syscall_cache[sc_slot].arm != (0xD4000001u | (SVC_DEAD << 5)), 1)) {
         c->elr = me->syscall_cache[sc_slot].arm;
@@ -7192,6 +7980,7 @@ static void do_syscall(void) {
         me->syscall_cache[sc_slot].rip = lstar;
         me->syscall_cache[sc_slot].arm = arm;
         me->syscall_cache[sc_slot].tx_epoch = me->ring_tx_epoch;
+        me->syscall_cache[sc_slot].lstar_rgen = __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE);
     }
     c->elr = arm;
 }
@@ -7228,6 +8017,7 @@ static void do_sysenter(void) {
     if (__builtin_expect(!c->tr_flushed && !(c->hybrid && (c->dr[7] & 0xffULL)) &&
             me->sysenter_arm && me->sysenter_view == c->view && me->sysenter_eip == eip &&
             me->sysenter_tx_epoch == me->ring_tx_epoch &&
+            me->sysenter_rgen == __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&rs_epoch_shared, __ATOMIC_RELAXED) == me->rs_epoch &&
             *(const u32 *)me->sysenter_arm != (0xD4000001u | (SVC_DEAD << 5)), 1)) {
         c->elr = me->sysenter_arm;
@@ -7242,6 +8032,7 @@ static void do_sysenter(void) {
         me->sysenter_eip = eip;
         me->sysenter_arm = arm;
         me->sysenter_tx_epoch = me->ring_tx_epoch;
+        me->sysenter_rgen = __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE);
     }
     c->elr = arm;
 }
@@ -7272,6 +8063,7 @@ static void do_sysexit(void) {
     if (__builtin_expect(!c->tr_flushed && !(c->hybrid && (c->dr[7] & 0xffULL)) &&
             me->sysexit_arm && me->sysexit_view == c->view && me->sysexit_rip == rip &&
             me->sysexit_tx_epoch == me->ring_tx_epoch &&
+            me->sysexit_rgen == __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&rs_epoch_shared, __ATOMIC_RELAXED) == me->rs_epoch &&
             *(const u32 *)me->sysexit_arm != (0xD4000001u | (SVC_DEAD << 5)), 1)) {
         c->elr = me->sysexit_arm;
@@ -7286,6 +8078,7 @@ static void do_sysexit(void) {
         me->sysexit_rip = rip;
         me->sysexit_arm = arm;
         me->sysexit_tx_epoch = me->ring_tx_epoch;
+        me->sysexit_rgen = __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE);
     }
     c->elr = arm;
 }
@@ -7319,6 +8112,7 @@ static void do_sysret(void) {
             me->sysret_cache[sr_slot].arm && me->sysret_cache[sr_slot].view == c->view &&
             me->sysret_cache[sr_slot].rip == rip &&
             me->sysret_cache[sr_slot].tx_epoch == me->ring_tx_epoch &&
+            me->sysret_cache[sr_slot].lstar_rgen == __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&rs_epoch_shared, __ATOMIC_RELAXED) == me->rs_epoch &&
             *(const u32 *)me->sysret_cache[sr_slot].arm != (0xD4000001u | (SVC_DEAD << 5)), 1)) {
         c->elr = me->sysret_cache[sr_slot].arm;
@@ -7333,6 +8127,7 @@ static void do_sysret(void) {
         me->sysret_cache[sr_slot].rip = rip;
         me->sysret_cache[sr_slot].arm = arm;
         me->sysret_cache[sr_slot].tx_epoch = me->ring_tx_epoch;
+        me->sysret_cache[sr_slot].lstar_rgen = __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE);
     }
     c->elr = arm;
 }
@@ -7437,6 +8232,7 @@ static void do_iret(void) {
                 if (cleared_mask & (1u << i)) {
                     u32 sr = dsregs[i];
                     c->seg_sel[sr] = 0;
+                    c->seg_fast_mask &= ~(1u << sr);
                     seg_note(sr, 0, 0);
                     if (sr == SEG_FS)
                         c->x[R_FS] = 0;
@@ -7545,6 +8341,7 @@ static void do_iret(void) {
             bool conf_code = ok && (d & DESC_S) && (d & DESC_CODE) && (d & DESC_CONFORMING);
             if (!ok || !(d & DESC_S) || (!conf_code && desc_dpl(d) < new_cpl)) {
                 c->seg_sel[sr] = 0;
+                c->seg_fast_mask &= ~(1u << sr);
                 seg_note(sr, 0, 0);
             }
         }
@@ -7574,6 +8371,133 @@ static void raise_range_fault(u64 va, u32 n, u32 access, u64 here) {
 
 // Same-privilege ring 3 transfers and flat ring 0 jumps into/out of compatibility
 // mode. Ring 0 calls/returns, gates, other rings and 16-bit forms remain on TCG.
+static bool try_compat_far_landing(u64 cd, u32 cs_sel, u64 off) {
+    if (!(cd & DESC_D) || !desc_flat(cd))
+        return false;
+    u32 target = (u32)off;
+    bool ss_ok = false;
+    if (c->seg_sel[SEG_SS] & ~3u) {
+        u64 sd;
+        u32 cur_ss = c->seg_sel[SEG_SS];
+        if (!desc_read(cur_ss, &sd) || (cur_ss & 3) != 0 || desc_dpl(sd) != 0 ||
+            !(sd & DESC_S) || (sd & DESC_CODE) || !(sd & DESC_RW) || !(sd & DESC_P) ||
+            !desc_flat(sd) || !(sd & DESC_D) || (sd & DESC_CONFORMING))
+            return false;
+        ss_ok = true;
+    }
+    Walk w = x86_walk(c->cr3, target, 16, false);
+    if (!w.ok)
+        return false;
+    u32 avail = 4096 - (target & 0xfff);
+    u32 nbytes = avail < 32 ? avail : 32;
+    u8 code[32];
+    if (!guest_read(target, code, nbytes, 0))
+        return false;
+
+    u32 gpr[8], commit_gpr[8];
+    for (int i = 0; i < 8; i++)
+        gpr[i] = (u32)c->x[i];
+    u16 seg_sel[6], commit_sel[6];
+    for (int i = 0; i < 6; i++)
+        seg_sel[i] = c->seg_sel[i];
+    seg_sel[1] = (u16)(cs_sel & ~3u);
+    u32 seg_bad = c->seg_bad, commit_seg_bad = c->seg_bad;
+    u64 fs_base = c->x[R_FS], gs_base = c->x[R_GS];
+    u64 commit_fs = fs_base, commit_gs = gs_base;
+    bool ss_shadow = false, commit_ss_shadow = false;
+    bool has_commit = false;
+    u32 pos = 0, commit_pos = 0;
+
+    for (int step = 0; step < 12 && pos < nbytes; step++) {
+        u8 b0 = code[pos];
+        if (b0 >= 0xB8 && b0 <= 0xBF) { // mov r32, imm32
+            if (pos + 5 > nbytes)
+                break;
+            u32 imm;
+            memcpy(&imm, code + pos + 1, 4);
+            gpr[b0 - 0xB8] = imm;
+            pos += 5;
+            ss_shadow = false;
+        } else if (b0 == 0x66 && pos + 4 <= nbytes && code[pos + 1] >= 0xB8 && code[pos + 1] <= 0xBF) { // mov r16, imm16
+            u16 imm;
+            memcpy(&imm, code + pos + 2, 2);
+            u32 r = code[pos + 1] - 0xB8;
+            gpr[r] = (gpr[r] & 0xFFFF0000u) | imm;
+            pos += 4;
+            ss_shadow = false;
+        } else if (b0 == 0x8E && pos + 2 <= nbytes && (code[pos + 1] >> 6) == 3) { // mov sreg, r16/r32
+            u8 modrm = code[pos + 1];
+            u32 sr = (modrm >> 3) & 7, rm = modrm & 7;
+            if (sr == 1 || sr >= 6)
+                break;
+            u16 sel = (u16)gpr[rm];
+            bool null = !(sel & ~3u);
+            u64 d = 0;
+            if (sr == SEG_SS) {
+                if (null || (sel & 3) != 0 || !desc_read(sel, &d) || desc_dpl(d) != 0 ||
+                    !(d & DESC_S) || (d & DESC_CODE) || !(d & DESC_RW) || !(d & DESC_P) ||
+                    !desc_flat(d) || !(d & DESC_D) || (d & DESC_CONFORMING))
+                    break;
+                seg_sel[SEG_SS] = sel;
+                ss_ok = true;
+                ss_shadow = true;
+            } else {
+                if (!null) {
+                    if (!desc_read(sel, &d))
+                        break;
+                    bool is_code = d & DESC_CODE, conforming = is_code && (d & DESC_CONFORMING);
+                    if (!(d & DESC_S) || (is_code && !(d & DESC_RW)) || (!conforming && desc_dpl(d) < (sel & 3)) || !(d & DESC_P))
+                        break;
+                }
+                u32 mask = (1u << sr) | (1u << (sr + 8));
+                u32 new_bad = (seg_bad & ~mask) |
+                    engine_compat_segment_bad(sr, sel, (u32)(d >> 32), desc_base(d), desc_limit(d));
+                if (has_commit && (engine_compat_segments_bad(new_bad, 0) & (1u << sr)))
+                    break;
+                seg_bad = new_bad;
+                seg_sel[sr] = sel;
+                if (sr == SEG_FS)
+                    fs_base = null ? 0 : desc_base(d);
+                else if (sr == SEG_GS)
+                    gs_base = null ? 0 : desc_base(d);
+                ss_shadow = false;
+            }
+            pos += 2;
+            if (ss_ok && !engine_compat_segments_bad(seg_bad, 0) && pos < avail) {
+                has_commit = true;
+                commit_pos = pos;
+                for (int i = 0; i < 8; i++)
+                    commit_gpr[i] = gpr[i];
+                for (int i = 0; i < 6; i++)
+                    commit_sel[i] = seg_sel[i];
+                commit_seg_bad = seg_bad;
+                commit_fs = fs_base;
+                commit_gs = gs_base;
+                commit_ss_shadow = ss_shadow;
+            }
+        } else {
+            break;
+        }
+    }
+    if (!has_commit)
+        return false;
+
+    for (int i = 0; i < 8; i++)
+        c->x[i] = commit_gpr[i];
+    for (int i = 0; i < 6; i++)
+        c->seg_sel[i] = commit_sel[i];
+    c->seg_fast_mask = 0;
+    c->seg_bad = commit_seg_bad;
+    c->x[R_FS] = commit_fs;
+    c->x[R_GS] = commit_gs;
+    u64 next_rip = (u32)(target + commit_pos);
+    if (commit_ss_shadow)
+        c->irq_shadow_rip = next_rip;
+    set_mode(0, true);
+    c->elr = translate_here(next_rip, 0, 0, false);
+    return true;
+}
+
 static void do_far(void) {
     u64 here = rip_here(c->elr - 4), off = c->x[R_S0], arg = c->x[R_S2], sp = c->x[4];
     u32 kind = arg & 3, opsz = (arg >> 8) & 15, imm = (u32)(arg >> 16) & 0xffff, sel = (u32)c->x[R_S1] & 0xffff, access = c->cpl == 3 ? 4 : 0;
@@ -7621,11 +8545,15 @@ static void do_far(void) {
     if (to_compat && !(cd & DESC_D))
         stop(STOP_UNSUPPORTED, here, 18, sel, cd);
     if (to_compat) {
-        // A long-mode kernel may jump with a null SS and restore it in the
-        // first compatibility instructions. This is legal, but not an Engine
-        // stack model: let TCG execute that short selector-transition window,
-        // rather than manufacture #GP in compat_entry_ok. Ordinary flat-stack
-        // kernel jumps stay entirely within the Engine.
+        // A long-mode kernel may jump with a null SS or temporary non-flat data
+        // selector and immediately restore flat kernel selectors at the landing
+        // pad. Handle that pure-register restore prefix inside EL1 when valid;
+        // otherwise fall back to TCG rather than manufacturing #GP in compat_entry_ok.
+        if (!is_legacy32() && privilege == 0 && kind == 2 &&
+            (!(c->seg_sel[SEG_SS] & ~3u) || engine_compat_segments_bad(c->seg_bad, 0))) {
+            if (try_compat_far_landing(cd, sel, off))
+                return;
+        }
         if (privilege == 0 && !(c->seg_sel[SEG_SS] & ~3u))
             stop(STOP_UNSUPPORTED, here, 18, sel, cd);
         // In 32-bit protected mode a same-privilege far transfer only
@@ -7664,9 +8592,340 @@ static void do_far(void) {
 
 // mov to a segment register, or pop. Validates descriptors in both compatibility and 64-bit kernel mode
 // per Intel SDM / QEMU seg_helper.c; fs and gs update their hidden base from the GDT/LDT (0 on null).
+static bool read_guest_no_ad(u64 va, void *out, u32 n, u32 access) {
+    u8 *o = out;
+    while (n) {
+        Walk w = x86_walk(c->cr3, va, access, false);
+        if (!w.ok || !is_ram(w.gpa) || is_direct(w.gpa))
+            return false;
+        u32 chunk = 4096 - (u32)(va & 0xfff);
+        if (chunk > n)
+            chunk = n;
+        memcpy(o, RAM(w.gpa), chunk);
+        o += chunk;
+        va += chunk;
+        n -= chunk;
+    }
+    return true;
+}
+
+static bool try_compat_copy_window(u32 init_sr, u16 init_sel, u64 init_d, u32 old_seg_bad) {
+    if (!(init_d & DESC_S) || (init_d & DESC_CODE) || (init_d & DESC_CONFORMING) || !(init_d & DESC_P))
+        return false;
+    // All other segments must already be valid flat compat segments (true while running in compat mode).
+    if (engine_compat_segments_bad(old_seg_bad, 0))
+        return false;
+
+    u32 gpr[8];
+    for (int i = 0; i < 8; i++)
+        gpr[i] = (u32)c->x[i];
+    u16 seg_sel[6];
+    u64 seg_base[6];
+    u32 seg_limit[6];
+    bool seg_wr[6];
+    for (int i = 0; i < 6; i++) {
+        seg_sel[i] = c->seg_sel[i];
+        seg_base[i] = 0;
+        seg_limit[i] = 0xffffffffu;
+        seg_wr[i] = true;
+    }
+    seg_sel[init_sr] = init_sel;
+    seg_base[init_sr] = desc_base(init_d);
+    seg_limit[init_sr] = (u32)desc_limit(init_d);
+    seg_wr[init_sr] = (init_d & DESC_RW) != 0;
+    u32 seg_bad = c->seg_bad; // already updated by seg_note(init_sr, init_d, init_sel)
+
+    struct { u32 addr, val; } pushes[4];
+    u32 npushes = 0;
+    struct { u32 src, dst, len; } copies[4];
+    u32 ncopies = 0;
+    u32 total_copy = 0;
+    u32 arg_reads[4];
+    u32 narg_reads = 0;
+
+    bool df = c->df < 0;
+    bool flags_unknown = false;
+    bool flags_xor_zero = false;
+    u32 ip = (u32)next_rip_lit();
+    bool done = false;
+
+    for (int step = 0; step < 48; step++) {
+        u8 ins[8];
+        u32 avail = 4096 - (ip & 0xfff);
+        u32 nfetch = avail < 8 ? avail : 8;
+        if (!read_guest_no_ad(ip, ins, nfetch, 16))
+            return false;
+        u8 b0 = ins[0];
+        if (b0 == 0x90) { // nop
+            ip += 1;
+        } else if (b0 == 0xEB) { // jmp rel8
+            if (nfetch < 2) return false;
+            ip = (u32)(ip + 2 + (int32_t)(int8_t)ins[1]);
+        } else if (b0 == 0xE9) { // jmp rel32
+            if (nfetch < 5) return false;
+            int32_t rel;
+            memcpy(&rel, ins + 1, 4);
+            ip = (u32)(ip + 5 + rel);
+        } else if (b0 >= 0x50 && b0 <= 0x57) { // push r32
+            if (npushes >= 4 || gpr[4] < 4) return false;
+            u32 val = gpr[b0 - 0x50];
+            gpr[4] -= 4;
+            pushes[npushes].addr = gpr[4];
+            pushes[npushes].val = val;
+            npushes++;
+            ip += 1;
+        } else if (b0 == 0x8B && nfetch >= 3 && (ins[1] & 7) == 4 && ins[2] == 0x24) {
+            // mov r32, [esp] or mov r32, [esp + disp8]
+            u32 mod = ins[1] >> 6, reg = (ins[1] >> 3) & 7;
+            u32 ilen;
+            int32_t disp = 0;
+            if (mod == 0) {
+                ilen = 3;
+            } else if (mod == 1) {
+                if (nfetch < 4) return false;
+                disp = (int8_t)ins[3];
+                ilen = 4;
+            } else {
+                return false;
+            }
+            u64 addr64 = (u64)gpr[4] + (int64_t)disp;
+            if (addr64 > 0xfffffffcULL) return false;
+            u32 addr = (u32)addr64;
+            for (u32 i = 0; i < npushes; i++) {
+                if (addr + 4 > pushes[i].addr && pushes[i].addr + 4 > addr)
+                    return false;
+            }
+            u32 val;
+            if (!read_guest_no_ad(addr, &val, 4, 0))
+                return false;
+            if (narg_reads < 4)
+                arg_reads[narg_reads++] = addr;
+            gpr[reg] = val;
+            ip += ilen;
+        } else if (b0 == 0xFC) { // cld
+            df = false;
+            ip += 1;
+        } else if (b0 == 0x89 && nfetch >= 2 && (ins[1] >> 6) == 3) { // mov r32, r32
+            u32 reg = (ins[1] >> 3) & 7, rm = ins[1] & 7;
+            gpr[rm] = gpr[reg];
+            ip += 2;
+        } else if (b0 == 0xC1 && nfetch >= 3 && (ins[1] & 0xF8) == 0xE8) { // shr r32, imm8
+            u32 rm = ins[1] & 7, sh = ins[2] & 31;
+            if (sh) {
+                gpr[rm] >>= sh;
+                flags_unknown = true;
+                flags_xor_zero = false;
+            }
+            ip += 3;
+        } else if (b0 == 0x83 && nfetch >= 3 && (ins[1] & 0xF8) == 0xE0) { // and r32, imm8
+            u32 rm = ins[1] & 7;
+            gpr[rm] &= (u32)(int32_t)(int8_t)ins[2];
+            flags_unknown = true;
+            flags_xor_zero = false;
+            ip += 3;
+        } else if (b0 == 0x31 && nfetch >= 2 && (ins[1] >> 6) == 3 && ((ins[1] >> 3) & 7) == (ins[1] & 7)) {
+            // xor r32, r32 (zeroing idiom)
+            gpr[ins[1] & 7] = 0;
+            flags_unknown = false;
+            flags_xor_zero = true;
+            ip += 2;
+        } else if (b0 == 0xF3 && nfetch >= 2 && (ins[1] == 0xA4 || ins[1] == 0xA5)) {
+            // rep movsb / rep movsl
+            if (df) return false;
+            u32 esz = ins[1] == 0xA5 ? 4 : 1;
+            u32 cnt = gpr[1];
+            if (cnt) {
+                u64 bytes = (u64)cnt * esz;
+                if (bytes > 65536 || total_copy + bytes > 65536)
+                    return false;
+                if (!seg_wr[SEG_ES])
+                    return false;
+                if ((u64)gpr[6] + bytes > 0x100000000ULL || (u64)gpr[6] + bytes - 1 > seg_limit[SEG_DS])
+                    return false;
+                if ((u64)gpr[7] + bytes > 0x100000000ULL || (u64)gpr[7] + bytes - 1 > seg_limit[SEG_ES])
+                    return false;
+                u64 src_lin = (u32)(seg_base[SEG_DS] + gpr[6]);
+                u64 dst_lin = (u32)(seg_base[SEG_ES] + gpr[7]);
+                if (src_lin + bytes > 0x100000000ULL || dst_lin + bytes > 0x100000000ULL)
+                    return false;
+                if (ncopies > 0 &&
+                    copies[ncopies - 1].src + copies[ncopies - 1].len == (u32)src_lin &&
+                    copies[ncopies - 1].dst + copies[ncopies - 1].len == (u32)dst_lin) {
+                    copies[ncopies - 1].len += (u32)bytes;
+                } else {
+                    if (ncopies >= 4) return false;
+                    copies[ncopies].src = (u32)src_lin;
+                    copies[ncopies].dst = (u32)dst_lin;
+                    copies[ncopies].len = (u32)bytes;
+                    ncopies++;
+                }
+                total_copy += (u32)bytes;
+                gpr[6] += (u32)bytes;
+                gpr[7] += (u32)bytes;
+                gpr[1] = 0;
+            }
+            ip += 2;
+        } else if ((b0 == 0x66 && nfetch >= 3 && ins[1] == 0x8C && (ins[2] >> 6) == 3) ||
+                   (b0 == 0x8C && nfetch >= 2 && (ins[1] >> 6) == 3)) {
+            // mov r16/r32, sreg
+            bool op16 = b0 == 0x66;
+            u8 modrm = op16 ? ins[2] : ins[1];
+            u32 sr = (modrm >> 3) & 7, rm = modrm & 7;
+            if (sr >= 6) return false;
+            gpr[rm] = op16 ? ((gpr[rm] & 0xFFFF0000u) | seg_sel[sr]) : seg_sel[sr];
+            ip += op16 ? 3 : 2;
+        } else if (b0 == 0x8E && nfetch >= 2 && (ins[1] >> 6) == 3) {
+            // mov sreg, r16/r32
+            u32 sr = (ins[1] >> 3) & 7, rm = ins[1] & 7;
+            if (sr != SEG_DS && sr != SEG_ES)
+                return false;
+            u16 sel = (u16)gpr[rm];
+            if (!(sel & ~3u))
+                return false;
+            u64 d = 0;
+            if (!desc_read(sel, &d))
+                return false;
+            u32 rpl = sel & 3, dpl = desc_dpl(d);
+            bool code = d & DESC_CODE, conforming = code && (d & DESC_CONFORMING);
+            if (!(d & DESC_S) || (code && !(d & DESC_RW)) || (!conforming && dpl < rpl) || !(d & DESC_P))
+                return false;
+            if (code || (d & DESC_CONFORMING))
+                return false;
+            u32 mask = (1u << sr) | (1u << (sr + 8));
+            seg_bad = (seg_bad & ~mask) |
+                engine_compat_segment_bad(sr, sel, (u32)(d >> 32), desc_base(d), desc_limit(d));
+            seg_sel[sr] = sel;
+            seg_base[sr] = desc_base(d);
+            seg_limit[sr] = (u32)desc_limit(d);
+            seg_wr[sr] = (d & DESC_RW) != 0;
+            ip += 2;
+            if (!engine_compat_segments_bad(seg_bad, 0)) {
+                done = true;
+                break;
+            }
+        } else {
+            return false;
+        }
+    }
+    if (!done || flags_unknown)
+        return false;
+
+    // Verify no virtual overlap between copies and stack pushes, or between copy src and dst.
+    for (u32 i = 0; i < ncopies; i++) {
+        u64 s0 = copies[i].src, s1 = s0 + copies[i].len;
+        u64 d0 = copies[i].dst, d1 = d0 + copies[i].len;
+        if (s1 > d0 && d1 > s0)
+            return false;
+        for (u32 j = 0; j < ncopies; j++) {
+            if (i != j) {
+                u64 os0 = copies[j].src, os1 = os0 + copies[j].len;
+                u64 od0 = copies[j].dst, od1 = od0 + copies[j].len;
+                if ((d1 > os0 && os1 > d0) || (d1 > od0 && od1 > d0))
+                    return false;
+            }
+        }
+        for (u32 j = 0; j < npushes; j++) {
+            u64 p0 = pushes[j].addr, p1 = p0 + 4;
+            if ((s1 > p0 && p1 > s0) || (d1 > p0 && p1 > d0))
+                return false;
+        }
+    }
+
+    mon_lock();
+    // Pass 1: read-only pre-flight (no A/D bits touched on failure).
+    for (u32 i = 0; i < npushes; i++) {
+        u32 a = pushes[i].addr, left = 4;
+        while (left) {
+            Walk w = x86_walk(c->cr3, a, 2, false);
+            if (!w.ok || !is_ram(w.gpa) || is_direct(w.gpa) || (page_info[w.gpa >> 12] & (PI_CODE | PI_PT))) {
+                mon_unlock();
+                return false;
+            }
+            u32 chunk = 4096 - (a & 0xfff);
+            if (chunk > left) chunk = left;
+            a += chunk;
+            left -= chunk;
+        }
+    }
+    for (u32 i = 0; i < ncopies; i++) {
+        u32 s = copies[i].src, d = copies[i].dst, left = copies[i].len;
+        while (left) {
+            Walk ws = x86_walk(c->cr3, s, 0, false);
+            Walk wd = x86_walk(c->cr3, d, 2, false);
+            if (!ws.ok || !is_ram(ws.gpa) || is_direct(ws.gpa) ||
+                !wd.ok || !is_ram(wd.gpa) || is_direct(wd.gpa) ||
+                (page_info[wd.gpa >> 12] & (PI_CODE | PI_PT)) ||
+                (ws.gpa >> 12) == (wd.gpa >> 12)) {
+                mon_unlock();
+                return false;
+            }
+            u32 cs = 4096 - (s & 0xfff), cd = 4096 - (d & 0xfff);
+            u32 chunk = cs < cd ? cs : cd;
+            if (chunk > left) chunk = left;
+            s += chunk;
+            d += chunk;
+            left -= chunk;
+        }
+    }
+    // Verify the final landing IP is also executable before committing.
+    Walk wip = x86_walk(c->cr3, ip, 16, false);
+    if (!wip.ok || !is_ram(wip.gpa) || is_direct(wip.gpa)) {
+        mon_unlock();
+        return false;
+    }
+
+    // Pass 2: commit A/D bits, stack pushes, and copies.
+    for (u32 i = 0; i < narg_reads; i++)
+        (void)x86_walk(c->cr3, arg_reads[i], 0, true);
+    for (u32 i = 0; i < npushes; i++) {
+        u32 a = pushes[i].addr, left = 4;
+        const u8 *srcp = (const u8 *)&pushes[i].val;
+        while (left) {
+            Walk w = x86_walk(c->cr3, a, 2, true);
+            u32 chunk = 4096 - (a & 0xfff);
+            if (chunk > left) chunk = left;
+            memcpy(RAM(w.gpa), srcp, chunk);
+            srcp += chunk;
+            a += chunk;
+            left -= chunk;
+        }
+    }
+    for (u32 i = 0; i < ncopies; i++) {
+        u32 s = copies[i].src, d = copies[i].dst, left = copies[i].len;
+        while (left) {
+            Walk ws = x86_walk(c->cr3, s, 0, true);
+            Walk wd = x86_walk(c->cr3, d, 2, true);
+            u32 cs = 4096 - (s & 0xfff), cd = 4096 - (d & 0xfff);
+            u32 chunk = cs < cd ? cs : cd;
+            if (chunk > left) chunk = left;
+            memcpy(RAM(wd.gpa), RAM(ws.gpa), chunk);
+            s += chunk;
+            d += chunk;
+            left -= chunk;
+        }
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (int i = 0; i < 8; i++)
+        c->x[i] = gpr[i];
+    for (int i = 0; i < 6; i++)
+        c->seg_sel[i] = seg_sel[i];
+    c->seg_fast_mask = 0;
+    c->seg_bad = seg_bad;
+    u64 fl = rflags_get();
+    if (df) fl |= RF_DF;
+    else fl &= ~RF_DF;
+    if (flags_xor_zero)
+        fl = (fl & ~RF_ARITH) | RF_ZF | RF_PF;
+    rflags_set(fl);
+    mon_unlock();
+
+    c->elr = translate_here(ip, 0, 0, false);
+    return true;
+}
+
 static void do_mov_seg(void) {
     u32 sr = (u32)c->x[R_S0] & 7, pop = (u32)(c->x[R_S0] >> 8) & 15, sel = (u32)c->x[R_S1] & 0xffff;
-    u64 here = rip_here(c->elr - 4), d = 0;
+    u64 d = 0;
     bool null = !(sel & ~3u);
     if (sr == 1) {
         x86_ud();
@@ -7675,7 +8934,7 @@ static void do_mov_seg(void) {
     bool validate = c->compat || (c->model_kernel && c->gdtr_limit != 0);
     bool got = !null && desc_read(sel, &d);
     if (!null && !got && (validate || sr >= SEG_FS)) {
-        raise_gp(sel & ~3u, here);
+        raise_gp(sel & ~3u, rip_here(c->elr - 4));
         return;
     }
     if (validate) {
@@ -7683,41 +8942,59 @@ static void do_mov_seg(void) {
         if (sr == SEG_SS) {
             if (null) {
                 if (c->compat || c->cpl == 3 || rpl != c->cpl) {
-                    raise_gp(0, here);
+                    raise_gp(0, rip_here(c->elr - 4));
                     return;
                 }
             } else {
                 if (rpl != c->cpl || dpl != c->cpl || !(d & DESC_S) || (d & DESC_CODE) || !(d & DESC_RW)) {
-                    raise_gp(err, here);
+                    raise_gp(err, rip_here(c->elr - 4));
                     return;
                 }
                 if (!(d & DESC_P)) {
-                    deliver(12, err, true, here, false);
+                    deliver(12, err, true, rip_here(c->elr - 4), false);
                     return;
                 }
                 if (c->compat && (!desc_flat(d) || !(d & DESC_D) || (d & DESC_CONFORMING)))
-                    stop(STOP_UNSUPPORTED, here, 13, sel, d);
+                    stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 13, sel, d);
             }
         } else if (!null) {
             bool code = d & DESC_CODE, conforming = code && (d & DESC_CONFORMING);
             if (!(d & DESC_S) || (code && !(d & DESC_RW)) || (!conforming && (dpl < c->cpl || dpl < rpl))) {
-                raise_gp(err, here);
+                raise_gp(err, rip_here(c->elr - 4));
                 return;
             }
             if (!(d & DESC_P)) {
-                deliver(11, err, true, here, false);
+                deliver(11, err, true, rip_here(c->elr - 4), false);
                 return;
             }
         }
         if (sr != SEG_SS) {
+            u32 old_seg_bad = c->seg_bad;
             seg_note(sr, null ? 0 : d, (u16)sel);
-            if (c->compat && (engine_compat_segments_bad(c->seg_bad, c->cpl) & (1u << sr))) // TCG makes the load, and keeps the vCPU until the register changes
-                stop(STOP_UNSUPPORTED, here, 13, sel, d);
+            if (c->compat && (engine_compat_segments_bad(c->seg_bad, c->cpl) & (1u << sr))) {
+                if (c->cpl == 0 && !pop && !null && (sr == SEG_DS || sr == SEG_ES) &&
+                    try_compat_copy_window(sr, (u16)sel, d, old_seg_bad))
+                    return;
+                stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 13, sel, d); // TCG makes the load, and keeps the vCPU until the register changes
+            }
         }
     } else if (sr != SEG_SS) {
         seg_note(sr, got ? d : 0, (u16)sel);
     }
     c->seg_sel[sr] = (u16)sel;
+    if (sr == SEG_ES || sr == SEG_DS || sr == SEG_FS || sr == SEG_GS) {
+        u32 bit = 1u << sr;
+        c->seg_fast_mask &= ~bit;
+        if (!null && got && !(sel & 4u) && !(c->gdtr_base & 7ULL) &&
+            (d & DESC_S) && (d & DESC_P) && (!(d & DESC_CODE) || (d & DESC_RW)) &&
+            desc_dpl(d) == 3 &&
+            !(engine_compat_segments_bad(c->seg_bad, 3) & bit) &&
+            !(engine_compat_segments_bad(c->seg_bad, 0) & bit) &&
+            (sr != SEG_GS || desc_base(d) == 0)) {
+            c->seg_fast_desc[sr] = (sr == SEG_FS) ? (d & 0x00FFFF000000FFFFULL) : d;
+            c->seg_fast_mask |= bit;
+        }
+    }
     // The exposed CPU is Intel: a null FS/GS load clears the hidden base
     // even in 64-bit code. Tiger expects this in its return trampoline.
     if (sr >= SEG_FS)
@@ -7876,7 +9153,7 @@ static void do_mov_cr_write(void) {
             }
             fp_trap_sync();
             mon_sync_fp_mode();
-            if ((old_cr0 ^ v) & 0xCULL) {
+            if ((old_cr0 ^ v) & (0xCULL | (1ULL << 16))) {
                 view_switch(cr3_key(c->cr3), view_mode());
                 u64 next = next_rip_lit();
                 if (c->hybrid && dr_state_needs_tcg(c->dr))
@@ -7951,6 +9228,7 @@ static void do_mov_cr_write(void) {
 #define MSR_FS 0xC0000100u
 #define MSR_GS 0xC0000101u
 #define MSR_KGS 0xC0000102u
+#define MSR_TSC_AUX 0xC0000103u
 #define MSR_TSC 0x10u
 #define MSR_APIC_BASE 0x1Bu
 #define MSR_CORE_THREAD_COUNT 0x35u
@@ -8057,8 +9335,9 @@ static inline bool hv_fast_stimer_base_ready(void) {
     return c->hybrid && hv_active() &&
            (__atomic_load_n(&hv_blk->fast_stimer_ctl, __ATOMIC_ACQUIRE) & 1u) != 0 &&
            (hv_blk->feat_eax & HV_FEAT_SYNTIMERS) != 0 &&
-           __atomic_load_n(&c->hybrid_apic_active, __ATOMIC_ACQUIRE) != 0 &&
-           __atomic_load_n(&c->hybrid_apic_vapic, __ATOMIC_ACQUIRE) == 0;
+           (__atomic_load_n(&c->apic_enabled, __ATOMIC_ACQUIRE) != 0 ||
+            (__atomic_load_n(&c->hybrid_apic_active, __ATOMIC_ACQUIRE) != 0 &&
+             __atomic_load_n(&c->hybrid_apic_vapic, __ATOMIC_ACQUIRE) == 0));
 }
 
 static inline bool hv_fast_stimer_direct_ready(void) {
@@ -8108,10 +9387,8 @@ static inline void hv_stimer_sync_reset(void) {
         HvStimerHandoff *h = &hv_blk->stimer_handoff[cpu_index()];
         __atomic_store_n(&h->handoff_mask, 0u, __ATOMIC_RELEASE);
         h->handoff_pending_mask = 0u;
-        if (me->stimer_vtimer_armed) {
-            WSR(cntv_ctl_el0, 2);
-            me->stimer_vtimer_armed = false;
-        }
+        if (me->stimer_vtimer_armed)
+            vtimer_arm_earliest();
     }
 }
 
@@ -8242,26 +9519,10 @@ static inline u64 hv_ns_to_deadline_cnt(u64 exp_ns, u64 now_ns, u64 now_cnt) {
     return dl ? dl : 1ULL;
 }
 
-static inline u64 hv_stimer_earliest_deadline(void) {
-    u64 best = 0;
-    for (int i = 0; i < 4; i++) {
-        u64 d = me->stimer[i].deadline_cnt;
-        if (d != 0 && (best == 0 || d < best))
-            best = d;
-    }
-    return best;
-}
+
 
 static void hv_stimer_rearm_vtimer(void) {
-    u64 best = hv_stimer_earliest_deadline();
-    if (best != 0) {
-        WSR(cntv_cval_el0, best);
-        WSR(cntv_ctl_el0, 1);
-        me->stimer_vtimer_armed = true;
-    } else if (me->stimer_vtimer_armed) {
-        WSR(cntv_ctl_el0, 2);
-        me->stimer_vtimer_armed = false;
-    }
+    vtimer_arm_earliest();
 }
 
 static void hv_stimer_deliver_local(int idx, u64 now_ns, u64 now_cnt) {
@@ -8359,10 +9620,8 @@ static void hv_stimer_check(void) {
         }
     }
     if (!any_active) {
-        if (me->stimer_vtimer_armed) {
-            WSR(cntv_ctl_el0, 2);
-            me->stimer_vtimer_armed = false;
-        }
+        if (__atomic_load_n(&c->hv_stimer_deadline_cnt, __ATOMIC_RELAXED) != 0)
+            vtimer_arm_earliest();
         return;
     }
     u64 now_cnt = RSR(cntvct_el0);
@@ -8377,7 +9636,7 @@ static void hv_stimer_check(void) {
             st->deadline_cnt = hv_ns_to_deadline_cnt(st->exp_ns, now_ns, now_cnt);
         }
     }
-    hv_stimer_rearm_vtimer();
+    vtimer_arm_earliest();
 }
 
 static void hv_stimer_flush_one_to_host(int idx) {
@@ -8929,7 +10188,7 @@ static bool hv_wrmsr(u32 m, u64 v) {
             if (!(feat & HV_FEAT_APIC_ACCESS))
                 return false;
             hvc->stat_msr_eoi++;
-            if (c->hybrid) {
+            if (c->hybrid && !c->apic_enabled) {
                 bool fast = false;
                 hybrid_apic_eoi_fast(&fast);
                 if (fast)
@@ -8948,7 +10207,7 @@ static bool hv_wrmsr(u32 m, u64 v) {
             u32 hi = (u32)(v >> 32);
             c->apic_icr_hi = hi;
             c->apic_icr_lo = lo & ~0x1000u; // delivery status always idle
-            if (c->hybrid) {
+            if (c->hybrid && !c->apic_enabled) {
                 if (!hybrid_try_fast_icr(hi, lo)) {
                     c->req_a[0] = ((u64)hi << 32) | lo;
                     hostcall(HC_APIC_ICR);
@@ -8963,7 +10222,7 @@ static bool hv_wrmsr(u32 m, u64 v) {
             if (!(feat & HV_FEAT_APIC_ACCESS))
                 return false;
             hvc->stat_msr_tpr_w++;
-            if (c->hybrid) {
+            if (c->hybrid && !c->apic_enabled) {
                 hybrid_apic_tpr_write((u32)v & 0xffu);
             } else {
                 c->apic_tpr = (u32)v & 0xffu;
@@ -9015,7 +10274,7 @@ static bool hv_wrmsr(u32 m, u64 v) {
                             return false;
                         }
                         u64 v_masked = v & HV_STIMER_CFG_VALID_MASK;
-                        st->checked_host_cfg = false;
+                        st->checked_host_cfg = (v_masked == 0 || c->apic_enabled != 0);
                         if (st->fast_owned) {
                             if (v_masked == 0) {
                                 st->config = 0;
@@ -9052,7 +10311,8 @@ static bool hv_wrmsr(u32 m, u64 v) {
                             c->req_a[0] = HV_MSR_STIMER0_COUNT + (u32)idx * 2u;
                             c->req_a[1] = saved_cnt;
                             hostcall(HC_WRMSR);
-                        } else if (hv_fast_stimer_cfg_ready(v_masked) && v_masked != 0) {
+                        } else if (v_masked != 0 && hv_fast_stimer_cfg_ready(v_masked)) {
+                            st->checked_host_cfg = true;
                             // One-time handoff from QEMU: read any pre-written COUNT and disarm QEMU QEMUTimer.
                             c->req_a[0] = HV_MSR_STIMER0_COUNT + (u32)idx * 2u;
                             hostcall(HC_RDMSR);
@@ -9083,9 +10343,10 @@ static bool hv_wrmsr(u32 m, u64 v) {
                             st->checked_host_cfg = true;
                             if (!c->req_r[1]) {
                                 u64 hcfg = c->req_r[0] & HV_STIMER_CFG_VALID_MASK;
-                                // Only reclaim direct-mode STIMERs on COUNT write; message-mode timers may carry
-                                // an undelivered pending expiration on QEMU that cannot be queried via MSR.
-                                if (hcfg != 0 && (hcfg & HV_STIMER_CFG_DIRECT_MODE) && hv_fast_stimer_cfg_ready(hcfg)) {
+                                // A legacy QEMU-owned message timer can have an unqueryable
+                                // pending expiration. A managed APIC imports those via the handoff.
+                                if (hcfg != 0 && (c->apic_enabled || (hcfg & HV_STIMER_CFG_DIRECT_MODE)) &&
+                                    hv_fast_stimer_cfg_ready(hcfg)) {
                                     c->req_a[0] = cfg_msr;
                                     c->req_a[1] = 0;
                                     hostcall(HC_WRMSR);
@@ -9301,6 +10562,22 @@ static bool msr_is_zero_read(u32 m) {
         case 0x638u: case 0x639u: case 0x641u:
         case 0x648u: case 0x649u: case 0x64au: case 0x64bu: case 0x64eu: case 0x650u:
         case 0x770u:
+        case 0x199u: // IA32_PERF_CTL
+        case 0x1D9u: // IA32_DEBUGCTL
+        case 0x3F8u: // PKG_C3_RESIDENCY
+        case 0x3F9u: // PKG_C6_RESIDENCY
+        case 0x3FAu: // PKG_C7_RESIDENCY
+        case 0x3FCu: // CORE_C3_RESIDENCY
+        case 0x3FDu: // CORE_C6_RESIDENCY
+        case 0x3FEu: // CORE_C7_RESIDENCY
+        case 0x60Du: // PKG_C2_RESIDENCY
+        case 0x61Du: // MSR_DRAM_POWER_INFO
+        case 0x621u: // MSR_PKG_CST_CONFIG_CONTROL
+        case 0x630u: // PKG_C8_RESIDENCY
+        case 0x631u: // PKG_C9_RESIDENCY
+        case 0x632u: // PKG_C10_RESIDENCY
+        case 0x690u: // MSR_CORE_PERF_LIMIT_REASONS
+        case 0x6B0u: // MSR_RING_PERF_LIMIT_REASONS
             return true;
         default:
             return false;
@@ -9310,6 +10587,26 @@ static bool msr_is_zero_read(u32 m) {
 // Sensor/perf MSRs verified to hit `default: break;` (no-op) in QEMU helper_wrmsr.
 static bool msr_is_noop_write(u32 m) {
     return m == 0x150u || m == 0x38du || m == 0x38fu;
+}
+
+// Older machine integrations own IA32_TSC_AUX and handle writes on
+// fallback. For callers without that MSR callback, EngineX86State is
+// authoritative, just as it is for a standalone vCPU.
+static bool tsc_aux_host_owned(void) {
+    if (!c->hybrid)
+        return false;
+    if (!me->tsc_aux_valid) {
+        c->req_a[0] = MSR_TSC_AUX;
+        hostcall(HC_RDMSR);
+        me->tsc_aux = (u32)c->req_r[0];
+        me->tsc_aux_host = !c->req_r[1];
+        me->tsc_aux_valid = true;
+    }
+    return me->tsc_aux_host;
+}
+
+static u32 tsc_aux_read(void) {
+    return tsc_aux_host_owned() ? me->tsc_aux : (u32)c->tsc_aux;
 }
 
 // The MSRs that live here in hybrid mode. Everything else is QEMU's.
@@ -9326,7 +10623,7 @@ static bool msr_is_host_freq(u32 m) {
 }
 
 static bool msr_is_monitors_read(u32 m) {
-    return msr_is_monitors(m) || m == MSR_TSC ||
+    return msr_is_monitors(m) || m == MSR_TSC || m == MSR_TSC_AUX ||
            (m == MSR_APIC_BASE && c->hybrid_apic_base_msr != 0) ||
            (m == MSR_CORE_THREAD_COUNT && c->msr_core_thread_count != 0) ||
            ((m == 0x10au || m == 0x48u || m == 0x49u) && c->msr_arch_capabilities != 0) ||
@@ -9336,7 +10633,7 @@ static bool msr_is_monitors_read(u32 m) {
 }
 
 static bool msr_is_monitors_write(u32 m) {
-    return msr_is_monitors(m) || msr_is_hv_range(m) ||
+    return msr_is_monitors(m) || msr_is_hv_range(m) || (m == MSR_TSC_AUX && !tsc_aux_host_owned()) ||
            ((m == 0x48u || m == 0x49u) && c->msr_arch_capabilities != 0) ||
            m == 0xe7u || m == 0xe8u ||
            msr_is_noop_write(m);
@@ -9346,6 +10643,9 @@ static bool rdmsr(u32 m, u64 *v) {
     if (msr_is_hv_range(m))
         return hv_rdmsr(m, v);
     switch (m) {
+        case MSR_TSC_AUX:
+            *v = tsc_aux_read();
+            return true;
         case MSR_EFER:
             *v = c->efer;
             return true;
@@ -9428,6 +10728,11 @@ static bool wrmsr(u32 m, u64 v) {
     if (c->hybrid && msr_is_noop_write(m))
         return true;
     switch (m) {
+        case MSR_TSC_AUX:
+            if (v >> 32)
+                return false;
+            c->tsc_aux = v;
+            return true;
         case MSR_EFER: {
             u64 changed = c->efer ^ v;
             // LMA (bit 10) is hardware-maintained read-only; LME (bit 8) changes while CR0.PG=1 are rejected before wrmsr.
@@ -9529,6 +10834,7 @@ static void mxcsr_apply(u32 v) {
         fpsr |= 128;
     WSR(S3_3_C4_C4_1, fpsr);
     c->mxcsr = v & 0xFFC0;
+    x87_fast_sync();
 }
 
 static u32 mxcsr_read(void) {
@@ -9554,6 +10860,7 @@ static u32 mxcsr_read(void) {
 static void fp_trap_sync(void) {
     WSR(cpacr_el1, 3ULL << 20);
     __asm__ volatile("isb");
+    x87_fast_sync();
 }
 
 // Reads the flags as data for a helper; PF and AF stay in their lazy form.
@@ -9799,17 +11106,37 @@ static void h_shd(void) {
 static bool udiv128(u64 hi, u64 lo, u64 d, u64 *q, u64 *r) {
     if (!d || hi >= d)
         return false;
-    u64 rem = hi, quo = 0;
-    for (int i = 63; i >= 0; i--) {
-        bool top = rem >> 63;
-        rem = rem << 1 | ((lo >> i) & 1);
-        if (top || rem >= d) {
-            rem -= d;
-            quo |= 1ULL << i;
-        }
+    if (!hi) {
+        *q = lo / d;
+        *r = lo % d;
+        return true;
     }
-    *q = quo;
-    *r = rem;
+    u32 s = (u32)__builtin_clzll(d);
+    u64 v = d << s;
+    u64 vn1 = v >> 32, vn0 = (u32)v;
+    u64 un64 = s ? ((hi << s) | (lo >> (64 - s))) : hi;
+    u64 un10 = lo << s;
+    u64 un1 = un10 >> 32, un0 = (u32)un10;
+
+    u64 q1 = un64 / vn1, rhat = un64 - q1 * vn1;
+    while (q1 >= (1ULL << 32) || q1 * vn0 > ((rhat << 32) | un1)) {
+        q1--;
+        rhat += vn1;
+        if (rhat >= (1ULL << 32))
+            break;
+    }
+    u64 un21 = (un64 << 32) + un1 - q1 * v;
+
+    u64 q0 = un21 / vn1;
+    rhat = un21 - q0 * vn1;
+    while (q0 >= (1ULL << 32) || q0 * vn0 > ((rhat << 32) | un0)) {
+        q0--;
+        rhat += vn1;
+        if (rhat >= (1ULL << 32))
+            break;
+    }
+    *q = (q1 << 32) | q0;
+    *r = ((un21 << 32) + un0 - q0 * v) >> s;
     return true;
 }
 
@@ -10085,10 +11412,46 @@ static bool retry_unknown_code_fetch(void) {
     return true;
 }
 
+static void do_lsl_lar(bool is_lsl) {
+    c->spsr &= ~NZCV_Z;
+    c->x[R_S1] = 0;
+    u32 sel = (u32)c->x[R_S0] & 0xffffu;
+    if (!(sel & ~3u))
+        return;
+    u64 d;
+    if (!desc_read(sel, &d))
+        return;
+    u32 rpl = sel & 3u, dpl = desc_dpl(d);
+    if (d & DESC_S) {
+        bool conforming = (d & DESC_CODE) && (d & DESC_CONFORMING);
+        if (!conforming && (dpl < c->cpl || dpl < rpl))
+            return;
+    } else {
+        u32 type = (u32)((d >> 40) & 0xfu);
+        bool valid_type = (type == 2u || type == 9u || type == 11u || (!is_lsl && type == 12u));
+        u32 lim = (sel & 4u) ? c->ldt_limit : c->gdtr_limit;
+        if (is_legacy32() && (type == 1u || type == 3u || (!is_lsl && (type == 4u || type == 5u))))
+            valid_type = true;
+        if (!valid_type || ((sel & 4u) && type != 12u && !is_legacy32()) ||
+            (sel & ~7u) + (is_legacy32() ? 7u : 15u) > lim || dpl < c->cpl || dpl < rpl)
+            return;
+    }
+    c->x[R_S0] = is_lsl ? desc_limit(d) : ((d >> 32) & 0x00F0FF00ULL);
+    c->x[R_S1] = 1;
+    c->spsr |= NZCV_Z;
+}
+
 void mon_sync(void) {
-    u64 prof_t0 = c->profile_el1_ticks ? RSR(cntvct_el0) : 0;
+    u64 prof_t0 = (c->profile_el1_ticks || c->profile_el1) ? RSR(cntvct_el0) : 0;
     u64 prof_hvc0 = c->profile_el1_ticks ? me->hvc_ticks_local : 0;
+    me->deopt_synced = false;
     me->t2_synced = false;
+    u64 prof_pt = 0, prof_fill = 0, prof_dev = 0;
+    if (__builtin_expect(c->profile_el1, 0)) {
+        prof_pt = c->stat_pt_writes;
+        prof_fill = c->stat_fills;
+        prof_dev = c->stat_mmio + c->stat_mmio_vm;
+    }
     u32 ec = (u32)(c->esr >> 26);
     me->trap_pc = (ec == 0x15U) ? (c->elr - 4ULL) : c->elr;
     u32 n = (u32)c->esr & 0xffff;
@@ -10444,7 +11807,12 @@ void mon_sync(void) {
             case SVC_RDRAND: {
                 u64 sz = c->x[R_S1];
                 c->req_a[0] = (sz == 2 || sz == 4 || sz == 8) ? sz : 8;
-                hostcall(HC_RDRAND);
+                if (c->rdrand_left) {
+                    c->req_r[0] = c->rdrand_buf[--c->rdrand_left];
+                    c->req_r[1] = 1;
+                } else {
+                    hostcall(HC_RDRAND);
+                }
                 bool ok = c->req_r[1] != 0;
                 u64 z = ok ? c->req_r[0] : 0ULL;
                 c->x[R_S0] = sz == 2 ? (u16)z : sz == 4 ? (u32)z : z;
@@ -10458,13 +11826,7 @@ void mon_sync(void) {
                 break;
             }
             case SVC_RDPID: {
-                if (c->hybrid && !me->tsc_aux_valid) {
-                    c->req_a[0] = 0xC0000103u; // IA32_TSC_AUX
-                    hostcall(HC_RDMSR);
-                    me->tsc_aux = c->req_r[1] ? 0u : (u32)c->req_r[0];
-                    me->tsc_aux_valid = true;
-                }
-                c->x[R_S0] = c->hybrid ? me->tsc_aux : 0u;
+                c->x[R_S0] = tsc_aux_read();
                 break;
             }
             case SVC_XGETBV1: {
@@ -10514,9 +11876,15 @@ void mon_sync(void) {
                         me->hlt_sleep_enter_cnt = 0;
                         me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, wake_delta, true);
                     }
-                    // Fall back to TCG FB_HLT when IF=0 (e.g. cli;hlt waiting on NMI/INIT/SIPI/shutdown)
-                    // or while single-stepping.
-                    if (!(c->rflags_sys & RF_IF) || (c->rflags_sys & RF_TF) || c->stepping || me->shadow_stepping) {
+                    // A managed APIC may already be stepping through STI's shadow
+                    // to reach this HLT. The SVC is the end of that instruction.
+                    // Keep the guest shadow intact until delivery or host resync.
+                    bool managed_shadow = c->apic_enabled && !pt_step_slot &&
+                                          me->shadow_stepping && c->irq_shadow_rip == hlt_rip;
+                    if (managed_shadow)
+                        step_off();
+                    if (!(c->rflags_sys & RF_IF) || (c->rflags_sys & RF_TF) ||
+                        c->stepping || (me->shadow_stepping && !managed_shadow)) {
                         me->hlt_sleep_enter_cnt = RSR(cntvct_el0);
                         stop(STOP_FALLBACK, hlt_rip, FB_HLT, 0, 0);
                     }
@@ -10525,7 +11893,7 @@ void mon_sync(void) {
                     if (!__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) && me->hlt_poll_cur > 0) {
                         __atomic_store_n(&c->hybrid_hlt_polling, 1u, __ATOMIC_SEQ_CST);
                         u64 until = entry_cnt + me->hlt_poll_cur;
-                        u64 st_dl = hv_stimer_earliest_deadline();
+                        u64 st_dl = hlt_deadline();
                         if (st_dl != 0 && st_dl < until)
                             until = st_dl;
                         while (!apic_host_irr_any() &&
@@ -10541,6 +11909,7 @@ void mon_sync(void) {
                             break;
                         }
                     }
+                    rflags_sync_deferred();
                     // Flush lazy T2/FEX/x87 state once before HC_HLT so any boundary return exposes exact state.
                     t2_sync_on_trap();
                     if (c->x[R_FS] == (u64)c + 32768ULL)
@@ -10561,10 +11930,10 @@ void mon_sync(void) {
                             host_resync();
                             break;
                         }
-                        u64 st_dl = hv_stimer_earliest_deadline();
+                        u64 st_dl = hlt_deadline();
                         // Mask hardware vtimer while sleeping in HC_HLT: hvdbt_wait(deadline_ns) owns the sleep wakeup,
                         // preventing a redundant HV_EXIT_REASON_VTIMER_ACTIVATED right after waking at deadline.
-                        if (me->stimer_vtimer_armed)
+                        if (st_dl)
                             WSR(cntv_ctl_el0, 2);
                         // Publish a non-destructive handoff snapshot in case HC_HLT exits as .boundary(hlt_rip).
                         hv_stimer_snapshot_handoff();
@@ -10575,12 +11944,14 @@ void mon_sync(void) {
                         }
                         c->hlt_boundary_next_rip = next;
                         c->req_a[0] = next;
-                        c->req_a[1] = st_dl;   // EL1 direct-mode/msg-mode STIMER deadline in cntvct_el0 ticks (0 = no deadline)
+                        c->req_a[1] = st_dl;   // Earliest APIC/STIMER deadline in cntvct_el0 ticks (0 = no deadline)
                         c->req_a[2] = hlt_rip; // boundary RIP if HC_HLT yields to QEMU without retiring HLT
                         c->halted = 1;
                         u64 sleep_start = RSR(cntvct_el0);
                         hostcall(HC_HLT);
                         c->halted = 0;
+                        if (c->apic_enabled)
+                            vtimer_arm_earliest();
                         if (c->req_r[1] == 2ULL) {
                             // Engine.swift returned .boundary(rip: hlt_rip) and QEMU re-entered via setState(req_r[0]).
                             hv_stimer_commit_staged_after_boundary();
@@ -10605,7 +11976,7 @@ void mon_sync(void) {
                         if (!apic_ready_vector() && !c->irq_pending &&
                             !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
                             !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
-                            u64 rem_dl = hv_stimer_earliest_deadline();
+                            u64 rem_dl = hlt_deadline();
                             u64 now_c = RSR(cntvct_el0);
                             if (rem_dl != 0 && rem_dl > now_c && (rem_dl - now_c) <= 1200ULL) {
                                 while (RSR(cntvct_el0) < rem_dl &&
@@ -10658,7 +12029,7 @@ void mon_sync(void) {
                 switch (leaf) {
                     case 0x00u: case 0x01u: case 0x02u: case 0x03u:
                     case 0x05u: case 0x06u: case 0x08u: case 0x09u:
-                    case 0x0Cu: case 0x11u: case 0x13u:
+                    case 0x0Cu: case 0x0Eu: case 0x11u: case 0x13u:
                     case 0x15u: case 0x16u:
                     case 0x80000000u: case 0x80000001u: case 0x80000002u:
                     case 0x80000003u: case 0x80000004u: case 0x80000005u:
@@ -10715,13 +12086,7 @@ void mon_sync(void) {
                 c->x[0] = (u32)t;
                 c->x[2] = t >> 32;
                 if (n == SVC_RDTSCP) {
-                    if (c->hybrid && !me->tsc_aux_valid) {
-                        c->req_a[0] = 0xC0000103u; // IA32_TSC_AUX
-                        hostcall(HC_RDMSR);
-                        me->tsc_aux = c->req_r[1] ? 0u : (u32)c->req_r[0];
-                        me->tsc_aux_valid = true;
-                    }
-                    c->x[1] = c->hybrid ? me->tsc_aux : 0u;
+                    c->x[1] = tsc_aux_read();
                 }
                 break;
             }
@@ -10732,6 +12097,15 @@ void mon_sync(void) {
                 }
                 u64 v;
                 u32 msr = (u32)c->x[1];
+                if (msr >= 0x800 && msr <= 0x83F && c->apic_enabled && c->apic_x2apic) {
+                    if (vapic_read_reg((msr - 0x800) << 4, &v, true)) {
+                        c->x[0] = (u32)v;
+                        c->x[2] = v >> 32;
+                        break;
+                    }
+                    x86_gp0();
+                    break;
+                }
                 if (c->hybrid && !msr_is_monitors_read(msr))
                     stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_RDMSR, msr, 0);
                 if (!rdmsr(msr, &v)) {
@@ -10754,6 +12128,11 @@ void mon_sync(void) {
                     if (c->hybrid)
                         stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_WRMSR, msr, 0);
                     x86_gp0();
+                    break;
+                }
+                if (msr >= 0x800 && msr <= 0x83F && c->apic_enabled && c->apic_x2apic) {
+                    if (!vapic_write_reg((msr - 0x800) << 4, val, true))
+                        x86_gp0();
                     break;
                 }
                 if (c->hybrid && !msr_is_monitors_write(msr)) {
@@ -10860,6 +12239,7 @@ void mon_sync(void) {
             case SVC_LGDT:
                 c->gdtr_base = is_legacy32() ? (u32)c->x[R_S0] : c->x[R_S0];
                 c->gdtr_limit = (u32)c->x[R_S1];
+                c->seg_fast_mask = 0;
                 break;
             case SVC_LIDT:
                 c->idtr_base = is_legacy32() ? (u32)c->x[R_S0] : c->x[R_S0];
@@ -10941,31 +12321,12 @@ void mon_sync(void) {
                     c->spsr &= ~(1ULL << 30);
                 break;
             }
-            case SVC_LSL: {
-                u32 sel = (u32)c->x[R_S0] & 0xffffu;
-                u64 d = 0;
-                bool ok = false;
-                if ((sel & ~3u) && (!(sel & 4) || (c->ldtr & ~3u)) && desc_read(sel, &d)) {
-                    u32 dpl = desc_dpl(d), rpl = sel & 3;
-                    if (d & DESC_S) {
-                        ok = ((d & DESC_CODE) && (d & DESC_CONFORMING)) || (c->cpl <= dpl && rpl <= dpl);
-                    } else {
-                        u32 type = (u32)(d >> 40) & 0xfu;
-                        ok = (type == 1 || type == 2 || type == 3 || type == 9 || type == 11) &&
-                             c->cpl <= dpl && rpl <= dpl;
-                    }
-                }
-                if (ok) {
-                    u32 lim = (u32)((d & 0xffffULL) | ((d >> 32) & 0xf0000ULL));
-                    if (d & (1ULL << 55))
-                        lim = (lim << 12) | 0xfffu;
-                    c->x[R_S0] = lim;
-                    c->spsr |= (1ULL << 30);
-                } else {
-                    c->spsr &= ~(1ULL << 30);
-                }
+            case SVC_LSL:
+                do_lsl_lar(true);
                 break;
-            }
+            case SVC_LAR:
+                do_lsl_lar(false);
+                break;
             case SVC_LLDT: {
                 u64 d[2] = {0, 0};
                 u32 sel = (u32)c->x[R_S0] & 0xffff, idx = sel & ~7u;
@@ -10983,6 +12344,7 @@ void mon_sync(void) {
                     c->ldtr = (u16)sel;
                     c->ldt_base = (sel & ~3u) ? desc_base(d[0]) : 0;
                     c->ldt_limit = (sel & ~3u) ? (u32)desc_limit(d[0]) : 0;
+                    c->seg_fast_mask = 0;
                     break;
                 }
                 if ((sel & ~3u) && ((sel & 4) || idx + 15 > c->gdtr_limit || !guest_read(c->gdtr_base + idx, d, 16, 0) || ((d[0] >> 40) & 0x1f) != 2)) {
@@ -10992,6 +12354,7 @@ void mon_sync(void) {
                 c->ldtr = (u16)sel;
                 c->ldt_base = desc_base(d[0]) | d[1] << 32;
                 c->ldt_limit = (u32)desc_limit(d[0]);
+                c->seg_fast_mask = 0;
                 break;
             }
             case SVC_SLDT:
@@ -11135,9 +12498,15 @@ void mon_sync(void) {
                 }
                 c->x[R_S0] = mxcsr_read();
                 break;
+            case SVC_XSAVE:
+                c->x[R_S2] |= 2;
+                // fall through
             case SVC_FXSAVE:
                 do_fx(true);
                 break;
+            case SVC_XRSTOR:
+                c->x[R_S2] |= 2;
+                // fall through
             case SVC_FXRSTOR:
                 do_fx(false);
                 if (!(c->cr4 & (1ULL << 18)) || !(c->xcr0 & 4ULL))
@@ -11146,6 +12515,29 @@ void mon_sync(void) {
                     mon_ymm_zero();
                 mon_sync_fp_mode();
                 view_switch(cr3_key(c->cr3), view_mode());
+                break;
+            case SVC_XSETBV: {
+                u64 val = (u64)(u32)c->x[2] << 32 | (u32)c->x[0];
+                if (!(c->cr4 & (1ULL << 18))) {
+                    x86_ud();
+                    break;
+                }
+                if (c->cpl != 0 || (u32)c->x[1] != 0 || !(val & 1ULL) || (val & ~7ULL) || ((val & 4ULL) && !(val & 2ULL))) {
+                    x86_gp0();
+                    break;
+                }
+                u32 old_mode = view_mode();
+                c->xcr0 = val;
+                mon_sync_fp_mode();
+                if (view_mode() != old_mode) {
+                    u64 next = next_rip_lit();
+                    view_switch(cr3_key(c->cr3), view_mode());
+                    c->elr = translate_here(next, 0, 0, false);
+                }
+                break;
+            }
+            case SVC_X87_FLUSH_D:
+                x87_flush_fast_cache();
                 break;
             case SVC_X87:
                 x87_op();
@@ -11238,6 +12630,8 @@ void mon_sync(void) {
     } else if (ec == 0x07) { // defensive fallback: CPACR_EL1.FPEN=3 is permanently on
         c->stat_nm++;
         deliver(7, 0, false, rip_here(c->elr), false);
+    } else if (ec == 0x30) { // hardware breakpoint at target x86 boundary
+        bp_off();
     } else if (ec == 0x32) { // software step
         if (pt_step_slot)
             shadow_write_finish();
@@ -11249,7 +12643,22 @@ void mon_sync(void) {
     // An invalidated block's entry trap relinks the same x86 instruction;
     // it has not executed even if the new ARM PC is an exact x86 boundary.
     // A retryable data abort or internal REP service can also make no progress.
-    exit_check(ec == 0x32 || (ec == 0x15 && !page_rep && n != SVC_DEAD && n != SVC_VM3D_HWVSYNC), false);
+    exit_check(ec == 0x30 || ec == 0x32 || (ec == 0x15 && !page_rep && n != SVC_DEAD && n != SVC_X87_FLUSH_D && n != SVC_VM3D_HWVSYNC), false);
+    if (__builtin_expect(c->profile_el1, 0)) {
+        u64 dt = RSR(cntvct_el0) - prof_t0;
+        if (ec == 0x15) {
+            c->prof_svc_ticks[n & 127] += dt;
+        } else if (ec == 0x24) {
+            u32 k = c->stat_pt_writes != prof_pt ? 0 : c->stat_fills != prof_fill ? 1 :
+                    c->stat_mmio + c->stat_mmio_vm != prof_dev ? 2 : 3;
+            c->prof_abort_ticks[k] += dt;
+            c->prof_abort_n[k]++;
+            if (k == 1) {
+                u64 far = c->far;
+                c->prof_fill_kind[(far >> 47) ? 2 : engine_shared_user_address(far) ? 1 : far < (1ULL << 32) ? 3 : 0]++;
+            }
+        }
+    }
     if (c->profile_el1_ticks) {
         u64 total = RSR(cntvct_el0) - prof_t0;
         u64 hvc_dt = me->hvc_ticks_local - prof_hvc0;
@@ -11263,8 +12672,10 @@ void mon_sync(void) {
 }
 
 void mon_irq(void) {
-    u64 prof_t0 = c->profile_el1_ticks ? RSR(cntvct_el0) : 0;
+    c->irq_ack_gen++;
+    u64 prof_t0 = (c->profile_el1_ticks || c->profile_el1) ? RSR(cntvct_el0) : 0;
     u64 prof_hvc0 = c->profile_el1_ticks ? me->hvc_ticks_local : 0;
+    me->deopt_synced = false;
     me->t2_synced = false;
     me->trap_pc = c->elr;
     if (me->smc_held)
@@ -11285,6 +12696,10 @@ void mon_irq(void) {
         sync_host_irq(true);
     apic_merge_host();
     exit_check(false, c->hybrid);
+    if (__builtin_expect(c->profile_el1, 0)) {
+        c->prof_irq_ticks += RSR(cntvct_el0) - prof_t0;
+        c->prof_irq_n++;
+    }
     if (c->profile_el1_ticks) {
         u64 total = RSR(cntvct_el0) - prof_t0;
         u64 hvc_dt = me->hvc_ticks_local - prof_hvc0;
@@ -11294,6 +12709,7 @@ void mon_irq(void) {
 }
 
 void mon_fiq(void) {
+    me->deopt_synced = false;
     me->t2_synced = false;
     me->trap_pc = c->elr;
     stop(STOP_MONITOR_FAULT, 0, 0, 0, c->elr);
@@ -11307,7 +12723,19 @@ void mon_init(void) {
         for (int i = 0; i < 8; i++)
             c->x[i] = (u32)c->x[i];
     zap_why = KILL_RECLAIM;
-    c->irq_shadow_rip = ~0ULL;
+    me->deopt_synced = false;
+    if (c->irq_shadow_rip != entry)
+        c->irq_shadow_rip = ~0ULL;
+    c->seg_fast_mask = 0;
+    me->hw_bp_active = false;
+    me->hw_bp_ok = false;
+    u64 dfr0 = RSR(id_aa64dfr0_el1);
+    if (((dfr0 >> 12) & 0xf) >= 1) {
+        WSR(dbgbcr0_el1, 0);
+        WSR(dbgbvr0_el1, 0);
+        (void)RSR(dbgbvr0_el1);
+        me->hw_bp_ok = true;
+    }
     WSR(cntkctl_el1, 2); // EL0VCTEN: rdtsc in translated code reads the virtual counter
     u64 *desc_hole = (u64 *)PRIV(OFF_MON_DATA + (1ULL << 19));
     hole_entry_priv = desc_hole[0];

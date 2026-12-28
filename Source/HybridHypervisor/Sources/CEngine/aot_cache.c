@@ -254,6 +254,10 @@ uint64_t aot_compute_abi_hash(uint64_t build_stamp, uint64_t process_modes) {
     const uint64_t sig[] = {
         AOT_FORMAT_VERSION,
         AOT_EMITTER_EPOCH,
+        AOT_STUB_COUNT, STUB_OFF_X87_START, STUB_OFF_X87_END,
+        OFF_CONST, OFF_CONST_GF2P8_INV, offsetof(EngineCtx, aes_key_scratch),
+        offsetof(EngineCtx, x87_mode), offsetof(EngineCtx, x87_fast),
+        offsetof(EngineCtx, x87_turbo_tmp), offsetof(EngineCtx, x87_res_disabled),
         build_stamp,
         aot_build_id(),
         process_modes,

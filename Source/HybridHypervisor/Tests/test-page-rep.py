@@ -125,6 +125,7 @@ static u64 translate_here(u64 rip,u64 site,u32 kind,bool single){
  CHECK(rip==c->irq_shadow_rip&&site==head&&kind==SVC_DIRECT&&!single);return head+256;
 }
 static bool exit_progress,exit_called;
+static void mon_x87_prepare_enter(void){}
 static void exit_check(bool progress,bool refresh){
  CHECK(!refresh);exit_called=true;exit_progress=progress;
 }

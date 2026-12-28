@@ -22,7 +22,7 @@ extern "C" {
 
 #define AOT_MAGIC_STR "HVDBTAOT"
 #define AOT_FORMAT_VERSION 3U // same layout as 2, whose files can have a badly clustered index
-#define AOT_EMITTER_EPOCH 42U
+#define AOT_EMITTER_EPOCH 43U
 #define AOT_MAX_RELOCS_PER_BLOCK 512U
 #define AOT_DEFAULT_MAX_BYTES (512ULL << 20) // 512 MiB default disk budget (covers full OS + heavy workloads)
 #define AOT_NO_PATCH_WORD 0xFFFFU
@@ -154,7 +154,16 @@ typedef enum {
     AOT_STUB_REP_STOS = 8,
     AOT_STUB_REP_PAGE_MOVS = 9,
     AOT_STUB_REP_PAGE_STOS = 10,
-    AOT_STUB_COUNT = 11,
+    AOT_STUB_X87_FSIN,
+    AOT_STUB_X87_FCOS,
+    AOT_STUB_X87_FSINCOS,
+    AOT_STUB_X87_FPTAN,
+    AOT_STUB_X87_FPATAN,
+    AOT_STUB_X87_F2XM1,
+    AOT_STUB_X87_FYL2X,
+    AOT_STUB_X87_FYL2XP1,
+    AOT_STUB_X87_FSCALE,
+    AOT_STUB_COUNT,
 } AotStubId;
 
 // Compact 8-byte relocation entry.
@@ -256,6 +265,10 @@ typedef struct AotCache AotCache;
 #define AOT_PROCESS_T2_NO_LDP     (1ULL << 6)
 #define AOT_PROCESS_T2_NO_LICM    (1ULL << 7)
 #define AOT_PROCESS_T2_NO_SCHED   (1ULL << 8)
+#define AOT_PROCESS_RECIP_TABLES  (1ULL << 10)
+#define AOT_PROCESS_X87_TURBO     (1ULL << 11)
+#define AOT_PROCESS_X87_FOLD_SHIFT 12  // mask bits 0..2
+#define AOT_PROCESS_X87_STUBS_SHIFT 16
 #define AOT_PROCESS_X87_BALANCED  (1ULL << 9)
 
 // ---- Fast XXHash64 & Translator ABI Fingerprint ----

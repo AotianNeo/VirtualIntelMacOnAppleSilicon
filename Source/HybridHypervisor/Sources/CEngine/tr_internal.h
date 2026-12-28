@@ -136,6 +136,7 @@ enum {
     OP_AAD, // 32-bit BCD adjust before division (D5 imm8)
     OP_RDRAND, // sub 0 rdrand, 1 rdseed (0F C7 /6, /7)
     OP_RDPID, // F3 0F C7 /7 (returns IA32_TSC_AUX = 0)
+    OP_LAR, OP_XSETBV,
     OP_SERIALIZE, // 0F 01 E8 (dsb ish; isb)
 };
 
@@ -484,6 +485,7 @@ void emit_stop(u64 rip, const char *why);
 
 void emit_int(const Insn *in, int live); // every non-control x86 op
 void emit_mov_seg_el0(const Insn *in); // EL0 CPL=0 fast path for OP_MOV_SEG
+int emit_aes_chain(const Insn *list, int start_idx, int count, u32 **done_branch);
 void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
 void tr_alignment_forget(void); // emit_sse.c: drop block-local 16-byte alignment tracking
 void sse_mmx_cache_reset(void); // emit_sse.c: reset resident MMX cache across targets/x87/SSE/exits
@@ -506,6 +508,8 @@ bool emit_x87_fcom_fnstsw_jcc(const Insn *list, int idx, int count, const bool *
 int emit_x87_fldcw_fist_bracket(const Insn *list, int idx, int count, const bool *is_target,
                                 X87PcMapFn pcm_cb, void *pcm_ctx);
 void emit_x87_fstp_cvttsd2si(const Insn *in_fstp, int dst_gpr);
+void emit_x87_ftol2_body(const Insn *in, u32 flag_va, int spec_top, X87PcMapFn pcm_cb, void *pcm_ctx,
+                          u32 **cold_stack, u32 **cold_flag);
 void emit_x87_ftol2_sse_call(const Insn *in, int idx, u32 flag_va,
                              X87PcMapFn pcm_cb, void *pcm_ctx,
                              X87CallFn call_cb, void *call_ctx);
@@ -523,7 +527,27 @@ typedef struct {
     bool *overflow;
 } TrX87PcMapCtx;
 void tr_x87_pcm_cb(void *vctx, u64 insn_rip);
+void x87_set_emitter_mode(u32 mode);
+u32 x87_fold_mask(void);
+void emit_x87_store80_at_ad(int mm_reg, int exp_reg, int tmp_reg);
+void emit_recip(int d, int s, bool rsqrt, bool scalar);
+bool tr_alignment_known(const Insn *in, int bits);
+int x86_zydis_insn_len(const u8 *b, int avail, bool compat, bool *out_is_ud);
+int x86_zydis_format_insn(u64 rip, const u8 *b, int avail, bool compat, char *out, size_t out_sz);
+void tr_alignment_update(const Insn *in);
 int x87_emitter_mode(void);
+#define CALL_SUB_FTOL2_SSE 1
+#define tr_x87_mode ((u32)x87_emitter_mode())
+extern bool tr_x87_turbo, tr_recip_tables;
+extern u32 tr_x87_stubs_mask;
+void tr_ad_cache_forget(void);
+u32 *tr_internal_target(u64 target, int upto);
+bool tr_can_add_pending(void);
+void tr_add_pending(u32 *site, u64 target, int kind, int form);
+void emit_x87_res(const Insn *in);
+int emit_x87_try_fold_res(const Insn *list, int idx, int count, const bool *is_target,
+                          const u8 *live_after, u16 *zext8, u16 *zext16,
+                          X87PcMapFn pcm_cb, void *pcm_ctx, X87CallFn call_cb, void *call_ctx);
 bool x87_nonres_fast(void);
 void x87_set_resident_mode(bool resident);
 void ext_set_avx_mode(bool avx_cap, bool avx_active);

@@ -35,6 +35,9 @@ typedef struct {
     bool retain_shared_dead; // experimental/default off: preserve existing shared candidate hints across private-only resets
     bool profile_compile_inputs; // opt-in inert full-population analyzed-input recurrence census
     bool page_rep; // experimental/default off: new page-service stubs, otherwise scalar; never old bulk
+    bool share_user_pfn;
+    uint32_t x87_mode;
+    bool recip_tables;
 } TrConfig;
 
 typedef struct {
@@ -45,9 +48,11 @@ typedef struct {
     bool needs_flush; // multi-vCPU translation saw cache/table full and requires host parked flush + retry
     int key; // the translation domain of the target: tr_link needs it
     uint64_t unprotected; // nonzero: nothing translated, as this frame must be write-protected first (gpa + 1)
+    uint64_t page1; // non-sequential guest VA for frames[1], zero for the usual next page
 } TrResult;
 
 void tr_init(const TrConfig *config);
+void x86_zydis_register(void);
 
 // Per-vCPU paging mode bits for host instruction-fetch walks and block keying (thread-local on the calling vCPU thread).
 #define TR_WALK_LEGACY32 (1U << 0) // EFER.LMA == 0 (32-bit legacy protected mode)
@@ -96,6 +101,8 @@ int tr_invalidate_frame_ex(uint64_t arg0, uint32_t why, uint32_t len, uint32_t a
 // Invalidates the blocks of one view at one x86 page (its mapping changed). unmoved: the page still maps the same frame.
 // keeper: this view holds the marks of a shared domain. Other views forget the domain's blocks here but do not kill them.
 int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, bool keeper);
+int tr_invalidate_view_va_batch(const uint64_t *vas, const uint64_t *metas, uint32_t count);
+void tr_set_timing(bool on);
 // Empties a view's lookup table, leaving every block alive.
 void tr_view_forget(int view);
 // Forgets a view being reused for another address space: its own blocks and its lookup table.
@@ -155,6 +162,7 @@ typedef struct {
     uint64_t aot_reloc_failures, aot_eager_cc_links, aot_recorded_t1, aot_recorded_t2, aot_saves_ok, aot_saved_bytes, aot_reloc_ns;
     // Parallel lock-free translation pipeline counters (global, repeated per vCPU).
     uint64_t par_enabled, par_translates, par_fast_hits, par_dups, par_retries, par_fallbacks;
+    uint64_t killed_kernel[KILL_KINDS];
 } TrStats;
 TrStats tr_stats(void);
 void tr_aot_flush(void);

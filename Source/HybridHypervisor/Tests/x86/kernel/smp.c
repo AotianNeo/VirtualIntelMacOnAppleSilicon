@@ -366,13 +366,17 @@ static void test_atomics(u32 me) {
 }
 
 // ---- x86 memory order ----
+// Apple Silicon has 128-byte coherence lines. Sharing one between
+// round and y serializes a participant with the start signal, hiding
+// the store-buffering outcome that acts as our positive control.
 static struct {
-    volatile u64 x __attribute__((aligned(64)));
-    volatile u64 y __attribute__((aligned(64)));
-    volatile u64 round __attribute__((aligned(64)));
-    volatile u64 done __attribute__((aligned(64)));
-    volatile u64 stop __attribute__((aligned(64)));
-    volatile u64 r[4] __attribute__((aligned(64)));
+    volatile u64 x __attribute__((aligned(128)));
+    volatile u64 y __attribute__((aligned(128)));
+    volatile u64 round __attribute__((aligned(128)));
+    volatile u64 ready __attribute__((aligned(128)));
+    volatile u64 done __attribute__((aligned(128)));
+    volatile u64 stop __attribute__((aligned(128)));
+    volatile u64 r[4] __attribute__((aligned(128)));
 } lit;
 static bool tso_on;
 
@@ -407,7 +411,7 @@ static void litmus_mp(u32 me) {
 // The same through SSE stores and loads, which take another path through the translator.
 static void litmus_mp_sse(u32 me) {
     u64 reads = 3000000, bad = 0;
-    static volatile u64 sx[2] __attribute__((aligned(64))), sy[2] __attribute__((aligned(64)));
+    static volatile u64 sx[2] __attribute__((aligned(128))), sy[2] __attribute__((aligned(128)));
     barrier();
     if (me == 0) {
         sx[0] = sy[0] = lit.stop = 0;
@@ -440,7 +444,7 @@ static inline void spin(u64 n) {
         ;
 }
 static void shape_run(u32 me, int shape, u64 i, u64 *r) {
-    spin(me ? (i >> 6) & 15 : i & 63); // the second vCPU learns of the round one cache miss late, and this sweeps the windows across each other
+    spin(me ? i & 63 : (i >> 6) & 15); // CPU 0 sees ready one cache miss later. Sweep both windows across each other.
     volatile u64 *mine = me ? &lit.y : &lit.x, *other = me ? &lit.x : &lit.y;
     switch (shape) {
         case SHAPE_SB:
@@ -472,7 +476,7 @@ static u64 litmus_shape(u32 me, int shape, u64 rounds) {
     u64 hits = 0;
     barrier();
     if (me == 0)
-        lit.round = lit.done = 0;
+        lit.round = lit.ready = lit.done = 0;
     barrier();
     if (me > 1) {
         barrier();
@@ -480,12 +484,20 @@ static u64 litmus_shape(u32 me, int shape, u64 rounds) {
     }
     for (u64 i = 1; i <= rounds; i++) {
         u64 r = 0;
+        // Each participant resets the line the other is about to store.
+        // Both test stores then need ownership, giving the unfenced pair
+        // a chance to overlap while the reads still hit locally. Keep
+        // identical start conditions for all the paired litmus tests.
         if (me == 0) {
-            lit.x = lit.y = 0;
+            lit.y = 0;
             lit.round = i;
+            while (lit.ready != i)
+                ;
         } else {
             while (lit.round != i)
                 ;
+            lit.x = 0;
+            lit.ready = i;
         }
         shape_run(me, shape, i, &r);
         lit.r[me] = r;
@@ -516,7 +528,7 @@ static void litmus_iriw(u32 me) {
     if (me == 0)
         lit.round = lit.done = lit.stop = 0;
     barrier();
-    static volatile u64 arrived __attribute__((aligned(64)));
+    static volatile u64 arrived __attribute__((aligned(128)));
     if (me == 0)
         arrived = 0;
     barrier();
@@ -562,10 +574,21 @@ static void test_tso(u32 me) {
         return;
     litmus_mp(me);
     litmus_mp_sse(me);
-    u64 rounds = 400000, h;
-    h = litmus_shape(me, SHAPE_SB, rounds);
+    u64 rounds = 400000, h = 0;
+    // A legal store-buffering outcome is a sampling control. Give the
+    // participants more chances to overlap if scheduling masks it, but
+    // still fail if four batches never observe it.
+    for (u32 batch = 0; batch < 4; batch++) {
+        h += litmus_shape(me, SHAPE_SB, rounds);
+        if (me == 0) {
+            say("  store buffering, which x86 allows: seen ", h, " times in 400K rounds");
+            lit.stop = h != 0 || ncpus > 4;
+        }
+        barrier();
+        if (lit.stop)
+            break;
+    }
     if (me == 0) {
-        say("  store buffering, which x86 allows: seen ", h, " times in 400K rounds");
         CHECK(h > 0 || ncpus > 4, "store buffering never seen, so this test can't see much", h); // with more, the two that matter rarely overlap
     }
     h = litmus_shape(me, SHAPE_SB_MFENCE, rounds);
@@ -1519,6 +1542,28 @@ static void test_user(u32 me) {
         puts_("PASS ring 3 together\n");
 }
 
+// ---- Per-vCPU TSC_AUX ----
+static inline u64 rdmsr(u32 m) {
+    u32 a, d;
+    __asm__ volatile("rdmsr" : "=a"(a), "=d"(d) : "c"(m));
+    return (u64)d << 32 | a;
+}
+static void test_tsc_aux(u32 me) {
+    u64 want = 0x10000ULL | me;
+    wrmsr(0xC0000103, want);
+    barrier();
+    for (int i = 0; i < 64; i++) {
+        u64 aux = ~0ULL;
+        u32 lo, hi;
+        __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "+c"(aux));
+        CHECK(aux == want, "rdtscp aux", aux);
+    }
+    CHECK(rdmsr(0xC0000103) == want, "rdmsr tsc_aux", rdmsr(0xC0000103));
+    barrier();
+    if (me == 0)
+        puts_("PASS IA32_TSC_AUX per-vCPU rdtscp\n");
+}
+
 // ---- Boot ----
 static volatile u32 tables_ready;
 void kmain(u64 ram, u64 me) {
@@ -1575,13 +1620,14 @@ void kmain(u64 ram, u64 me) {
     if (tso_on) {
         test_atomics((u32)me);
         test_clock((u32)me);
+        test_tsc_aux((u32)me);
         test_ipi((u32)me);
         test_shootdown((u32)me);
         test_accessed((u32)me);
         test_smc((u32)me);
         test_smc_visible((u32)me);
         test_mixed_page(me);
-    test_tables((u32)me);
+        test_tables((u32)me);
         test_cr3((u32)me);
         test_user((u32)me);
     }

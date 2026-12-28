@@ -9,6 +9,8 @@ let package = Package(
         .executable(name: "engine-run", targets: ["engine-run"]),
     ],
     targets: [
+        // SwiftPM discovers the resident x87 emitter, reciprocal/GFNI tables,
+        // bundled decoders and generated monitor_blob.c in Sources/CEngine.
         .target(name: "CEngine",
             cSettings: [
                 .headerSearchPath("third_party/zydis"),

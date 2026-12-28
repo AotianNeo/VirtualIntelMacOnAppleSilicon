@@ -740,7 +740,7 @@ def link_elf64_flat(load_va: int, obj: Path, out: Path) -> None:
 def run_mode(exe: Path, guest_bin: Path, label: str, extra_env: dict) -> tuple[str, str, str]:
     env = os.environ.copy()
     for k in list(env):
-        if k.startswith('LC_HVDBT') or k == 'VAG_X87_MODE':
+        if k.startswith(('LC_HVDBT', 'VAG_X87_')) or k in ('ENGINE_RECIP_TABLES', 'ENGINE_X87_STUBS'):
             env.pop(k)
     env.update(extra_env)
     res = subprocess.run([str(exe), str(guest_bin)], env=env, capture_output=True, text=True, timeout=60)
@@ -839,6 +839,20 @@ def main() -> int:
             opts = {'LC_HVDBT_' + option: '1'}
             cold_ok, switched = check_mode('switch-' + option, opts, default)
             warm_ok, _ = check_mode('warm-' + option, opts, switched, warm=True)
+            valid &= cold_ok and warm_ok
+
+        # Exercise both an incompatible load and a compatible reload for
+        # each new code generation option, keeping the guest image fixed.
+        for name, value in (
+            ('VAG_X87_MODE', 'balanced'),
+            ('VAG_X87_STUBS_MASK', '0x200'),
+            ('VAG_X87_TURBO', '1'),
+            ('LC_HVDBT_X87_FOLD_MASK', '3'),
+            ('ENGINE_RECIP_TABLES', '1'),
+        ):
+            opts = {name: value}
+            cold_ok, switched = check_mode('switch-' + name, opts, default)
+            warm_ok, _ = check_mode('warm-' + name, opts, switched, warm=True)
             valid &= cold_ok and warm_ok
 
         # These two options previously shared the same per-block flag.

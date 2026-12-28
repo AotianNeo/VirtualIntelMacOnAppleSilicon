@@ -25,6 +25,11 @@ static inline u64 rdtsc(void) {
     __asm__ volatile("rdtsc" : "=a"(a), "=d"(d));
     return (u64)d << 32 | a;
 }
+static inline u32 cpuid_eax(u32 leaf) {
+    u32 a = leaf, b, c = 0, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    return a;
+}
 static inline void wrmsr(u32 m, u64 v) { __asm__ volatile("wrmsr" : : "c"(m), "a"((u32)v), "d"((u32)(v >> 32))); }
 static inline u64 rdmsr(u32 m) {
     u32 a, d;
@@ -163,7 +168,7 @@ static struct {
 
 extern char isr0[], isr3[], isr6[], isr8[], isr13[], isr14[], isr32[], isr33[], isr128[], syscall_entry[];
 extern char user_blob[], user_blob_end[], u_syscalls[], u_touch[], u_touch_write[], u_spin[], u_cli[], u_ud2[], u_div0[], u_int3[], u_noncanon[],
-    u_kernel_read[], u_int80[], u_flags_at_fault[], u_sar16_at_fault[], u_sar16_fault_load[], u_shr16_at_fault[], u_shr16_fault_load[], u_cl_self_count_at_fault[], u_cl_self_count_fault_load[], u_rmw_fault[], u_store_loop[], u_return_value[], u_rep_copy[], u_store_cross[], u_load_cross[], u_table_limits[], u_idt_base[], u_gdt_base[];
+    u_kernel_read[], u_int80[], u_flags_at_fault[], u_sar16_at_fault[], u_sar16_fault_load[], u_shr16_at_fault[], u_shr16_fault_load[], u_cl_self_count_at_fault[], u_cl_self_count_fault_load[], u_rmw_fault[], u_store_loop[], u_return_value[], u_rep_copy[], u_push_run_fault[], u_pr_1[], u_pr_2[], u_pr_3[], u_pr_4[], u_pr_5[], u_pop_run_fault[], u_pp_1[], u_pp_2[], u_pp_3[], u_pp_4[], u_pp_5[], u_rep_movsb_fault[], u_rep_movsb_back_fault[], u_rep_stosl_fault[], u_rep_movsw_fault[], u_store_cross[], u_load_cross[], u_table_limits[], u_idt_base[], u_gdt_base[], u_lsl_lar[];
 extern u64 enter_user(u64 rip, u64 rsp, u64 rflags);
 extern __attribute__((noreturn)) void return_from_user(void);
 
@@ -220,8 +225,9 @@ typedef struct {
 static volatile u64 ticks;
 static volatile int apic_eoi_needed;
 static volatile u64 df_seen, df_resume_rsp;
-static u64 last_vector, last_err, last_cr2, last_rip, last_flags, last_rdi, last_rsp, last_rdx, last_rcx;
+static u64 last_vector, last_err, last_cr2, last_rip, last_flags, last_rdi, last_rsi, last_rsp, last_rdx, last_rcx;
 static u32 fault_count;
+static u32 kernel_gp_skip; // nonzero: a #GP in ring 0 is expected, and execution goes on this many bytes later
 enum { M_EXIT_ON_FAULT, M_DEMAND, M_COW, M_RET_ADJ };
 static int fault_mode;
 static u64 current_root, demand_lo, demand_hi;
@@ -247,6 +253,7 @@ void trap_dispatch(Frame *f) {
     last_rip = f->rip;
     last_flags = f->rflags;
     last_rdi = f->rdi;
+    last_rsi = f->rsi;
     last_rsp = f->rsp;
     last_rdx = f->rdx;
     last_rcx = f->rcx;
@@ -277,6 +284,10 @@ void trap_dispatch(Frame *f) {
         __asm__ volatile("swapgs"); // the stub did this on entry, undo for the path below: return_from_user reads gs
         __asm__ volatile("swapgs");
         return_from_user();
+    }
+    if (f->vector == 13 && kernel_gp_skip) {
+        f->rip += kernel_gp_skip;
+        return;
     }
     kprintf("kernel fault vector %d err %x rip %x cr2 %x\n", f->vector, f->err, f->rip, read_cr2());
     kexit(91);
@@ -403,6 +414,29 @@ static void test_faults(void) {
     // Exec from a NX page.
     r = run_user((char *)user_blob + (UDATA - UCODE), 0, 0);
     CHECK(r == 0x10E && (last_err & 0x10), "nx status %x err %x", r, last_err);
+    // Ring-3 & Ring-0 LSL/LAR + RDTSCP checks.
+    r = run_user(u_lsl_lar, 0, 0);
+    CHECK(r == 0, "user lsl/lar mask %x", r);
+    {
+        u32 lim32 = 0, lar32 = 0;
+        u64 zf = 0, preserved = 0x123456789abcdef0ULL, orig = preserved;
+        u16 lim16 = 0x5555, lar16 = 0x5555;
+        __asm__ volatile("lsll %2, %0; pushfq; popq %1" : "=r"(lim32), "=r"(zf) : "r"((u32)0x08) : "cc");
+        CHECK((zf & 0x40) && lim32 == 0xffffffffu, "ring0 lsl cs zf %x lim %x", zf, lim32);
+        __asm__ volatile("larl %2, %0; pushfq; popq %1" : "=r"(lar32), "=r"(zf) : "r"((u32)0x08) : "cc");
+        CHECK((zf & 0x40) && (lar32 & 0x00ffff00u) == 0x00a09a00u, "ring0 lar cs zf %x lar %x", zf, lar32);
+        __asm__ volatile("lslw %2, %0; pushfq; popq %1" : "=r"(lim16), "=r"(zf) : "r"((u16)0x30) : "cc");
+        CHECK((zf & 0x40) && lim16 == (u16)(sizeof tss - 1), "ring0 lsl16 tss zf %x lim16 %x", zf, (u64)lim16);
+        __asm__ volatile("larw %2, %0; pushfq; popq %1" : "=r"(lar16), "=r"(zf) : "r"((u16)0x30) : "cc");
+        CHECK((zf & 0x40) && (lar16 & 0xff00u) == 0x8900u, "ring0 lar16 tss zf %x lar16 %x", zf, (u64)lar16);
+        __asm__ volatile("lslq %2, %0; pushfq; popq %1" : "+r"(preserved), "=r"(zf) : "r"((u64)0x00) : "cc");
+        CHECK(!(zf & 0x40) && preserved == orig, "null lsl mut zf %x val %x", zf, preserved);
+        u32 lo1 = 0, hi1 = 0, aux1 = 99, lo2 = 0, hi2 = 0, aux2 = 99;
+        __asm__ volatile("rdtscp" : "=a"(lo1), "=d"(hi1), "=c"(aux1));
+        __asm__ volatile("rdtscp" : "=a"(lo2), "=d"(hi2), "=c"(aux2));
+        u64 tsc1 = ((u64)hi1 << 32) | lo1, tsc2 = ((u64)hi2 << 32) | lo2;
+        CHECK(aux1 == 0 && aux2 == 0 && tsc2 >= tsc1, "rdtscp aux %x/%x tsc %x -> %x", aux1, aux2, tsc1, tsc2);
+    }
     kprintf("PASS faults\n");
 }
 
@@ -468,6 +502,74 @@ static void test_precise(void) {
     // The same load: rax must stay, CR2 the second page.
     r = run_user(u_load_cross, UDATA + 0x200000 + 4092, 0);
     CHECK(r == 0x10E && last_cr2 == UDATA + 0x201000 && !(last_err & 2), "crossing load status %x cr2 %x err %x", r, last_cr2, last_err);
+    // String runs that stop at a page with nothing mapped either side: the frame must name the faulting element, in both directions, whether
+    // the element loop took the whole run or the bulk stub took 32 bytes first. A source byte at offset o holds o * 7 + 1.
+    u64 mid = frame_alloc(), page = UDATA + 0x301000, from = page + 0x800;
+    u8 *held = (u8 *)phys(mid);
+    for (u64 i = 0; i < 4096; i++)
+        held[i] = (u8)(i * 7 + 1);
+    map4k(current_root, page, mid, P | W | U | NX);
+    *pte_slot(current_root, page - 4096, true) = 0;
+    *pte_slot(current_root, page + 4096, true) = 0;
+    invlpg(page - 4096);
+    invlpg(page + 4096);
+    static const struct { u64 count, fit; } runs[] = {{12, 5}, {16, 15}, {17, 16}, {44, 37}, {44, 20}, {3, 0}};
+    for (unsigned i = 0; i < sizeof runs / sizeof runs[0]; i++) {
+        u64 n = runs[i].count, fit = runs[i].fit, bad = 0;
+        r = run_user3(u_rep_movsb_fault, page + 4096 - fit, from, n);
+        for (u64 k = 0; k < fit; k++)
+            bad += held[4096 - fit + k] != (u8)((0x800 + k) * 7 + 1);
+        CHECK(r == 0x10E && last_cr2 == page + 4096 && (last_err & 2) && last_rip == user_rip(u_rep_movsb_fault) + 3 && last_rcx == n - fit &&
+              last_rdi == page + 4096 && last_rsi == from + fit && !bad,
+              "rep movsb %d of %d status %x cr2 %x rcx %x rdi %x rsi %x bad %d", fit, n, r, last_cr2, last_rcx, last_rdi, last_rsi, bad);
+        bad = 0;
+        r = run_user3(u_rep_movsb_back_fault, page + fit - 1, from + n - 1, n);
+        for (u64 k = 0; k < fit; k++)
+            bad += held[k] != (u8)((0x800 + n - fit + k) * 7 + 1);
+        CHECK(r == 0x10E && last_cr2 == page - 1 && (last_err & 2) && (last_flags & 0x400) && last_rip == user_rip(u_rep_movsb_back_fault) + 4 &&
+              last_rcx == n - fit && last_rdi == page - 1 && last_rsi == from + n - 1 - fit && !bad,
+              "rep movsb backward %d of %d status %x cr2 %x rcx %x rdi %x rsi %x bad %d", fit, n, r, last_cr2, last_rcx, last_rdi, last_rsi, bad);
+    }
+    r = run_user3(u_rep_stosl_fault, page + 4096 - 8, 0, 6);
+    CHECK(r == 0x10E && last_cr2 == page + 4096 && last_rcx == 4 && last_rdi == page + 4096 && *(u64 *)(held + 4088) == 0x5a5a5a5a5a5a5a5aULL,
+          "rep stosl status %x cr2 %x rcx %x rdi %x", r, last_cr2, last_rcx, last_rdi);
+    // Two words fit and the third straddles the end of the page: it is the element that faults.
+    r = run_user3(u_rep_movsw_fault, page + 4096 - 5, from, 6);
+    CHECK(r == 0x10E && last_cr2 == page + 4096 && last_rcx == 4 && last_rdi == page + 4096 - 1 && last_rsi == from + 4,
+          "rep movsw status %x cr2 %x rcx %x rdi %x rsi %x", r, last_cr2, last_rcx, last_rdi, last_rsi);
+    // Runs of pushes and pops go through offsets from rsp when the run stays in one page. fit of five fit before the page ends: none, where
+    // the whole run is in the unmapped page and the first one faults, some, where it crosses, and all five.
+    void *pushes[] = {u_pr_1, u_pr_2, u_pr_3, u_pr_4, u_pr_5}, *pops[] = {u_pp_1, u_pp_2, u_pp_3, u_pp_4, u_pp_5};
+    static const u64 pushed[] = {0x1111, 0x2222, 0x3333, 0x4444, 0x5555};
+    for (u64 fit = 0; fit <= 5; fit++) {
+        for (u64 k = 0; k < 64; k++)
+            held[k] = 0xEE;
+        r = run_user3(u_push_run_fault, page + 8 * fit, 0, 0);
+        u64 bad = 0;
+        for (u64 k = 0; k < fit; k++)
+            bad += *(u64 *)(held + 8 * (fit - 1 - k)) != pushed[k];
+        for (u64 k = 8 * fit; k < 64; k++)
+            bad += held[k] != 0xEE;
+        if (fit == 5)
+            CHECK(r == 0 && !bad, "push run, all fit: status %x bad %d", r, bad);
+        else
+            CHECK(r == 0x10E && last_cr2 == page - 8 && (last_err & 2) && last_rip == user_rip(pushes[fit]) && last_rsp == page && !bad,
+                  "push run, %d fit: status %x cr2 %x rip %x want %x rsp %x bad %d", fit, r, last_cr2, last_rip, user_rip(pushes[fit]), last_rsp, bad);
+        u64 top = page + 4096 - 8 * fit;
+        for (u64 k = 0; k < fit; k++)
+            *(u64 *)(held + 4096 - 8 * fit + 8 * k) = 0xA0 + k;
+        r = run_user3(u_pop_run_fault, top, 0, 0);
+        if (fit == 5) {
+            CHECK(r == 0, "pop run, all fit: status %x", r);
+        } else {
+            static const u64 before[] = {0x6666, 0x7777, 0x8888, 0x9999};
+            u64 got[] = {last_rcx, last_rdx, last_rsi, last_rdi};
+            for (u64 k = 0; k < 4; k++)
+                bad += got[k] != (k < fit ? 0xA0 + k : before[k]);
+            CHECK(r == 0x10E && last_cr2 == page + 4096 && !(last_err & 2) && last_rip == user_rip(pops[fit]) && last_rsp == page + 4096 && !bad,
+                  "pop run, %d fit: status %x cr2 %x rip %x want %x rsp %x bad %d", fit, r, last_cr2, last_rip, user_rip(pops[fit]), last_rsp, bad);
+        }
+    }
     kprintf("PASS precise frames\n");
 }
 
@@ -767,10 +869,49 @@ static void test_apic(u64 root) {
     __asm__ volatile("nop");
     CHECK(ticks == t0 + 1, "lowering TPR did not deliver");
     cli();
-    // CR8 is the same register.
+    // CR8 is the same register (EL0 fast path: raising, reading, NZCV preservation, and lowering to unmask pending IRQ).
     __asm__ volatile("mov %0, %%cr8" : : "r"(5ULL));
     CHECK(apic_rd(0x80) == 0x50, "cr8 to tpr %x", apic_rd(0x80));
-    __asm__ volatile("mov %0, %%cr8" : : "r"(0ULL));
+    u64 cr8_val = 99, cr8_fl = 0;
+    __asm__ volatile("pushq $0x8d7; popfq; mov %%cr8, %0; mov %2, %%cr8; pushfq; popq %1"
+                     : "=&r"(cr8_val), "=&r"(cr8_fl) : "r"(0ULL) : "cc");
+    CHECK(cr8_val == 5 && (cr8_fl & 0x8D5) == 0x8D5, "cr8 read/flags %x %x", cr8_val, cr8_fl);
+    __asm__ volatile("mov %0, %%cr8" : : "r"(4ULL));
+    t0 = ticks;
+    apic_wr(0x300, 1 << 18 | 0x22);
+    sti();
+    __asm__ volatile("nop; nop");
+    CHECK(ticks == t0, "CR8=4 did not mask vector 0x22");
+    __asm__ volatile("pushq $0x202; popfq; mov %1, %%cr8; nop; pushfq; popq %0"
+                     : "=r"(cr8_fl) : "r"(0ULL) : "cc");
+    CHECK(ticks == t0 + 1 && (cr8_fl & 0x8D5) == 0, "lowering CR8 did not deliver or clobbered flags: %d %x", ticks - t0, cr8_fl);
+    cli();
+
+    // MOV SEG EL0 unchanged-selector reload + PI_GDT write invalidation.
+    {
+        u64 saved_gdt4 = gdt[4];
+        u64 p1 = frame_alloc(), p2 = frame_alloc();
+        *(volatile u32 *)phys(p1) = 0xaaaa1111u;
+        *(volatile u32 *)phys(p2) = 0xbbbb2222u;
+        map4k(root, 0x21000000ULL, p1, P | W | U | NX);
+        map4k(root, 0x21001000ULL, p2, P | W | U | NX);
+        invlpg(0x21000000ULL);
+        invlpg(0x21001000ULL);
+        u64 b1 = 0x21000000ULL, b2 = 0x21001000ULL;
+        gdt[4] = ((b1 & 0xffffffULL) << 16) | ((b1 >> 24) << 56) | 0x0040F2000000FFFFULL;
+        u32 sel23 = 0x23, v1 = 0, v2 = 0;
+        u64 seg_fl = 0;
+        __asm__ volatile("mov %0, %%fs" : : "r"(sel23)); // populates PI_GDT + seg_fast_mask
+        __asm__ volatile("pushq $0x8d7; popfq; mov %2, %%fs; pushfq; popq %1; movl %%fs:0, %0"
+                         : "=&r"(v1), "=&r"(seg_fl) : "r"(sel23) : "cc");
+        CHECK(v1 == 0xaaaa1111u && (seg_fl & 0x8D5) == 0x8D5, "fs reload1 %x flags %x", (u64)v1, seg_fl);
+        // Write to GDT entry 4: must fault on PI_GDT, invalidate seg_fast_mask, and next mov %fs must observe b2.
+        gdt[4] = ((b2 & 0xffffffULL) << 16) | ((b2 >> 24) << 56) | 0x0040F2000000FFFFULL;
+        __asm__ volatile("mov %1, %%fs; movl %%fs:0, %0" : "=r"(v2) : "r"(sel23));
+        CHECK(v2 == 0xbbbb2222u, "fs after PI_GDT write %x", (u64)v2);
+        __asm__ volatile("mov %0, %%fs" : : "r"((u32)0));
+        gdt[4] = saved_gdt4;
+    }
 
     // The sti shadow: a pending interrupt waits one instruction after sti.
     t0 = ticks;
@@ -891,6 +1032,21 @@ static void test_devices(u64 root) {
     for (u64 i = 0; i < n; i++)
         outl(0x80, 0);
     kprintf("measure port write through the host: %d ns\n", (rdtsc() - t) / n);
+    // A leaf asked again may be answered from monitor cache, so an answer the host changes must still arrive. 0x8FFFFFFF is the test machines'
+    // own leaf, this device's first register, which only a call to the host can write. Leaves 0 and 8 fall in one slot of an 8-entry cache.
+    // The first pass translates between the calls, which is a host call each time: only the later ones are answered from what was kept.
+    for (u32 pass = 0; pass < 3; pass++) {
+        d[0] = 7 + pass;
+        u32 before = cpuid_eax(0x8FFFFFFF), again = cpuid_eax(0x8FFFFFFF);
+        d[0] = 20 + pass;
+        CHECK(before == 7 + pass && again == before && cpuid_eax(0x8FFFFFFF) == 20 + pass, "cpuid behind the host: %x %x", (u64)before, (u64)again);
+        u32 zero = cpuid_eax(0), eight = cpuid_eax(8);
+        CHECK(zero == 1 && eight == 0 && cpuid_eax(0) == 1 && cpuid_eax(8) == 0, "cpuid leaves mixed: %x %x", (u64)zero, (u64)eight);
+    }
+    t = rdtsc();
+    for (u64 i = 0; i < n; i++)
+        (void)cpuid_eax(1);
+    kprintf("measure cpuid, one leaf repeated: %d ns\n", (rdtsc() - t) / n);
     kprintf("PASS devices\n");
 }
 
@@ -969,6 +1125,39 @@ static void test_fbt_int3(void) {
     kprintf("PASS kernel int3 with the handler emulating push rbp\n");
 }
 
+static void test_tsc_aux(void) {
+    u64 aux = 0xDEADBEEFCAFEBABEULL;
+    u32 lo, hi;
+    __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "+c"(aux));
+    CHECK(aux == 0 && rdmsr(0xC0000103) == 0, "initial tsc_aux %x / %x", aux, rdmsr(0xC0000103));
+    u64 t0 = ((u64)hi << 32) | lo;
+
+    wrmsr(0xC0000103, 0x12345678ULL);
+    CHECK(rdmsr(0xC0000103) == 0x12345678ULL, "rdmsr tsc_aux %x", rdmsr(0xC0000103));
+    aux = 0xDEADBEEFCAFEBABEULL;
+    __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "+c"(aux));
+    u64 t1 = ((u64)hi << 32) | lo;
+    CHECK(aux == 0x12345678ULL, "rdtscp aux %x", aux);
+    CHECK(t1 >= t0, "rdtscp went backwards");
+
+    // Bits 63:32 are reserved: the write takes #GP(0) and changes nothing.
+    u32 faults = fault_count;
+    last_vector = last_err = 0;
+    kernel_gp_skip = 2; // wrmsr is two bytes
+    wrmsr(0xC0000103, 0xAABBCCDD87654321ULL);
+    wrmsr(0xC0000103, 0x100000000ULL);
+    kernel_gp_skip = 0;
+    CHECK(fault_count - faults == 2 && last_vector == 13 && last_err == 0, "wrmsr tsc_aux reserved bits: %d faults, vector %d err %x", fault_count - faults, last_vector, last_err);
+    CHECK(rdmsr(0xC0000103) == 0x12345678ULL, "tsc_aux after a refused write %x", rdmsr(0xC0000103));
+    wrmsr(0xC0000103, 0xFFFFFFFFULL);
+    aux = 0xFFFFFFFFFFFFFFFFULL;
+    __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "+c"(aux));
+    CHECK(aux == 0xFFFFFFFFULL && fault_count - faults == 2, "rdtscp aux, all 32 bits %x", aux);
+
+    wrmsr(0xC0000103, 0);
+    kprintf("PASS IA32_TSC_AUX and rdtscp\n");
+}
+
 static void test_exception_cost(void) {
     fault_mode = M_EXIT_ON_FAULT;
     u64 n = 2000000, t = rdtsc();
@@ -1001,6 +1190,7 @@ void kmain(u64 ram) {
     test_pt_churn(a);
     test_many_spaces(a);
     test_timer();
+    test_tsc_aux();
     test_apic(a);
     test_devices(a);
     kprintf("done, %d failures\n", (u64)fails);

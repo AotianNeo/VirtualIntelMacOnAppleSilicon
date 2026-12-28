@@ -522,6 +522,25 @@ public final class Tally: @unchecked Sendable {
                 o += "shift_helpers_bucket kind=\(kind) bytes=\(bytes) memory=\(memory) cl=\(cl) masked_zero=\(zero) count=\(shiftCounts[bucket])\n"
             }
         }
+        o += "\n== x87 helper census (this vCPU; entries, not retired instructions or time) ==\n"
+        o += String(format: "x87_helpers_enabled %u fcw=0x%04x fsw=0x%04x mxcsr=0x%08x\n", c.profile_x87_helpers, c.fcw, c.fsw, c.mxcsr)
+        if c.profile_x87_helpers != 0 {
+            let x87Counts = withUnsafeBytes(of: c.stat_x87_helpers) { Array($0.bindMemory(to: UInt64.self)) }
+            let x87SVC = withUnsafeBytes(of: c.stat_svc) { Array($0.bindMemory(to: UInt64.self)) }
+            o += "x87_helpers_svc61_entries \(x87SVC[Int(SVC_X87)]) unclassified \(c.stat_x87_helpers_unclassified)\n"
+            for bucket in x87Counts.indices.sorted(by: { x87Counts[$0] > x87Counts[$1] }).prefix(40) where x87Counts[bucket] > 0 {
+                let desc: String
+                if bucket == 576 {
+                    desc = "fwait"
+                } else if bucket < 64 {
+                    desc = String(format: "mem D%X /%d", 8 + (bucket >> 3), bucket & 7)
+                } else {
+                    let b = bucket - 64
+                    desc = String(format: "reg D%X %02X", 8 + (b >> 6), 0xC0 + (b & 63))
+                }
+                o += String(format: "  %12llu  bucket=%3d  ", x87Counts[bucket], bucket) + desc + "\n"
+            }
+        }
         o += "\n== invalidation membership prototype (global translator; flags/state are not interval deltas) ==\n"
         o += "invalidation_membership_enabled \(t.invalidation_membership_enabled)\n"
         o += "invalidation_membership_reliable \(t.invalidation_membership_reliable)\n"
@@ -615,7 +634,8 @@ public final class Tally: @unchecked Sendable {
             "the shadow pool ran out", "its view was reused", "device memory left the VM"
         ]
         for (i, kind) in kinds.enumerated() {
-            o += String(format: "%12llu %12llu %12llu  ", killed[i], unmoved[i], calls[i]) + kind + "\n"
+            let kk = withUnsafeBytes(of: t.killed_kernel) { $0.bindMemory(to: UInt64.self)[i] }
+            o += String(format: "%12llu %12llu %12llu  ", killed[i], unmoved[i], calls[i]) + kind + " (kernel \(kk))\n"
         }
         o += "\n"
 
@@ -637,6 +657,27 @@ public final class Tally: @unchecked Sendable {
                 format: "%12llu, %8.0f/s  %d\n", count,
                 Double(count) / max(seconds(mach_absolute_time() &- startTicks), 1), n)
         }
+        o += "time in the monitor by SVC_ number, ranked: count, total s, us each\n"
+        let svcTicks = withUnsafeBytes(of: c.prof_svc_ticks) { Array($0.bindMemory(to: UInt64.self)) }
+        var monitorTicks: UInt64 = 0
+        for (n, ticks) in svcTicks.enumerated().sorted(by: { $0.element > $1.element }).prefix(20) where ticks != 0 {
+            let total = seconds(ticks)
+            o += String(format: "%12llu %10.2f %10.2f  %d\n", svc[n], total, total * 1e6 / Double(max(svc[n], 1)), n)
+        }
+        for t in svcTicks { monitorTicks &+= t }
+        let abortTicks = withUnsafeBytes(of: c.prof_abort_ticks) { Array($0.bindMemory(to: UInt64.self)) }
+        let abortN = withUnsafeBytes(of: c.prof_abort_n) { Array($0.bindMemory(to: UInt64.self)) }
+        o += "time in the monitor for data aborts: count, total s, us each, kind\n"
+        for (k, name) in ["page-table store", "shadow fill", "device memory", "other (guest #PF and the rest)"].enumerated() {
+            let total = seconds(abortTicks[k])
+            monitorTicks &+= abortTicks[k]
+            o += String(format: "%12llu %10.2f %10.2f  %@\n", abortN[k], total, total * 1e6 / Double(max(abortN[k], 1)), name)
+        }
+        monitorTicks &+= c.prof_irq_ticks
+        o += String(format: "%12llu %10.2f %10.2f  interrupts\n", c.prof_irq_n, seconds(c.prof_irq_ticks), seconds(c.prof_irq_ticks) * 1e6 / Double(max(c.prof_irq_n, 1)))
+        o += String(format: "monitor total %.2f s\n", seconds(monitorTicks))
+        let fk = withUnsafeBytes(of: c.prof_fill_kind) { Array($0.bindMemory(to: UInt64.self)) }
+        o += "shadow fills by region: user private \(fk[0]), user shared region \(fk[1]), kernel \(fk[2]), user under 4 GB \(fk[3])\n"
         o += "\n"
 
         o += "== other counters ==\n"

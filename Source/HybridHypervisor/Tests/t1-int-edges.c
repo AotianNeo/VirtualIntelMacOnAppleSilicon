@@ -9,7 +9,8 @@ bool tr_opt_hw_popcnt = true, tr_opt_peep = true, tr_has_isa_cssc = true;
 bool tr_hybrid, tr_inline_shr8, tr_no_bulk_rep, tr_page_rep, tr_profile_shift_helpers, tr_aot_active, tr_has_tzcnt;
 _Thread_local bool tr_compat, tr_single_step, tr_par_active, tr_x87_resident;
 _Thread_local int tr_cpl = 3, cur_part;
-_Thread_local u16 tr_zext8, tr_zext16;
+_Thread_local u16 tr_zext8, tr_zext16, tr_const_gpr_mask;
+_Thread_local u64 tr_const_gpr_val[16];
 _Thread_local u32 *tr_cc, *tr_par_block_start, *tr_aot_block_start;
 _Thread_local u64 tr_ad_page;
 _Thread_local AotCapture tr_aot_cap;
@@ -111,7 +112,7 @@ static unsigned mul32(FILE *out, unsigned id) {
                         int words = generate(n, masks[m], wide ? OP_MUL : OP_IMUL);
                         int first = src == 3;
                         if (first) assert(code[0] == (0xb9400000u | 3 << 5 | S0)); // one LDR W before any writes
-                        int constant = len == 4 ? 2 : len; // both imm32 cases require two MOV-wide instructions
+                        int constant = len == 4 ? (imm == INT32_MIN ? 1 : 2) : len; // INT_MIN fits a logical immediate
                         if (wide)
                             assert(words - first == (peep ? 3 : 7) + 4 * flags);
                         else if (flags)

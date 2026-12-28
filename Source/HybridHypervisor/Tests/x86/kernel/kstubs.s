@@ -139,7 +139,7 @@ _return_from_user:
     .globl _u_shr16_at_fault, _u_shr16_fault_load
     .globl _u_cl_self_count_at_fault, _u_cl_self_count_fault_load
     .globl _u_table_limits, _u_idt_base, _u_gdt_base
-    .globl _u_rmw_fault, _u_store_loop, _u_return_value, _u_rep_copy, _u_store_cross, _u_load_cross
+    .globl _u_push_run_fault, _u_pr_1, _u_pr_2, _u_pr_3, _u_pr_4, _u_pr_5, _u_pop_run_fault, _u_pp_1, _u_pp_2, _u_pp_3, _u_pp_4, _u_pp_5, _u_rmw_fault, _u_store_loop, _u_return_value, _u_rep_copy, _u_rep_movsb_fault, _u_rep_movsb_back_fault, _u_rep_stosl_fault, _u_rep_movsw_fault, _u_store_cross, _u_load_cross
     .p2align 12
 _user_blob:
 
@@ -235,6 +235,63 @@ _u_gdt_base:
     subq $32, %rsp
     sgdt (%rsp)
     movq 2(%rsp), %rdi
+    movq $1, %rax
+    syscall
+    ud2
+
+// Ring-3 LSL/LAR test: returns bitmask of failures in %rdi via exit syscall.
+.globl _u_lsl_lar
+_u_lsl_lar:
+    xorq %rdi, %rdi
+    // Valid user data 0x23 (DPL=3) and code 0x2b (DPL=3)
+    movl $0x23, %eax
+    lsll %eax, %ecx
+    jnz 1f
+    cmpl $0xffffffff, %ecx
+    jne 1f
+    larl %eax, %edx
+    jnz 1f
+    andl $0x00ffff00, %edx
+    cmpl $0x00c0f200, %edx
+    jne 1f
+    movl $0x2b, %eax
+    larl %eax, %edx
+    jnz 1f
+    andl $0x00ffff00, %edx
+    cmpl $0x00a0fa00, %edx
+    je 2f
+1:  orq $1, %rdi
+2:
+    // Null selector (0x00): ZF=0, dest must remain unchanged
+    movq $0x1122334455667788, %rcx
+    xorl %eax, %eax
+    lsll %eax, %ecx
+    jz 3f
+    movabsq $0x1122334455667788, %rax
+    cmpq %rax, %rcx
+    je 4f
+3:  orq $2, %rdi
+4:
+    // Kernel code selector (0x08, DPL=0) from CPL 3 -> ZF=0, dest unchanged
+    movq $0x9988776655443322, %rdx
+    movl $0x08, %eax
+    larl %eax, %edx
+    jz 5f
+    movabsq $0x9988776655443322, %rax
+    cmpq %rax, %rdx
+    je 6f
+5:  orq $4, %rdi
+6:
+    // Out-of-range selector (0x100) -> ZF=0, dest unchanged
+    movq $0xabcdef0123456789, %rcx
+    movl $0x100, %eax
+    lsll %eax, %ecx
+    jz 7f
+    movabsq $0xabcdef0123456789, %rax
+    cmpq %rax, %rcx
+    je 9f
+7:  orq $8, %rdi
+9:
     movq $1, %rax
     syscall
     ud2
@@ -339,6 +396,57 @@ _u_rep_copy:
     movq $1, %rax
     syscall
     ud2
+
+// rdi: destination, rsi: source, rdx: count. Runs that fault part way with no handler to resume them: the frame is what is checked.
+// rdi: rsp to start from. A prologue's pushes, one copy of rsp among them, with a page that has nothing mapped below: the frame must
+// name the push that faults and rsp as it was before that push, whether the run stays in one page or crosses into the next.
+_u_push_run_fault:
+    movq %rdi, %rsp
+    movl $0x1111, %ebp
+    movl $0x2222, %r15d
+    movl $0x3333, %r14d
+    movl $0x4444, %ebx
+    movl $0x5555, %eax
+_u_pr_1: pushq %rbp
+    movq %rsp, %rbp
+_u_pr_2: pushq %r15
+_u_pr_3: pushq %r14
+_u_pr_4: pushq %rbx
+_u_pr_5: pushq %rax
+    jmp 8b
+// rdi: rsp to start from, with nothing mapped above the page. The pops write rcx, rdx, rsi and rdi, which the frame keeps: those after
+// the faulting one must still hold what they held.
+_u_pop_run_fault:
+    movq %rdi, %rsp
+    movl $0x6666, %ecx
+    movl $0x7777, %edx
+    movl $0x8888, %esi
+    movl $0x9999, %edi
+_u_pp_1: popq %rcx
+_u_pp_2: popq %rdx
+_u_pp_3: popq %rsi
+_u_pp_4: popq %rdi
+_u_pp_5: popq %rbx
+    jmp 8b
+_u_rep_movsb_fault:
+    movq %rdx, %rcx
+    rep movsb
+    jmp 8b
+_u_rep_movsb_back_fault:
+    movq %rdx, %rcx
+    std
+    rep movsb
+    cld
+    jmp 8b
+_u_rep_stosl_fault:
+    movq %rdx, %rcx
+    movl $0x5a5a5a5a, %eax
+    rep stosl
+    jmp 8b
+_u_rep_movsw_fault:
+    movq %rdx, %rcx
+    rep movsw
+    jmp 8b
 
 // Returns through the exit syscall with status read from rdi.
 _u_return_value:

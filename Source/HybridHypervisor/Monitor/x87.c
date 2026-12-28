@@ -3,6 +3,7 @@
 // with TCG, which checks it correctly. Replaying other instructions
 // in TCG can lose the trap for register forms such as FLD ST(i).
 #include "x87_helper_profile.h"
+#include "x87_trans.h"
 typedef unsigned __int128 u128;
 typedef int32_t i32;
 
@@ -1528,7 +1529,9 @@ static bool f80_to_f64_bits(u64 m, u16 se, u64 *out, bool allow_round) {
         return true;
     }
     int32_t de = (int32_t)exp - 15360;
-    if (!allow_round) {
+    // Keep exact wide integers in extended format, including the result
+    // of integer arithmetic before a later FIST(P)/FISTTP m64.
+    if (!allow_round || (de >= 1023 + 53 && de <= 1023 + 63)) {
         if (de < 1 || de > 2046 || (m & 0x7FFULL) != 0)
             return false;
         *out = ((u64)sign << 63) | ((u64)de << 52) | ((m >> 11) & 0xFFFFFFFFFFFFFULL);
@@ -1569,7 +1572,9 @@ static bool f80_to_f64_bits(u64 m, u16 se, u64 *out, bool allow_round) {
     return true;
 }
 
-// Warm fp_d[0..7] shadows and fp_d_valid from live mm[]/fp_exp[] slots (no bit 15 fast_all_d).
+// A double shadow is authoritative while its fp_d_valid bit is live. Strict and
+// balanced warm only losslessly convertible slots. FAST may demote finite values
+// and skips extended writeback until the next architectural consumer.
 static void x87_fast_sync(void) {
     if ((c->mon_fp_mode & (MON_FP_RES_X87 | MON_FP_RELOAD_X87)) == MON_FP_RES_X87)
         mon_x87_spill(c->fp_d);
@@ -1579,9 +1584,8 @@ static void x87_fast_sync(void) {
     for (u32 i = 0; i < 8; i++) {
         if (!(tags & (1u << i)) || (d_mask & (1ULL << i)))
             continue;
-        u64 d = 0;
-        // Warm only losslessly convertible slots so rounded copies never replace authoritative 80-bit values (e.g. FLD m80; FSTP m80).
-        if (f80_to_f64_bits(c->mm[i], c->fp_exp[i], &d, false)) {
+        u64 d;
+        if (f80_to_f64_bits(c->mm[i], c->fp_exp[i], &d, c->x87_mode == X87_MODE_FAST)) {
             c->fp_d[i] = d;
             d_mask |= 1ULL << i;
             changed = true;
@@ -1592,6 +1596,38 @@ static void x87_fast_sync(void) {
         if (c->mon_fp_mode & MON_FP_RES_X87)
             c->mon_fp_mode |= MON_FP_RELOAD_X87;
     }
+    bool relaxed = (c->x87_mode >= X87_MODE_BALANCED);
+    u32 flags = 0;
+    bool cr0_ok = (c->cr0 & 0xCu) == 0;
+    if (cr0_ok)
+        flags |= 1u << 11;
+    if (cr0_ok && (c->fcw & 0x3Fu) == 0x3Fu && !(c->fsw & FE_ES)) {
+        flags |= 1u << 8;
+        if (relaxed)
+            flags |= 1u << 14;
+        u64 fpcr = RSR(S3_3_C4_C4_0);
+        if (((fpcr >> 22) & 3u) == 0) {
+            bool rc_ok = relaxed
+                ? ((((c->fcw >> 10) ^ (c->fcw >> 11)) & 1u) == 0u) // RN (0) or RZ/chop (3)
+                : ((c->fcw & 0x0C00u) == 0u);                      // RN (0) only
+            bool s32_ok = rc_ok;
+            bool f64_ok = rc_ok && (relaxed
+                ? (((c->fcw >> 8) & 3u) != 1u)                     // PC in {0, 2, 3}
+                : (((c->fcw >> 8) & 3u) == 2u));                   // PC == 2 only
+            if (s32_ok)
+                flags |= 1u << 10;
+            if (f64_ok) {
+                flags |= 1u << 9;
+                if (s32_ok)
+                    flags |= 1u << 12;
+                if (relaxed)
+                    flags |= 1u << 13;
+                if (c->x87_mode == X87_MODE_FAST && (tags & ~d_mask) == 0)
+                    flags |= X87_FAST_ALL_D;
+            }
+        }
+    }
+    c->x87_fast = flags;
 }
 
 // One operation. The literal after the svc gives the opcode and rip; EL0 has moved any memory operand.
@@ -1602,6 +1638,7 @@ static void x87_flush_fast_cache(void) {
     if (!mask)
         return;
     c->fp_d_valid = 0;
+    c->x87_fast &= ~X87_FAST_ALL_D;
     for (u32 p = 0; p < 8; p++) {
         if (!(mask & (1ULL << p)))
             continue;
@@ -1611,8 +1648,83 @@ static void x87_flush_fast_cache(void) {
     }
 }
 
-static void x87_op(void) {
-    x87_flush_fast_cache();
+static inline int x87_trans_prec(void) {
+    // 32-bit Windows runs with FCW PC=53 (0x023f). In Balanced/Fast modes, rounding Monitor transcendentals
+    // to 53 bits lets x87_fast_sync() warm fp_d[slot] immediately so subsequent ops stay in EL0.
+    return (c->x87_mode >= X87_MODE_BALANCED && ((c->fcw >> 8) & 3u) <= 2u) ? 53 : 64;
+}
+// Q127 kernels cover ordinary, masked inputs. Preserve the extended path below
+// for strict mode, special values, stack faults and out-of-range arguments.
+static bool x87_trans_fast(X87 *s, u32 m, F a, bool *pop) {
+    if (c->x87_mode == X87_MODE_ACCURATE || (c->fcw & 0x3f) != 0x3f ||
+        f_iszero(a) || f_isdenorm(a) || f_unsupported(a) || f_exp(a) == EXPMAX)
+        return false;
+    int prec = x87_trans_prec(), e = (i32)f_exp(a) - BIAS, eo;
+    trig_u128 mag;
+    bool neg;
+    switch (m) {
+        case 0xFE: case 0xFF:
+            if (!x87_trig_q127(a.m, e, m == 0xFF, &mag, &neg))
+                return false;
+            s->fsw &= ~(u32)FC2;
+            st_set(s, 0, norm_round(neg ^ (m == 0xFE && f_sign(a)), BIAS, mag, prec));
+            return true;
+        case 0xFB: {
+            trig_u128 cm;
+            bool cn;
+            if (st_full(s) || !x87_sincos_q127(a.m, e, &mag, &neg, &cm, &cn))
+                return false;
+            s->fsw &= ~(u32)FC2;
+            st_set(s, 0, norm_round(neg ^ f_sign(a), BIAS, mag, prec));
+            xfl &= ~(u32)FC1;
+            st_push(s, norm_round(cn, BIAS, cm, prec));
+            return true;
+        }
+        case 0xF2:
+            if (st_full(s) || !x87_fptan_q127(a.m, e, &mag, &eo, &neg))
+                return false;
+            s->fsw &= ~(u32)FC2;
+            st_set(s, 0, norm_round(neg ^ f_sign(a), BIAS + eo, mag, prec));
+            st_push(s, f_make(0, BIAS, BIT63));
+            return true;
+        case 0xF0:
+            if (e >= 0 || !x87_f2xm1_q127(a.m, e, f_sign(a), &mag, &eo))
+                return false;
+            st_set(s, 0, norm_round(f_sign(a), BIAS + eo, mag, prec));
+            return true;
+        case 0xF1: case 0xF3: case 0xF9: {
+            if (st_empty(s, 1))
+                return false;
+            F y = st_get(s, 1);
+            if (f_iszero(y) || f_isdenorm(y) || f_unsupported(y) || f_exp(y) == EXPMAX)
+                return false;
+            int ey = (i32)f_exp(y) - BIAS;
+            if (m == 0xF3) {
+                if (!x87_fpatan_q126(y.m, ey, a.m, e, f_sign(a), &mag, &eo))
+                    return false;
+                neg = f_sign(y);
+            } else {
+                if (m == 0xF1) {
+                    if (f_sign(a) || a.m == BIT63 || !x87_log2_q127(a.m, e, &mag, &eo, &neg))
+                        return false;
+                } else if (!x87_log2p1_q127(a.m, e, f_sign(a), &mag, &eo, &neg)) {
+                    return false;
+                }
+                int adj = 0;
+                mag = trans_mul_norm((trig_u128)y.m << 64, mag, &adj);
+                eo += ey + adj;
+                neg ^= f_sign(y);
+            }
+            st_set(s, 1, norm_round(neg, BIAS + eo, mag, prec));
+            *pop = true;
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+static bool x87_one(void) {
     u32 lit0 = *(u32 *)c->elr, op = lit0 & 0xFFFF;
     u64 rip = *(u64 *)(c->elr + 4);
     engine_profile_x87_helper(c,op);
@@ -1620,22 +1732,22 @@ static void x87_op(void) {
         if ((c->cr0 & 0xA) == 0xA) {
             c->stat_nm++;
             deliver(7, 0, false, rip, false);
-            return;
+            return false;
         }
         if (c->fsw & FE_ES) {
             if (!c->hybrid && (c->cr0 & 0x20)) { // explicit FWAIT is supported by TCG
                 deliver(16, 0, false, rip, false);
-                return;
+                return false;
             }
             fp_cannot(rip, op, FB_X87, 16);
         }
         c->elr += 12;
-        return;
+        return false;
     }
     if (c->cr0 & 0xC) { // TS or EM
         c->stat_nm++;
         deliver(7, 0, false, rip, false);
-        return;
+        return false;
     }
     u32 esc = op >> 8 & 7, m = op & 0xFF, reg = m >> 3 & 7, rm = m & 7;
     bool mem = m < 0xC0;
@@ -1646,7 +1758,7 @@ static void x87_op(void) {
             // QEMU TCG does not check ES in every waiting opcode (e.g., register FLD).
             if (c->cr0 & 0x20) {
                 deliver(16, 0, false, rip, false);
-                return;
+                return false;
             }
             fp_cannot(rip, op, FB_X87, 16);
         }
@@ -1873,6 +1985,8 @@ static void x87_op(void) {
                     else if (adjust == 1 && (rc == 1 || rc == 3))
                         k.m--;
                     st_push(s, k);
+                } else if (m >= 0xF0 && !e0 && x87_trans_fast(s, m, a, &pop)) {
+                    // Common commit below handles exception flags and any pop.
                 } else if (m == 0xF0) { // f2xm1
                     if (e0) {
                         underflow();
@@ -2129,9 +2243,68 @@ static void x87_op(void) {
         c->fp_top = (u8)st.top;
         c->fp_tags = (u8)st.tags;
         c->fsw = (u16)st.fsw;
-        if (!(st.fsw & FE_ES))
-            x87_fast_sync();
     }
+    return !mem && op != 0xDFE0 && !(st.fsw & FE_ES);
+}
+
+static void x87_op(void) {
+    x87_flush_fast_cache();
+    while (x87_one()) {
+        if (c->stop_requested || c->stepping || c->irq_shadow_rip != ~0ULL || !in_code_cache(c->elr, 16))
+            break;
+        const u32 *next = (const u32 *)c->elr;
+        if (next[0] != (0xD4000001u | (u32)SVC_X87 << 5) || (next[1] & 0xFF) < 0xC0 || (next[1] & 0xFFFF) == 0xFFFF)
+            break;
+        c->elr += 4;
+    }
+    x87_fast_sync();
+}
+
+// XSAVE/XRSTOR frequently target the same page on context switches. Cache
+// the translation per CPU. Checking the walk also covers updates by the
+// host and Chimera's lock-free PT writers, including clearing A or D.
+typedef struct {
+    Walk walk;
+    u64 va_page, cr3;
+    u32 flags;
+} XsaveTranslation;
+static XsaveTranslation xsave_translation[MAX_VCPUS];
+
+static u8 *xsave_direct(u64 va, bool save) {
+    if (me->retain_n || (va & 0xfff) + 832 > 4096)
+        return 0;
+    XsaveTranslation *t = &xsave_translation[cpu_index()];
+    u64 page = va & ~0xfffULL;
+    u32 user = c->cpl == 3 ? 4u : 0u;
+    u32 flags = user | ((c->cr0 & (1u << 16)) ? 8u : 0u) | (is_legacy32() ? (is_pae32() ? 1u : 2u) : 0u);
+    if (!t->walk.ok || t->va_page != page || t->cr3 != c->cr3 || t->flags != flags ||
+        (save && !(t->walk.write && t->walk.dirty)) || !walk_still_valid(&t->walk)) {
+        t->walk = x86_walk(c->cr3, page, user | (save ? 2u : 0u), true);
+        if (!t->walk.ok)
+            return 0;
+        t->va_page = page;
+        t->cr3 = c->cr3;
+        t->flags = flags;
+    }
+    u64 gpa = t->walk.gpa;
+    if (!is_ram(gpa) || is_direct(gpa) ||
+        (save && (__atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE) & (PI_CODE | PI_PT))))
+        return 0;
+    return (u8 *)RAM(gpa + (va & 0xfff));
+}
+
+static inline bool fx_read(const u8 *direct, u64 va, u32 off, void *dst, u32 len) {
+    if (!direct)
+        return guest_read(va + off, dst, len, c->cpl == 3 ? 4 : 0);
+    memcpy(dst, direct + off, len);
+    return true;
+}
+
+static inline bool fx_write(u8 *direct, u64 va, u32 off, const void *src, u32 len) {
+    if (!direct)
+        return fp_area_write(va + off, src, len);
+    memcpy(direct + off, src, len);
+    return true;
 }
 
 // fxsave and fxrstor, in 64-bit (REX.W, x22 set) or 32-bit format. Leaves bytes 416 up alone, as the CPU does: software
@@ -2150,20 +2323,24 @@ static void do_fx(bool save) {
         deliver(7, 0, false, here, false);
         return;
     }
-    if (save)
+    if (save && (!is_xsave || (c->x[0] & 1)))
         x87_flush_fast_cache();
     if ((c->hybrid && !is_xsave && !(c->cr4 & 0x200)) || (c->efer & (1ULL << 14)))
         stop(STOP_FALLBACK, here, FB_FX, 0, 0); // what these leave out then is QEMU's to decide
     u64 rfbm = is_xsave ? (((c->x[2] << 32) | (u32)c->x[0]) & c->xcr0) : 3ULL;
+    if (rfbm & ~7ULL)
+        stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
+    u32 vec_len = c->compat ? 128u : 256u;
+    u8 *direct = is_xsave ? xsave_direct(va, save) : 0;
     if (save) {
         u8 hdr[64];
         u64 xstate_bv = 0;
         if (is_xsave) {
-            if (!guest_read(va + 512, hdr, 8, c->cpl == 3 ? 4 : 0))
+            if (!fx_read(direct, va, 512, hdr, 8))
                 stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
-            xstate_bv = (get32(hdr) | ((u64)get32(hdr + 4) << 32)) & c->xcr0;
+            xstate_bv = get32(hdr) | ((u64)get32(hdr + 4) << 32);
         }
-        if (rfbm & 3) {
+        if (rfbm & 7) {
             memset(area, 0, 416);
             put16(area, c->fcw);
             put16(area + 2, c->fsw | (u32)(c->fp_top & 7) << 11);
@@ -2187,30 +2364,28 @@ static void do_fx(bool save) {
                 put32(r + 4, (u32)(c->mm[p] >> 32));
                 put16(r + 8, c->fp_exp[p]);
             }
-            mon_fp_save(area + 160);
-            if (me->wow64_xmm_saved)
-                memcpy(area + 160 + 128, me->wow64_xmm8_15, 128);
+            if (rfbm & 2)
+                mon_fp_save(area + 160);
             if ((rfbm & 3) == 3) {
-                if (!fp_area_write(va, area, 416))
+                if (!fx_write(direct, va, 0, area, 160 + vec_len))
                     stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
             } else {
                 if (rfbm & 1) {
-                    if (!fp_area_write(va, area, 24) || !fp_area_write(va + 32, area + 32, 128))
+                    if (!fx_write(direct, va, 0, area, 24) || !fx_write(direct, va, 32, area + 32, 128))
                         stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
                 }
-                if (rfbm & 2) {
-                    if (!fp_area_write(va + 24, area + 24, 8) || !fp_area_write(va + 160, area + 160, 256))
-                        stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
-                }
+                if (((rfbm & 6) && !fx_write(direct, va, 24, area + 24, 8)) ||
+                    ((rfbm & 2) && !fx_write(direct, va, 160, area + 160, vec_len)))
+                    stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
             }
         }
         if (is_xsave) {
-            if ((rfbm & 4) && !fp_area_write(va + 576, (const u8 *)c->ymm_hi, 256))
+            if ((rfbm & 4) && !fx_write(direct, va, 576, c->ymm_hi, vec_len))
                 stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
             xstate_bv = (xstate_bv & ~rfbm) | (rfbm & 7);
             put32(hdr, (u32)xstate_bv);
             put32(hdr + 4, (u32)(xstate_bv >> 32));
-            if (!fp_area_write(va + 512, hdr, 8))
+            if (!fx_write(direct, va, 512, hdr, 8))
                 stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
         }
         return;
@@ -2218,21 +2393,24 @@ static void do_fx(bool save) {
     u64 xstate_bv = 3ULL;
     if (is_xsave) {
         u8 hdr[64];
-        if (!guest_read(va + 512, hdr, 24, c->cpl == 3 ? 4 : 0))
+        if (!fx_read(direct, va, 512, hdr, sizeof(hdr)))
             stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
         u64 raw_bv = get32(hdr) | ((u64)get32(hdr + 4) << 32);
-        u64 xcomp_bv = get32(hdr + 8) | ((u64)get32(hdr + 12) << 32);
-        u64 res0 = get32(hdr + 16) | ((u64)get32(hdr + 20) << 32);
-        if (xcomp_bv || res0 || (raw_bv & ~c->xcr0)) {
+        u32 reserved = 0;
+        for (u32 i = 8; i < sizeof(hdr); i += 4)
+            reserved |= get32(hdr + i);
+        if (reserved || (raw_bv & ~c->xcr0)) {
             x86_gp0();
             return;
         }
         xstate_bv = raw_bv & c->xcr0;
     }
-    if ((rfbm & 3) && !guest_read(va, area, 416, c->cpl == 3 ? 4 : 0))
+    // No register state is committed until all component reads succeed.
+    if ((((rfbm & xstate_bv & 3) || (rfbm & 6)) && !fx_read(direct, va, 0, area, 160 + vec_len)) ||
+        ((rfbm & xstate_bv & 4) && !fx_read(direct, va, 576, area + 576, vec_len)))
         stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
     u32 mx = mxcsr_read();
-    if (rfbm & 2) {
+    if (rfbm & 6) {
         mx = get32(area + 24);
         if (mx & 0xFFFF0000u) {
             x86_gp0();
@@ -2292,15 +2470,13 @@ static void do_fx(bool save) {
             mon_fp_restore(area + 160);
     }
     if (is_xsave && (rfbm & 4)) {
-        if (xstate_bv & 4) {
-            if (!guest_read(va + 576, (u8 *)c->ymm_hi, 256, c->cpl == 3 ? 4 : 0))
-                stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
-            c->avx_active = 1;
-        } else {
-            memset(c->ymm_hi, 0, 256);
-            c->avx_active = 0;
-        }
+        if (xstate_bv & 4)
+            memcpy(c->ymm_hi, area + 576, vec_len);
+        else
+            memset(c->ymm_hi, 0, vec_len);
+        c->avx_active = (xstate_bv & 4) || (c->compat && mon_ymm_hi_nonzero());
     }
-    if (rfbm & 2)
+    if (rfbm & 6)
         mxcsr_apply(mx);
+    x87_fast_sync();
 }

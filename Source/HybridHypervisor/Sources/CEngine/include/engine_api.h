@@ -43,13 +43,20 @@ typedef struct {
     // Optional QoS/activity hook for hybrid hosts (HC_HLT enter/exit, vtimer, translation).
     // Returns max sleep cap in nanoseconds (0 = no cap) when called with hlt_enter=true.
     uint64_t (*qos_sample)(void *opaque, bool hlt_enter, bool hlt_exit);
+    // Optional single-lock poll+ack for Hybrid HC_IRQ: returns vector or -1 and sets *still_waiting.
+    int (*poll_and_ack_interrupt)(void *opaque, bool can_ack, bool *still_waiting);
+    // Optional extended CPUID callback with guest pointer (EDX:EBX) and live MMU/XCR0 state (used for paravirt hypercalls and CR4/XCR0-dependent leaves).
+    void (*cpuid_ex)(void *opaque, uint32_t leaf, uint32_t subleaf, uint64_t args_va,
+                     uint64_t cr3, uint64_t cr0, uint64_t cr4, uint64_t efer, uint64_t xcr0, uint32_t cpl,
+                     uint32_t out[4]);
 } EngineMachineOps;
 
 enum {
     ENGINE_X87_MODE_DEFAULT  = 0, // hybrid ? balanced : accurate
     ENGINE_X87_MODE_ACCURATE = 1, // strict 80-bit precision
+    ENGINE_X87_MODE_STRICT   = ENGINE_X87_MODE_ACCURATE,
     ENGINE_X87_MODE_BALANCED = 2, // 53-bit hybrid + Stage A lossless optimizations
-    ENGINE_X87_MODE_FAST     = 3, // balanced + Stage B fast optimizations
+    ENGINE_X87_MODE_FAST     = 3, // balanced + Stage B (double-only and relaxed intra-block traps)
 };
 
 typedef struct {
@@ -62,7 +69,7 @@ typedef struct {
     // Nonzero: ram_host holds this many bytes at GPA 0 and the rest (ram_bytes minus this) at GPA 4 GB. Zero: all of it at GPA 0.
     uint64_t ram_below_4g;
     // Another CPU emulator owns the machine, and takes single instructions back on ENGINE_RUN_FALLBACK: hlt, rare x87, unknown opcodes, far control
-    // flow, any MSR outside the syscall family, the APIC. In-VM APIC is off, interrupts come through has_interrupt_waiting and acknowledge_interrupt.
+    // flow, any MSR outside the syscall family, the APIC. By default in-VM APIC is off, interrupts come through has_interrupt_waiting and acknowledge_interrupt.
     bool hybrid;
     uint32_t x87_mode; // ENGINE_X87_MODE_*
 } EngineConfig;
@@ -111,6 +118,7 @@ typedef struct {
     // could not deliver (e.g. legacy32 task/16-bit gate or non-flat CS/SS) and must be delivered
     // by the host/TCG before executing `rip`.
     uint32_t pending_irq;
+    uint64_t tsc_aux; // IA32_TSC_AUX used by RDTSCP/RDPID
 } EngineX86State;
 
 EngineHandle *engine_create(const EngineConfig *config, const EngineMachineOps *ops);
@@ -149,14 +157,24 @@ void engine_request_boundary_local(EngineHandle *engine); // same-thread hostcal
 void engine_kick(EngineHandle *engine); // look at has_interrupt_waiting and pending vectors
 void engine_post_vector(EngineHandle *engine, uint8_t vector, bool level);
 void engine_post_vector_ex(EngineHandle *engine, uint8_t vector, bool level, bool auto_eoi);
-// Posts a vector locklessly and optionally reports via *delivered_out whether the vector was newly latched
+// Posts a vector atomically and optionally reports via *delivered_out whether the vector was newly latched
 // (not already pending in apic_host_irr/apic_irr), allowing QEMU to call kvm_report_irq_delivered() accurately.
 bool engine_try_post_vector(EngineHandle *engine, uint8_t vector, bool level, bool *delivered_out);
+bool engine_try_post_vector_ex(EngineHandle *engine, uint8_t vector, bool level, bool auto_eoi, bool *delivered_out);
 // Guest RAM was written other than by this engine (DMA, TCG): drop what depends on it. Translations and shadow tables are gone before the next
 // monitor exit after a kick; a guest polling the written memory could see the old state for that long.
 void engine_note_write(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
+// As engine_note_write, with a result indicating whether any page in the range is tracked.
+bool engine_note_write_tracked(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
+void engine_set_stop(EngineHandle *engine);
 // Hybrid: an interrupt may be waiting. The monitor asks acknowledge_interrupt once IF allows.
 void engine_set_irq_line(EngineHandle *engine, bool level);
+uint32_t engine_get_tpr(EngineHandle *engine);
+void engine_set_irr_prio(EngineHandle *engine, uint32_t prio);
+// Hybrid HPET main counter fast path: publish (enabled, base_ns) onto c0 under a seqlock.
+void engine_set_hpet(EngineHandle *engine, bool enabled, uint64_t base_ns);
+// Hybrid ACPI PM timer fast path (port 0x608): publish (enabled, base_ns, floor_tick) onto c0 under a seqlock.
+void engine_set_pm_tmr(EngineHandle *engine, bool enabled, uint64_t base_ns, uint64_t floor_tick);
 // Hybrid: shared pointers to ctx->apic_tpr and ctx->apic_irr_prio for zero-exit CR8/TPR sync.
 void engine_apic_shared_ptrs(EngineHandle *engine, uint32_t **tpr_out, uint32_t **irr_prio_out);
 // Hybrid: shared pointers to ctx->apic_isr[8], ctx->apic_tmr[8], ctx->hybrid_apic_vapic, and ctx->hybrid_eoi_pending
@@ -288,12 +306,44 @@ int engine_lookahead_supported(const uint8_t *code, size_t len, uint64_t rip,
 bool engine_is_priv_boundary_insn(uint64_t rip, const uint8_t *code, size_t code_len,
                                    int cpl, bool compat);
 
+// Hybrid in-VM Local APIC (xAPIC + x2APIC) state snapshot for lossless handoff with QEMU's APICCommonState.
+typedef struct {
+    uint64_t apic_base;
+    uint32_t enabled, x2apic;
+    uint32_t id, id_x2, tpr, ldr, dfr, svr;
+    uint32_t icr_lo, icr_hi, lvt_timer, tmict, tdcr;
+    uint32_t lvt[5];
+    uint32_t isr[8], tmr[8], irr[8];
+    uint64_t remaining_ns;
+    uint32_t auto_eoi[8];
+    uint64_t hv_stimer_cfg[4];
+    uint64_t hv_stimer_cnt[4];
+    uint32_t hv_stimer_mask;
+    uint64_t hlt_boundary_next_rip;
+    uint64_t hv_synic_simp;
+    uint64_t hv_synic_sint[16];
+    uint32_t hv_synic_valid;
+    uint32_t hv_stimer_pending_mask;
+    uint64_t hv_stimer_pending_exp[4];
+} EngineApicState;
+
+void engine_apic_sync_from_host(EngineHandle *engine, const EngineApicState *state);
+void engine_apic_sync_to_host(EngineHandle *engine, EngineApicState *state);
+
 // Atomic helpers the Swift side needs, implemented in C.
 void engine_ctx_post_vector(void *ctx, uint8_t vector, bool level);
 void engine_ctx_post_vector_ex(void *ctx, uint8_t vector, bool level, bool auto_eoi);
+bool engine_ctx_try_post_vector_ex(void *ctx, uint8_t vector, bool level, bool auto_eoi);
+void engine_ctx_apic_sync_from_host(void *ctx, const EngineApicState *state, uint64_t guest_cnt);
+void engine_ctx_apic_sync_to_host(void *ctx, EngineApicState *state, uint64_t guest_cnt);
 void engine_ctx_set_stop(void *ctx);
 bool engine_ctx_stop_requested(void *ctx);
 void engine_ctx_set_irq_line(void *ctx, bool level);
+uint32_t engine_ctx_get_tpr(void *ctx);
+void engine_ctx_set_irr_prio(void *ctx, uint32_t prio);
+void engine_ctx_set_hpet(void *ctx, bool enabled, uint64_t base_ns);
+void engine_ctx_set_pm_tmr(void *ctx, bool enabled, uint64_t base_ns, uint64_t floor_tick);
+void engine_ctx_apic_eoi_ptrs(void *ctx, uint32_t **isr, uint32_t **tmr, uint32_t **vapic, uint32_t **pending);
 void engine_ctx_apic_auto_eoi_ptrs(void *ctx, uint32_t **host_auto_eoi_out, uint32_t **auto_eoi_out);
 void engine_hv_init_block(void *priv, bool enabled, uint32_t feat_eax, uint32_t feat_edx,
                           uint32_t enlighten_eax, uint32_t spinlock_attempts, bool fast_stimer);
@@ -308,6 +358,13 @@ bool engine_ctx_wake_due(void *ctx, uint64_t guest_cnt);
 void engine_spin_hint(void);
 bool engine_csprng_fill(void *out, size_t bytes);
 bool engine_ctx_note_write(void *ctx, unsigned char *page_info, uint32_t *note_ring, uint64_t *note_summary, uint64_t gpa, uint64_t bytes);
+// True if this vCPU has an interrupt due: QEMU's line, a posted APIC vector, or an expired APIC timer deadline.
+bool engine_ctx_irq_due(void *ctx, uint64_t guest_cnt);
+// True if the host posted a vector into apic_host_irr/apic_host_level.
+bool engine_ctx_has_host_kick(void *ctx);
+// Edge-latched kick flag so apicWake()/requestBoundary() arriving while outside hv_vcpu_run is never dropped and never loops during step_on().
+void engine_ctx_set_host_kick(void *ctx);
+bool engine_ctx_take_host_kick(void *ctx);
 void *engine_test_shared_ram(uint64_t bytes);
 
 #ifdef __cplusplus

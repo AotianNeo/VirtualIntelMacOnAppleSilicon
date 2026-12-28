@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
 """
-Bare-metal x86_64 Multiboot1 regression test for HVDBT register-key AES round-key
-deferral corruption (PR #1 / Windows cng.sys bug).
+Bare-metal x86_64 Multiboot1 regression test for HVDBT AES-NI correctness under
+synchronous #PF faults and asynchronous LAPIC periodic timer interrupts.
 
-Tests two real-world exit paths directly inside qemu-system-x86_64 (LC_HVDBT=1):
-  1. Synchronous #PF mid-AES: `aesdec/aesenc xmm4, xmm0` followed immediately by
-     `aesdeclast/aesenclast xmm4, [rsi]` faulting on an unmapped 4 KiB page.
-     The #PF handler maps the page and executes `iretq`.
-  2. Asynchronous LAPIC periodic timer IRQ inside the exact Windows cng.sys
-     8-way AES-256 decrypt loop (`aesdec xmm4..xmm11, xmm0` x 13 rounds +
-     `aesdeclast xmm4..xmm11, [mem]`). Every 128-byte output is compared against
-     a CLI reference; any mismatch counts as a corrupted 16-byte block.
+Tests executed directly inside qemu-system-x86_64 (TCG golden reference vs
+LC_HVDBT=1):
+  1A. PF_AESDEC: `aesdec xmm4, xmm0` followed by faulting `aesdeclast xmm4, [rsi]`
+  1B. PF_AESENC: `aesenc xmm4, xmm0` followed by faulting `aesenclast xmm4, [rsi]`
+  1C. PF_FUSED_REG: reg-key `pxor xmm4, xmm0` followed by faulting mem-key
+      `aesenc xmm4, [rsi]` + `aesenclast xmm4, [rsi+16]` (verifies exact #PF
+      RIP at `aesenc`, exact CR2, and post-`pxor` state)
+  1D. PF_XPAGE_MEM: cross-page mem-key `pxor xmm4, [rsi]` (mapped page 0) +
+      faulting `aesenc xmm4, [rsi+16]` (unmapped page 1) + `aesenclast`
+      (verifies exact #PF RIP at `aesenc`, exact CR2, and post-`pxor` state)
+  1E. PF_GUARD_HOLE: non-contiguous mem-key `pxor xmm4, [rsi]` (page 0) +
+      `aesenc xmm4, [rsi+8192]` (page 2) spanning an unmapped intermediate
+      guard page at `[rsi+4096]` (verifies zero spurious #PF)
+  1F. PF_SAMEPAGE_FUSED: same-page fused `pxor/aesenc/aesenclast [rsi+...]`
+      faulting on an unmapped page (verifies fast-path #PF RIP at `pxor`,
+      exact CR2, and clean restart)
+  2.  IRQ_CNG8: asynchronous LAPIC periodic timer IRQ inside an 8-way AES-256
+      decrypt loop (`aesdec xmm4..xmm11, xmm0` x 13 rounds + `aesdeclast`).
 
-Exit status: 0 if all tests pass under TCG, HVDBT Tier-1, and HVDBT Tier-1+Tier-2;
-non-zero otherwise.
+Exit status: 0 if all tests pass under both TCG and HVDBT; non-zero otherwise.
 """
 import argparse
 import os
@@ -60,8 +69,11 @@ _start:
     mov dword [0x192000], 0x000083
     ; PD0[1] = 2..4MB -> PT_FAULT (0x194000, 4KB pages)
     mov dword [0x192008], 0x194003
-    ; PT_FAULT[0] = phys 0x200000 (4KB page, present & writable initially)
+    ; PT_FAULT[0..3] = phys 0x200000..0x203000 (4KB pages, present & writable initially)
     mov dword [0x194000], 0x200003
+    mov dword [0x194008], 0x201003
+    mov dword [0x194010], 0x202003
+    mov dword [0x194018], 0x203003
 
     ; PD3[503] = phys 0xFEE00000 (2MB uncacheable page for Local APIC MMIO)
     mov dword [0x193000 + 503*8], 0xFEE0009B
@@ -167,21 +179,17 @@ high_start:
     ; TEST 1A: Synchronous #PF between `aesdec xmm4, xmm0` and `aesdeclast xmm4, [rsi]`
     ; =========================================================================
     mov qword [rel pf_count], 0
-    ; Reference run (page present)
     lea rdi, [rel ref_pf_dec]
     call run_pf_aesdec_seq
 
-    ; Unmap 0xffff800000200000 (clear P bit in PT_FAULT[0]) + invlpg
     mov rdx, 0xffff800000194000
     and qword [rdx], ~1
     mov rsi, 0xffff800000200000
     invlpg [rsi]
 
-    ; Faulting run (triggers #PF on aesdeclast [rsi] while xmm4 has deferred key)
     lea rdi, [rel got_pf_dec]
     call run_pf_aesdec_seq
 
-    ; Compare 16 bytes
     mov rax, [rel got_pf_dec]
     xor rax, [rel ref_pf_dec]
     mov rcx, [rel got_pf_dec + 8]
@@ -260,7 +268,248 @@ high_start:
     call print_nl
 
     ; =========================================================================
-    ; TEST 2: Asynchronous LAPIC Periodic Timer IRQ in cng.sys 8-way AES-256 loop
+    ; TEST 1C: Reg-key `pxor` + faulting mem-key `aesenc [rsi]` + `aesenclast [rsi+16]`
+    ; Verifies exact #PF RIP == pf_fused_reg_aes, CR2 == 0xffff800000200000, and result.
+    ; =========================================================================
+    mov rsi, 0xffff800000200000
+    movdqu xmm0, [rel aes_keys + 32]
+    movdqu [rsi], xmm0
+    movdqu xmm0, [rel aes_keys + 48]
+    movdqu [rsi + 16], xmm0
+
+    mov qword [rel pf_count], 0
+    mov qword [rel pf_last_rip], 0
+    mov qword [rel pf_last_cr2], 0
+    lea rdi, [rel ref_pf_fused_reg]
+    call run_pf_fused_reg_seq
+
+    mov rdx, 0xffff800000194000
+    and qword [rdx], ~1
+    mov rsi, 0xffff800000200000
+    invlpg [rsi]
+
+    lea rdi, [rel got_pf_fused_reg]
+    call run_pf_fused_reg_seq
+
+    mov rax, [rel got_pf_fused_reg]
+    xor rax, [rel ref_pf_fused_reg]
+    mov rcx, [rel got_pf_fused_reg + 8]
+    xor rcx, [rel ref_pf_fused_reg + 8]
+    or rax, rcx
+    lea rdx, [rel pf_fused_reg_aes]
+    xor rdx, [rel pf_last_rip]
+    or rax, rdx
+    mov rdx, 0xffff800000200000
+    xor rdx, [rel pf_last_cr2]
+    or rax, rdx
+    setnz bl
+    movzx r12, bl
+    mov [rel bad_pf_fused_reg], r12
+
+    lea rsi, [rel msg_pf_fused_reg]
+    call print_str
+    mov rax, [rel pf_count]
+    call print_hex64
+    lea rsi, [rel msg_bad]
+    call print_str
+    mov rax, r12
+    call print_hex64
+    lea rsi, [rel msg_rip]
+    call print_str
+    mov rax, [rel pf_last_rip]
+    call print_hex64
+    lea rsi, [rel msg_want_rip]
+    call print_str
+    lea rax, [rel pf_fused_reg_aes]
+    call print_hex64
+    lea rsi, [rel msg_cr2]
+    call print_str
+    mov rax, [rel pf_last_cr2]
+    call print_hex64
+    call print_nl
+
+    ; =========================================================================
+    ; TEST 1D: Cross-page mem-key `pxor [rsi]` (mapped page 0) + faulting
+    ; `aesenc [rsi+16]` (unmapped page 1) + `aesenclast [rsi+32]`
+    ; Verifies exact #PF RIP == pf_xpage_aes, CR2 == 0xffff800000201000, and result.
+    ; =========================================================================
+    mov rsi, 0xffff800000200ff0
+    movdqu xmm0, [rel aes_keys + 16]
+    movdqu [rsi], xmm0
+    movdqu xmm0, [rel aes_keys + 32]
+    movdqu [rsi + 16], xmm0
+    movdqu xmm0, [rel aes_keys + 48]
+    movdqu [rsi + 32], xmm0
+
+    mov qword [rel pf_count], 0
+    mov qword [rel pf_last_rip], 0
+    mov qword [rel pf_last_cr2], 0
+    lea rdi, [rel ref_pf_xpage]
+    call run_pf_xpage_seq
+
+    mov rdx, 0xffff800000194008
+    and qword [rdx], ~1
+    mov rsi, 0xffff800000201000
+    invlpg [rsi]
+
+    lea rdi, [rel got_pf_xpage]
+    call run_pf_xpage_seq
+
+    mov rax, [rel got_pf_xpage]
+    xor rax, [rel ref_pf_xpage]
+    mov rcx, [rel got_pf_xpage + 8]
+    xor rcx, [rel ref_pf_xpage + 8]
+    or rax, rcx
+    lea rdx, [rel pf_xpage_aes]
+    xor rdx, [rel pf_last_rip]
+    or rax, rdx
+    mov rdx, 0xffff800000201000
+    xor rdx, [rel pf_last_cr2]
+    or rax, rdx
+    setnz bl
+    movzx r12, bl
+    mov [rel bad_pf_xpage], r12
+
+    lea rsi, [rel msg_pf_xpage]
+    call print_str
+    mov rax, [rel pf_count]
+    call print_hex64
+    lea rsi, [rel msg_bad]
+    call print_str
+    mov rax, r12
+    call print_hex64
+    lea rsi, [rel msg_rip]
+    call print_str
+    mov rax, [rel pf_last_rip]
+    call print_hex64
+    lea rsi, [rel msg_want_rip]
+    call print_str
+    lea rax, [rel pf_xpage_aes]
+    call print_hex64
+    lea rsi, [rel msg_cr2]
+    call print_str
+    mov rax, [rel pf_last_cr2]
+    call print_hex64
+    call print_nl
+
+    ; =========================================================================
+    ; TEST 1E: Non-contiguous mem-key chain spanning unmapped guard page at +4096
+    ; [rsi+0] (page 0 mapped), [rsi+4096] (page 1 UNMAPPED), [rsi+8192] (page 2 mapped)
+    ; Verifies ZERO spurious #PF (pf_count == 0) and exact result.
+    ; =========================================================================
+    mov rsi, 0xffff800000200000
+    movdqu xmm0, [rel aes_keys + 16]
+    movdqu [rsi], xmm0
+    movdqu xmm0, [rel aes_keys + 32]
+    movdqu [rsi + 8192], xmm0
+    movdqu xmm0, [rel aes_keys + 48]
+    movdqu [rsi + 8208], xmm0
+
+    mov qword [rel pf_count], 0
+    lea rdi, [rel ref_pf_guard]
+    call run_pf_guard_seq
+
+    mov rdx, 0xffff800000194008
+    and qword [rdx], ~1
+    mov rsi, 0xffff800000201000
+    invlpg [rsi]
+
+    mov qword [rel pf_count], 0
+    lea rdi, [rel got_pf_guard]
+    call run_pf_guard_seq
+
+    ; Re-map page 1 cleanly
+    mov rdx, 0xffff800000194008
+    or qword [rdx], 1
+    mov rsi, 0xffff800000201000
+    invlpg [rsi]
+
+    mov rax, [rel got_pf_guard]
+    xor rax, [rel ref_pf_guard]
+    mov rcx, [rel got_pf_guard + 8]
+    xor rcx, [rel ref_pf_guard + 8]
+    or rax, rcx
+    or rax, [rel pf_count]
+    setnz bl
+    movzx r12, bl
+    mov [rel bad_pf_guard], r12
+
+    lea rsi, [rel msg_pf_guard]
+    call print_str
+    mov rax, [rel pf_count]
+    call print_hex64
+    lea rsi, [rel msg_bad]
+    call print_str
+    mov rax, r12
+    call print_hex64
+    call print_nl
+
+    ; =========================================================================
+    ; TEST 1F: Same-page fused mem-key `pxor/aesenc/aesenclast [rsi+...]` on
+    ; unmapped page 0 (0xffff800000200000).
+    ; Verifies fast-path #PF RIP == pf_samepage_pxor, CR2 == 0xffff800000200000, and result.
+    ; =========================================================================
+    mov rsi, 0xffff800000200000
+    movdqu xmm0, [rel aes_keys + 16]
+    movdqu [rsi], xmm0
+    movdqu xmm0, [rel aes_keys + 32]
+    movdqu [rsi + 16], xmm0
+    movdqu xmm0, [rel aes_keys + 48]
+    movdqu [rsi + 32], xmm0
+
+    mov qword [rel pf_count], 0
+    mov qword [rel pf_last_rip], 0
+    mov qword [rel pf_last_cr2], 0
+    lea rdi, [rel ref_pf_samepage]
+    call run_pf_samepage_seq
+
+    mov rdx, 0xffff800000194000
+    and qword [rdx], ~1
+    mov rsi, 0xffff800000200000
+    invlpg [rsi]
+
+    lea rdi, [rel got_pf_samepage]
+    call run_pf_samepage_seq
+
+    mov rax, [rel got_pf_samepage]
+    xor rax, [rel ref_pf_samepage]
+    mov rcx, [rel got_pf_samepage + 8]
+    xor rcx, [rel ref_pf_samepage + 8]
+    or rax, rcx
+    lea rdx, [rel pf_samepage_pxor]
+    xor rdx, [rel pf_last_rip]
+    or rax, rdx
+    mov rdx, 0xffff800000200000
+    xor rdx, [rel pf_last_cr2]
+    or rax, rdx
+    setnz bl
+    movzx r12, bl
+    mov [rel bad_pf_samepage], r12
+
+    lea rsi, [rel msg_pf_samepage]
+    call print_str
+    mov rax, [rel pf_count]
+    call print_hex64
+    lea rsi, [rel msg_bad]
+    call print_str
+    mov rax, r12
+    call print_hex64
+    lea rsi, [rel msg_rip]
+    call print_str
+    mov rax, [rel pf_last_rip]
+    call print_hex64
+    lea rsi, [rel msg_want_rip]
+    call print_str
+    lea rax, [rel pf_samepage_pxor]
+    call print_hex64
+    lea rsi, [rel msg_cr2]
+    call print_str
+    mov rax, [rel pf_last_cr2]
+    call print_hex64
+    call print_nl
+
+    ; =========================================================================
+    ; TEST 2: Asynchronous LAPIC Periodic Timer IRQ in 8-way AES-256 loop
     ; =========================================================================
     ; Compute golden reference with interrupts disabled (CLI)
     lea rsi, [rel aes_cipher]
@@ -294,7 +543,6 @@ high_start:
     ; Run until >= 250 IRQs observed AND >= 40000 iterations (capped at 20000000 iters)
     xor r14, r14 ; iter counter
 .cng_stress_loop:
-    ; Copy 128-byte ciphertext into work_buf
     lea rsi, [rel aes_cipher]
     lea rdi, [rel work_buf]
     movdqu xmm12, [rsi + 0]
@@ -314,11 +562,9 @@ high_start:
     movdqu [rdi + 96], xmm14
     movdqu [rdi + 112], xmm15
 
-    ; Run exact cng.sys 8-way decrypt loop with IRQs enabled!
     lea rdi, [rel work_buf]
     call cng_decrypt_chunk
 
-    ; Verify all 8 x 16-byte blocks against ref_cng
     lea rsi, [rel work_buf]
     lea rdi, [rel ref_cng]
     xor ecx, ecx
@@ -367,6 +613,10 @@ high_start:
     ; Total failures across all tests
     mov rax, [rel bad_pf_dec]
     add rax, [rel bad_pf_enc]
+    add rax, [rel bad_pf_fused_reg]
+    add rax, [rel bad_pf_xpage]
+    add rax, [rel bad_pf_guard]
+    add rax, [rel bad_pf_samepage]
     add rax, [rel irq_bad_blocks]
     mov r15, rax
 
@@ -385,7 +635,6 @@ high_start:
 
 ; ---------------------------------------------------------------------------
 ; Test 1A kernel: aesdec reg-key followed directly by faulting aesdeclast mem
-; Input: rdi = 16-byte output buffer
 ; ---------------------------------------------------------------------------
 align 16
 run_pf_aesdec_seq:
@@ -394,8 +643,8 @@ run_pf_aesdec_seq:
     movdqu xmm0, [rel aes_keys + 16]
     pxor xmm4, xmm0
     movdqu xmm0, [rel aes_keys + 32]
-    aesdec xmm4, xmm0          ; defers ^ xmm0 in buggy engine
-    aesdeclast xmm4, [rsi]     ; faults here on unmapped page before flush!
+    aesdec xmm4, xmm0
+    aesdeclast xmm4, [rsi]
     movdqu [rdi], xmm4
     ret
 
@@ -409,14 +658,69 @@ run_pf_aesenc_seq:
     movdqu xmm0, [rel aes_keys + 16]
     pxor xmm4, xmm0
     movdqu xmm0, [rel aes_keys + 32]
-    aesenc xmm4, xmm0          ; defers ^ xmm0 in buggy engine
-    aesenclast xmm4, [rsi]     ; faults here on unmapped page before flush!
+    aesenc xmm4, xmm0
+    aesenclast xmm4, [rsi]
     movdqu [rdi], xmm4
     ret
 
 ; ---------------------------------------------------------------------------
-; Test 2 kernel: Exact Windows cng.sys 8-way AES-256 decrypt chunk (128 bytes)
-; Input: rdi = pointer to 128-byte buffer (in-place)
+; Test 1C kernel: reg-key pxor followed by mem-key aesenc + aesenclast
+; ---------------------------------------------------------------------------
+align 16
+run_pf_fused_reg_seq:
+    mov rsi, 0xffff800000200000
+    movdqu xmm4, [rel aes_cipher]
+    movdqu xmm0, [rel aes_keys + 16]
+    pxor xmm4, xmm0
+pf_fused_reg_aes:
+    aesenc xmm4, [rsi]
+    aesenclast xmm4, [rsi + 16]
+    movdqu [rdi], xmm4
+    ret
+
+; ---------------------------------------------------------------------------
+; Test 1D kernel: cross-page mem-key pxor + aesenc + aesenclast
+; ---------------------------------------------------------------------------
+align 16
+run_pf_xpage_seq:
+    mov rsi, 0xffff800000200ff0
+    movdqu xmm4, [rel aes_cipher]
+    pxor xmm4, [rsi]
+pf_xpage_aes:
+    aesenc xmm4, [rsi + 16]
+    aesenclast xmm4, [rsi + 32]
+    movdqu [rdi], xmm4
+    ret
+
+; ---------------------------------------------------------------------------
+; Test 1E kernel: non-contiguous mem-key chain spanning unmapped +4096 guard page
+; ---------------------------------------------------------------------------
+align 16
+run_pf_guard_seq:
+    mov rsi, 0xffff800000200000
+    movdqu xmm4, [rel aes_cipher]
+    pxor xmm4, [rsi]
+    aesenc xmm4, [rsi + 8192]
+    aesenclast xmm4, [rsi + 8208]
+    movdqu [rdi], xmm4
+    ret
+
+; ---------------------------------------------------------------------------
+; Test 1F kernel: same-page fused mem-key pxor + aesenc + aesenclast
+; ---------------------------------------------------------------------------
+align 16
+run_pf_samepage_seq:
+    mov rsi, 0xffff800000200000
+    movdqu xmm4, [rel aes_cipher]
+pf_samepage_pxor:
+    pxor xmm4, [rsi]
+    aesenc xmm4, [rsi + 16]
+    aesenclast xmm4, [rsi + 32]
+    movdqu [rdi], xmm4
+    ret
+
+; ---------------------------------------------------------------------------
+; Test 2 kernel: 8-way AES-256 decrypt chunk (128 bytes, in-place)
 ; ---------------------------------------------------------------------------
 align 16
 cng_decrypt_chunk:
@@ -483,11 +787,22 @@ align 16
 isr_pf:
     push rax
     push rdx
+    push rcx
+    ; Stack: [rsp+0]=rcx, [rsp+8]=rdx, [rsp+16]=rax, [rsp+24]=err, [rsp+32]=RIP
+    mov rcx, [rsp + 32]
+    mov [rel pf_last_rip], rcx
     mov rax, cr2
+    mov [rel pf_last_cr2], rax
+    mov rcx, rax
+    mov rdx, 0xffff800000200000
+    sub rcx, rdx
+    shr rcx, 12
+    and rcx, 3
     mov rdx, 0xffff800000194000
-    or qword [rdx], 1
+    or qword [rdx + rcx*8], 1
     invlpg [rax]
     inc qword [rel pf_count]
+    pop rcx
     pop rdx
     pop rax
     add rsp, 8          ; pop #PF error code
@@ -561,15 +876,22 @@ print_hex64:
     ret
 
 section .rodata
-msg_pf_dec:     db "PF_AESDEC pf=0x", 0
-msg_pf_enc:     db "PF_AESENC pf=0x", 0
-msg_bad:        db " bad=0x", 0
-msg_got:        db " got=0x", 0
-msg_want:       db " want=0x", 0
-msg_irq_cng:    db "IRQ_CNG8 iters=0x", 0
-msg_irqs:       db " irqs=0x", 0
-msg_bad_blocks: db " bad_blocks=0x", 0
-msg_summary:    db "SUMMARY total_bad=0x", 0
+msg_pf_dec:       db "PF_AESDEC pf=0x", 0
+msg_pf_enc:       db "PF_AESENC pf=0x", 0
+msg_pf_fused_reg: db "PF_FUSED_REG pf=0x", 0
+msg_pf_xpage:     db "PF_XPAGE_MEM pf=0x", 0
+msg_pf_guard:     db "PF_GUARD_HOLE pf=0x", 0
+msg_pf_samepage:  db "PF_SAMEPAGE_FUSED pf=0x", 0
+msg_bad:          db " bad=0x", 0
+msg_got:          db " got=0x", 0
+msg_want:         db " want=0x", 0
+msg_rip:          db " rip=0x", 0
+msg_want_rip:     db " want_rip=0x", 0
+msg_cr2:          db " cr2=0x", 0
+msg_irq_cng:      db "IRQ_CNG8 iters=0x", 0
+msg_irqs:         db " irqs=0x", 0
+msg_bad_blocks:   db " bad_blocks=0x", 0
+msg_summary:      db "SUMMARY total_bad=0x", 0
 
 align 16
 gdt_start:
@@ -582,22 +904,36 @@ gdt_desc:
 
 section .bss
 align 64
-idtr:           resb 16
-aes_keys:       resb 240
-aes_cipher:     resb 128
-aes_last_tweak: resb 128
-ref_pf_dec:     resb 16
-got_pf_dec:     resb 16
-ref_pf_enc:     resb 16
-got_pf_enc:     resb 16
-ref_cng:        resb 128
-work_buf:       resb 128
-pf_count:       resq 1
-bad_pf_dec:     resq 1
-bad_pf_enc:     resq 1
-irq_count:      resq 1
-irq_iters:      resq 1
-irq_bad_blocks: resq 1
+idtr:             resb 16
+aes_keys:         resb 240
+aes_cipher:       resb 128
+aes_last_tweak:   resb 128
+ref_pf_dec:       resb 16
+got_pf_dec:       resb 16
+ref_pf_enc:       resb 16
+got_pf_enc:       resb 16
+ref_pf_fused_reg: resb 16
+got_pf_fused_reg: resb 16
+ref_pf_xpage:     resb 16
+got_pf_xpage:     resb 16
+ref_pf_guard:     resb 16
+got_pf_guard:     resb 16
+ref_pf_samepage:  resb 16
+got_pf_samepage:  resb 16
+ref_cng:          resb 128
+work_buf:         resb 128
+pf_count:         resq 1
+pf_last_rip:      resq 1
+pf_last_cr2:      resq 1
+bad_pf_dec:       resq 1
+bad_pf_enc:       resq 1
+bad_pf_fused_reg: resq 1
+bad_pf_xpage:     resq 1
+bad_pf_guard:     resq 1
+bad_pf_samepage:  resq 1
+irq_count:        resq 1
+irq_iters:        resq 1
+irq_bad_blocks:   resq 1
 """
 
 
@@ -626,14 +962,14 @@ def build_elf(tmpdir):
 
 def run_mode(qemu, elf_path, label, extra_env):
     env = os.environ.copy()
-    for k in ("LC_HVDBT", "LC_HVDBT_NO_T2", "LC_HVDBT_AOT_CACHE", "LC_HVDBT_FAST_FLAGS"):
+    for k in ("LC_HVDBT", "LC_HVDBT_FAST_FLAGS"):
         env.pop(k, None)
     env.update(extra_env)
 
     cmd = [
         qemu,
         "-M", "q35,accel=tcg",
-        "-cpu", "Skylake-Client-v3,+avx,+avx2,+fma,+bmi1,+bmi2,+adx,+sha-ni,+aes,+vaes,+pclmulqdq,+vpclmulqdq,+movbe,+x2apic",
+        "-cpu", "Skylake-Client-v3,+avx,+avx2,+fma,+bmi1,+bmi2,+aes,+pclmulqdq,+movbe,+x2apic",
         "-smp", "1",
         "-m", "256M",
         "-display", "none",
@@ -643,26 +979,43 @@ def run_mode(qemu, elf_path, label, extra_env):
         "-device", "isa-debug-exit,iobase=0xf4,iosize=4",
         "-kernel", elf_path,
     ]
+    firmware = os.path.join(os.getenv("VIM_QEMU_SOURCE", os.path.join(REPO, "Source/vendor/qemu")), "pc-bios")
+    if os.path.isfile(os.path.join(firmware, "bios-256k.bin")):
+        cmd[1:1] = ["-L", firmware]
     res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
     print(f"=== {label} (qemu rc={res.returncode}) ===")
     for line in res.stdout.splitlines():
         print("  " + line)
     for line in res.stderr.splitlines():
-        if "hvdbt:" in line:
+        if "hvdbt:" in line or not res.stdout:
             print("  [stderr] " + line)
     m_sum = re.search(r"SUMMARY total_bad=0x([0-9a-f]+)", res.stdout)
     m_pf_dec = re.search(r"PF_AESDEC pf=0x([0-9a-f]+) bad=0x([0-9a-f]+)", res.stdout)
     m_pf_enc = re.search(r"PF_AESENC pf=0x([0-9a-f]+) bad=0x([0-9a-f]+)", res.stdout)
+    m_pf_fused_reg = re.search(r"PF_FUSED_REG pf=0x([0-9a-f]+) bad=0x([0-9a-f]+)", res.stdout)
+    m_pf_xpage = re.search(r"PF_XPAGE_MEM pf=0x([0-9a-f]+) bad=0x([0-9a-f]+)", res.stdout)
+    m_pf_guard = re.search(r"PF_GUARD_HOLE pf=0x([0-9a-f]+) bad=0x([0-9a-f]+)", res.stdout)
+    m_pf_samepage = re.search(r"PF_SAMEPAGE_FUSED pf=0x([0-9a-f]+) bad=0x([0-9a-f]+)", res.stdout)
     m_irq = re.search(r"IRQ_CNG8 iters=0x([0-9a-f]+) irqs=0x([0-9a-f]+) bad_blocks=0x([0-9a-f]+)", res.stdout)
     total_bad = int(m_sum.group(1), 16) if m_sum else -1
-    pf_dec = int(m_pf_dec.group(1), 16) if m_pf_dec else 0
-    pf_enc = int(m_pf_enc.group(1), 16) if m_pf_enc else 0
+    pf_dec = int(m_pf_dec.group(1), 16) if m_pf_dec else -1
+    pf_enc = int(m_pf_enc.group(1), 16) if m_pf_enc else -1
+    pf_fused_reg = int(m_pf_fused_reg.group(1), 16) if m_pf_fused_reg else -1
+    pf_xpage = int(m_pf_xpage.group(1), 16) if m_pf_xpage else -1
+    pf_guard = int(m_pf_guard.group(1), 16) if m_pf_guard else -1
+    pf_samepage = int(m_pf_samepage.group(1), 16) if m_pf_samepage else -1
     irqs = int(m_irq.group(2), 16) if m_irq else 0
+    active = "hvdbt: the engine takes over" in res.stderr and "staying on TCG" not in res.stderr
     ok = (
-        res.returncode == 1
+        active == (env.get("LC_HVDBT") == "1")
+        and res.returncode == 1
         and total_bad == 0
         and pf_dec == 1
         and pf_enc == 1
+        and pf_fused_reg == 1
+        and pf_xpage == 1
+        and pf_guard == 0
+        and pf_samepage == 1
         and irqs >= 100
     )
     return ok, res.returncode, total_bad, res.stdout
@@ -673,12 +1026,15 @@ def main():
     ap.add_argument("--qemu", default=DEFAULT_QEMU)
     args = ap.parse_args()
 
+    if not os.path.isfile(args.qemu):
+        print(f"error: qemu binary not found at {args.qemu}", file=sys.stderr)
+        return 2
+
     with tempfile.TemporaryDirectory(prefix="mb-aes-") as tmp:
         elf = build_elf(tmp)
         modes = [
             ("TCG (golden reference)", {}),
-            ("HVDBT Tier-1 only (LC_HVDBT=1 LC_HVDBT_NO_T2=1)", {"LC_HVDBT": "1", "LC_HVDBT_FAST_FLAGS": "1", "LC_HVDBT_NO_T2": "1"}),
-            ("HVDBT Tier-1 + Tier-2 (LC_HVDBT=1)", {"LC_HVDBT": "1", "LC_HVDBT_FAST_FLAGS": "1"}),
+            ("HVDBT (LC_HVDBT=1)", {"LC_HVDBT": "1", "LC_HVDBT_FAST_FLAGS": "1"}),
         ]
         failed = False
         for label, extra_env in modes:

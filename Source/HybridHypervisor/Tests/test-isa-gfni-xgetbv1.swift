@@ -327,7 +327,9 @@ final class HvfIsaGfniXgetbv1Test {
             apic_tpr: nil,
             vmport: nil,
             apic_fast_ipi_wake: nil,
-            qos_sample: nil)
+            qos_sample: nil,
+            poll_and_ack_interrupt: nil,
+            cpuid_ex: nil)
 
         guard let h = engine_create(&cfg, &ops) else {
             fputs("FAIL: engine_create returned nil\n", stderr)

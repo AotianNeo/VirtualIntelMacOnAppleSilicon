@@ -28,23 +28,20 @@ static void init_x87_fold_mask(void) {
     }
 }
 
-// 0 = accurate (or unset, strict exact/80-bit default for differential tests)
-// 1 = balanced (non-resident EL0 fast paths + PC=53 inexact inline scalar arith)
-// 2 = fast     (non-resident EL0 fast paths + PC=53 inexact inline scalar arith)
+u32 x87_fold_mask(void) {
+    pthread_once(&x87_fold_mask_once, init_x87_fold_mask);
+    return tr_x87_fold_mask;
+}
+
+// Set during tr_init, before publishing work to any Tier-2 compiler.
+static u32 x87_mode = X87_MODE_ACCURATE;
+
+void x87_set_emitter_mode(u32 mode) {
+    x87_mode = mode <= X87_MODE_FAST ? mode : X87_MODE_ACCURATE;
+}
+
 int x87_emitter_mode(void) {
-    static int mode = -1;
-    int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
-    if (__builtin_expect(m < 0, 0)) {
-        const char *e = getenv("VAG_X87_MODE");
-        if (e && strcmp(e, "fast") == 0)
-            m = 2;
-        else if (e && strcmp(e, "balanced") == 0)
-            m = 1;
-        else
-            m = 0;
-        __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
-    }
-    return m;
+    return (int)x87_mode;
 }
 
 bool x87_nonres_fast(void) {
@@ -372,7 +369,14 @@ static void emit_x87_guard_precision(SlowList *sl, bool exact_only) {
     emit_x87_guard_mxcsr(sl);
     if (tr_x87_resident) {
         add_tbz(sl, 0, 9, 8);                  // !CR0.(TS|EM)
-        add_tbz(sl, 0, 9, 9);                  // w9[9]: strict (fcw & 0x0F3F) == 0x023F
+        if (exact_only) {
+            add_tbz(sl, 0, 9, 13);             // masked
+            ubfx(0, S1, 9, 25, 3);             // FCW.RC and PC bit 9
+            emit_logic_imm32(2, S1, S1, 1);    // PC=53/64, RNE
+            add_cbz(sl, 1, 0, S1);
+        } else {
+            add_tbz(sl, 0, 9, 9);              // PC=53, RNE, masked
+        }
         add_tbz(sl, 1, 8, 23);                 // FSW.ES
         return;
     }
@@ -723,8 +727,29 @@ static void load_m80_fast(const Insn *in) {
         tr_ad_page = ~0ULL;
 }
 
+// Store 80-bit value (mm_reg, exp_reg) to [AD]. When straddling a 4KB page boundary
+// ((AD & 0xfff) + 9 >= 4096), probe [AD] (lower page) and [AD+9] (upper page) writable
+// before mutating memory so neither lower-page nor upper-page #PF leaves partial writes.
+// Preserves NZCV on both same-page and cross-page paths.
+void emit_x87_store80_at_ad(int mm_reg, int exp_reg, int tmp_reg) {
+    Addr a = {.base = AD}, hi = {.base = AD, .imm = 8}, last = {.base = AD, .imm = 9};
+    u32 enc;
+    logimm(0xfff, 0, &enc);
+    E(0x12000000u | enc | (u32)AD << 5 | (u32)tmp_reg);
+    add_imm(0, 0, 0, tmp_reg, tmp_reg, 9);
+    u32 *same_page = tr_cc;
+    tbz(0, tmp_reg, 12, 0);
+    ldst(1, 1, tmp_reg, a);
+    ldst(0, 1, tmp_reg, a);
+    ldst(1, 1, tmp_reg, last);
+    ldst(0, 1, tmp_reg, last);
+    *same_page |= ((u32)(tr_cc - same_page) & 0x3fffu) << 5;
+    ldst(0, 2, exp_reg, hi);
+    ldst(0, 8, mm_reg, a);
+}
+
 // Fast EL0 FSTP m80 (DB /7)
-static void store_m80_fast(const Insn *in, Addr a, Addr hi) {
+static void store_m80_fast(const Insn *in) {
     SlowList sl = {.n = 0};
     emit_x87_guard_masked(&sl);
     emit_st_phys_nonempty(S0, 0, &sl);
@@ -783,23 +808,14 @@ static void store_m80_fast(const Insn *in, Addr a, Addr hi) {
     patch_b(do_store);
     patch_b(do_store_zero);
     if (tr_x87_resident) {
-        mov_reg(0, S3, S0); // preserve p0 across addr_prepare/ldst/emit_pop_st0
-        mov_reg(1, S0, S4); // S0/S1 never clobbered by addr_prepare or ldst
+        mov_reg(0, S3, S0); // preserve p0 across emit_ad_from_in / emit_x87_store80_at_ad / emit_pop_st0
+        mov_reg(1, S0, S4); // S0/S1 never clobbered by emit_ad_from_in
         mov_reg(0, S1, S5);
-        Addr fa = addr_prepare(in, 8);
-        ldst(0, 8, S0, fa);
-        if (!fa.reg_form) {
-            Addr fhi = fa;
-            fhi.imm += 8;
-            ldst(0, 2, S1, fhi);
-        } else {
-            emit_ad_from_in(in);
-            ldst(0, 2, S1, (Addr){.base = AD, .imm = 8});
-        }
+        emit_ad_from_in(in);
+        emit_x87_store80_at_ad(S0, S1, S2);
         emit_pop_st0(S3);
     } else {
-        ldst(0, 2, S5, hi);
-        ldst(0, 8, S4, a);
+        emit_x87_store80_at_ad(S4, S5, S2);
         emit_pop_st0(S0);
     }
     u32 *done = tr_cc;
@@ -811,8 +827,7 @@ static void store_m80_fast(const Insn *in, Addr a, Addr hi) {
         emit_ad_from_in(in);
     }
     call_monitor(in);
-    ldst(0, 2, S1, hi);
-    ldst(0, 8, S0, a);
+    emit_x87_store80_at_ad(S0, S1, S2);
     ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
     emit_slow_sync_sw();
     patch_b(done);
@@ -873,6 +888,7 @@ static void fcw_fast(const Insn *in, Addr a, bool is_store) {
             ldst(0, 2, S0, fa);
         } else {
             ldst(1, 2, S0, fa);
+            add_tbz(&sl, 1, 8, 23); // pending ES: FLDCW may re-mask the exception and clear ES/B
             lsr_imm(0, S1, 8, 16); // fsw
             logic_reg(0, 0, 1, S1, S1, S0);
             movimm(S2, 0x3F);
@@ -900,6 +916,11 @@ static void fcw_fast(const Insn *in, Addr a, bool is_store) {
         return;
     }
 
+    if (!is_store && x87_nonres_fast()) {
+        // Refresh x87_fast guards as well as FCW before entering a Turbo region.
+        call_monitor(in);
+        return;
+    }
     ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
     movimm(S5, 0xC);
     logic_reg(1, 0, 0, S1, S1, S5);
@@ -909,6 +930,7 @@ static void fcw_fast(const Insn *in, Addr a, bool is_store) {
         ldst(0, 2, S0, a);
     } else {
         ldst(1, 2, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fsw)});
+        add_tbz(&sl, 1, S1, 7); // monitor recomputes both ES and B when re-masking
         logic_reg(0, 0, 1, S1, S1, S0);
         movimm(S2, 0x3F);
         logic_reg(0, 0, 0, S1, S1, S2);
@@ -950,6 +972,9 @@ static void load_fast_fp(const Insn *in, bool is32) {
         fmov_x_d(S0, V_S0);
     }
     emit_push_cached_x64(S0, &sl);
+    if (tr_x87_resident)
+        emit_ad_from_in(in);
+    emit_mem_env_always(in, S1);
     u32 *done = tr_cc;
     b_rel(0);
 
@@ -1023,7 +1048,7 @@ static void store_fast_fp(const Insn *in, Addr a, bool is32, bool pop) {
 }
 
 // Update x87 FSW C3/C2/C0 from ARM64 FCMP d0, d1, optionally skipping dead x86 NZCV save/restore.
-static void emit_fcom_body_regs(int p0, int d0, int d1, bool pop, bool preserve_nzcv) {
+static void emit_fcom_body_regs(int p0, int d0, int d1, bool pop, bool preserve_nzcv, bool ordered) {
     int sr = sw_reg();
     if (preserve_nzcv)
         mrs_nzcv(S4);
@@ -1035,6 +1060,12 @@ static void emit_fcom_body_regs(int p0, int d0, int d1, bool pop, bool preserve_
     csel(0, S2, S1, S2, 0);        // eq -> C3 (0x40)
     movimm(S1, 0x45u);
     csel(0, S2, S1, S2, 6);        // vs -> C3|C2|C0 (0x45)
+    if (ordered) {
+        // FCOM and FTST raise sticky invalid for either kind of NaN.
+        // FUCOM accepts a quiet NaN without raising invalid.
+        cset(S1, 6); // VS = unordered
+        logic_sh(0, 1, 0, sr, sr, S1, 0, 16);
+    }
     if (preserve_nzcv)
         msr_nzcv(S4);
     movimm(S1, 0x47000000u);
@@ -1046,8 +1077,8 @@ static void emit_fcom_body_regs(int p0, int d0, int d1, bool pop, bool preserve_
         emit_commit_sw();
 }
 
-static inline void emit_fcom_body(int p0, bool pop) {
-    emit_fcom_body_regs(p0, V_S0, V_S1, pop, true);
+static inline void emit_fcom_body(int p0, bool pop, bool ordered) {
+    emit_fcom_body_regs(p0, V_S0, V_S1, pop, true, ordered);
 }
 
 // A popped x87 slot is still visible to MMX and FXSAVE. Write the
@@ -1152,21 +1183,27 @@ static void guard_normal_or_zero(SlowList *sl, int bits) {
 // kind_mode: 0=m64, 1=m32, 2=int32, 3=int16
 static void arith_mem_fast(const Insn *in, int reg, int kind_mode) {
     SlowList sl = {.n = 0};
-    bool allow_inexact = x87_allow_inexact_pc53();
-    bool exact64 = !tr_x87_resident && !allow_inexact && kind_mode == 0 && reg != 2 && reg != 3;
+    // Even under PC=64, exact binary64 operations have no intermediate
+    // rounding. Check the operands, result and FPSR before committing.
+    bool exact64 = kind_mode == 0 && reg != 2 && reg != 3;
+    bool allow_inexact = !exact64 && x87_allow_inexact_pc53();
     bool finite_basic = exact64 && reg < 6;
     // Keep the already loaded operand unchanged even on guard failure.
     // A second read can observe different data or trigger MMIO twice.
     if (!tr_x87_resident)
         fmov_d_x(V_MEM, S0);
     emit_x87_guard_precision(&sl, exact64);
-    if (exact64)
+    if (!tr_x87_resident && exact64)
         guard_normal_or_zero(&sl, S0);
     if (tr_x87_resident) {
         int acc = kind_mode == 0 ? 8 : kind_mode == 3 ? 2 : 4;
         Addr fa = addr_prepare(in, acc);
         if (kind_mode == 0) {
             x87_vldst(3, true, V_S1, fa);
+            if (exact64) {
+                fmov_x_d(S4, V_S1);
+                guard_normal_or_zero(&sl, S4);
+            }
         } else if (kind_mode == 1) {
             x87_vldst(2, true, V_S1, fa);
             mrs_fpsr(S1);
@@ -1199,7 +1236,7 @@ static void arith_mem_fast(const Insn *in, int reg, int kind_mode) {
         guard_normal_or_zero(&sl, S4);
     }
     if (reg == 2 || reg == 3) {
-        emit_fcom_body(S0, reg == 3);
+        emit_fcom_body(S0, reg == 3, true);
     } else if (allow_inexact) {
         // Under guarded PC=53/RNE/masked FCW and RNE/no-FTZ MXCSR, ARM64 FP64
         // arithmetic matches x87 PC=53 directly without serializing MSR FPSR(0) flushes.
@@ -1214,7 +1251,6 @@ static void arith_mem_fast(const Insn *in, int reg, int kind_mode) {
         }
         emit_fpsr_restore_if_changed(S1, S2);
         emit_store_cached_d(V_S0, S0);
-        nonres_mem_env(in, S1);
     } else {
         begin_x87_scalar_arith(finite_basic);
         switch (reg) {
@@ -1234,8 +1270,10 @@ static void arith_mem_fast(const Insn *in, int reg, int kind_mode) {
         }
         commit_arith_status(false, S2);
         emit_store_cached_d(V_S0, S0);
-        nonres_mem_env(in, S1);
     }
+    if (tr_x87_resident)
+        emit_ad_from_in(in);
+    emit_mem_env_always(in, S1);
     u32 *done = tr_cc;
     b_rel(0);
 
@@ -1282,6 +1320,38 @@ static void fild_int32_fast(const Insn *in, bool is16) {
         tr_ad_page = ~0ULL;
 }
 
+// S3 holds the pending status until the store succeeds. In resident
+// mode its low bits hold the stack slot rather than the packed status.
+static void stage_fist_round_flags(bool wide) {
+    // The integer rounded from a binary64 is itself exactly
+    // representable. Compare absolute IEEE encodings without
+    // touching NZCV. A negative difference means rounding up
+    // in magnitude. Stage PE and C1 in S3 until the store succeeds.
+    if (wide)
+        scvtf_d_x(V_S1, S4);
+    else
+        scvtf_d_w(V_S1, S4);
+    fmov_x_d(S1, V_S0);
+    fmov_x_d(S2, V_S1);
+    ubfx(1, S1, S1, 0, 63);
+    ubfx(1, S2, S2, 0, 63);
+    add_reg(1, 1, 0, S1, S1, S2, 0);
+    u32 *exact_int = tr_cc;
+    cbz(0, 1, S1, 0);
+    emit_logic_imm32(1, S3, S3, 1u << 21);
+    patch_cbz_here(exact_int);
+    lsr_imm(1, S1, S1, 63);
+    bfi(0, S3, S1, 25, 1);
+}
+
+static void commit_resident_fist_flags(void) {
+    ubfx(0, S1, S3, 25, 1);
+    bfi(0, 8, S1, 25, 1);
+    emit_logic_imm32(0, S1, S3, 1u << 21);
+    logic_reg(0, 1, 0, 8, 8, S1);
+    ubfx(0, S3, S3, 0, 3);
+}
+
 // Fast EL0 FIST/FISTP/FISTTP m16 (DF /1,/2,/3) and m32 (DB /1,/2,/3) honoring all 4 FCW.RC modes (or chop for FISTTP)!
 static void fist_int_fast(const Insn *in, Addr a, bool is16, bool pop, bool chop) {
     SlowList sl = {.n = 0};
@@ -1293,23 +1363,31 @@ static void fist_int_fast(const Insn *in, Addr a, bool is16, bool pop, bool chop
     movimm(S2, is16 ? 1037 : 1053); // |x| < 2^14 or 2^30
     add_reg(0, 1, 0, S2, S1, S2, 0);
     add_tbz(&sl, 0, S2, 31);
+    if (tr_x87_resident)
+        mov_reg(0, S3, S0);
     if (chop) {
-        emit_f64_trunc_int(false); // X_S4 = truncated int (0 FP insns, 0 FPSR touch)
+        emit_f64_trunc_int(true);
+        bfi(0, S3, XZR, 25, 1);
     } else {
-        emit_fcw_round_dispatch(0); // W_S4 = rounded int32
+        emit_fcw_round_dispatch(0);
+        stage_fist_round_flags(false);
     }
     if (tr_x87_resident) {
-        mov_reg(0, S3, S0); // preserve p0 across addr_prepare
-        mov_reg(0, S0, S4); // S0 is safe across addr_prepare/ldst
+        mov_reg(0, S0, S4);
         Addr fa = addr_prepare(in, is16 ? 2 : 4);
         ldst(0, is16 ? 2 : 4, S0, fa);
+        commit_resident_fist_flags();
         if (pop)
             emit_pop_st0(S3);
+        emit_ad_from_in(in);
     } else {
         ldst(0, is16 ? 2 : 4, S4, a);
         if (pop)
             emit_pop_st0(S0);
+        else
+            emit_commit_sw();
     }
+    emit_mem_env_always(in, S1);
     u32 *done = tr_cc;
     b_rel(0);
 
@@ -1330,7 +1408,7 @@ static void fist_int_fast(const Insn *in, Addr a, bool is16, bool pop, bool chop
 // EL0 FILD m64 (DF /5):
 // - accurate: exact integer-only 80-bit (mm, fp_exp)
 // - balanced: lossless SCVTF into fp_d[]/d8..d15 for [-2^53, 2^53 - 1], exact 80-bit inline outside
-// - fast:     direct SCVTF into fp_d[]/d8..d15 (preserving host FPSR)
+// - fast:     use the same guarded conversion to preserve 64-bit integer round-trips
 static void fild_m64_fast(const Insn *in) {
     SlowList sl = {.n = 0};
     int sr = sw_reg();
@@ -1360,13 +1438,7 @@ static void fild_m64_fast(const Insn *in) {
         logic_reg(1, 2, 0, S4, S4, S0);
         u32 *wide_80 = tr_cc;
         cbz(1, 1, S4, 0);
-        if (mode == 2) {
-            mrs_fpsr(S4);
-            scvtf_d_x(V_S0, S0);
-            emit_fpsr_restore_if_changed(S4, S5);
-        } else {
-            scvtf_d_x(V_S0, S0);
-        }
+        scvtf_d_x(V_S0, S0); // The range guard guarantees exact conversion in every mode.
         fmov_x_d(S5, V_S0);
         if (tr_x87_resident) {
             mov_reg(1, AD, S2);          // preserve new_top (res_dyn_xfer clobbers S2)
@@ -1498,37 +1570,13 @@ static void fistp_m64_fast(const Insn *in, Addr a, bool chop) {
             guard_normal_or_zero(&sl, S4);
         fmov_d_x(V_S0, S4);
         emit_fcw_round_dispatch(1); // X_S4 = rounded int64
-        // The integer rounded from a binary64 is itself exactly
-        // representable. Compare absolute IEEE encodings without
-        // touching NZCV. A negative difference means rounding up
-        // in magnitude. Stage PE and C1 in S3 until the store succeeds.
-        E(0x9E620000u | (u32)S4 << 5 | V_S1); // scvtf dV_S1, xS4
-        fmov_x_d(S1, V_S0);
-        fmov_x_d(S2, V_S1);
-        ubfx(1, S1, S1, 0, 63);
-        ubfx(1, S2, S2, 0, 63);
-        add_reg(1, 1, 0, S1, S1, S2, 0);
-        u32 *exact_int = tr_cc;
-        cbz(0, 1, S1, 0);
-        emit_logic_imm32(1, S3, S3, 1u << 21);
-        patch_cbz_here(exact_int);
-        lsr_imm(1, S1, S1, 63);
-        bfi(0, S3, S1, 25, 1);
+        stage_fist_round_flags(true);
     }
     if (tr_x87_resident) {
         mov_reg(1, S0, S4); // S0 is safe across addr_prepare/ldst
         Addr fa = addr_prepare(in, 8);
         ldst(0, 8, S0, fa);
-        bfi(0, 8, XZR, 25, 1); // clear C1 before optional PE/C1 commit
-        u32 *skip_pe = tr_cc;
-        tbz(0, S3, 21, 0);
-        emit_logic_imm32(1, 8, 8, 1u << 21);
-        if (!chop) {
-            ubfx(0, S1, S3, 25, 1);
-            bfi(0, 8, S1, 25, 1);
-        }
-        *skip_pe |= ((u32)(tr_cc - skip_pe) & 0x3fffu) << 5;
-        ubfx(0, S3, S3, 0, 3);
+        commit_resident_fist_flags();
         emit_pop_st0(S3);
         emit_ad_from_in(in);
         emit_mem_env_always(in, S1);
@@ -1700,7 +1748,7 @@ static bool try_fast_reg(const Insn *in) {
         emit_st_phys_nonempty(S0, 0, &sl);
         emit_load_cached_d(S0, V_S0, &sl);
         fmov_d_x(V_S1, XZR);
-        emit_fcom_body(S0, false);
+        emit_fcom_body(S0, false, true);
         u32 *done = tr_cc;
         b_rel(0);
         patch_slow(&sl);
@@ -2207,7 +2255,7 @@ static bool try_fast_reg(const Insn *in) {
         emit_st_phys_nonempty(AD, 1, &sl);
         emit_load_cached_d(S0, V_S0, &sl);
         emit_load_cached_d(AD, V_S1, &sl);
-        emit_fcom_body(S0, true);
+        emit_fcom_body(S0, true, esc == 6);
         emit_pop_st0(AD);
         u32 *done = tr_cc;
         b_rel(0);
@@ -2256,7 +2304,7 @@ static bool try_fast_reg(const Insn *in) {
         emit_st_phys_nonempty(AD, rm, &sl);
         emit_load_cached_d(S0, V_S0, &sl);
         emit_load_cached_d(AD, V_S1, &sl);
-        emit_fcom_body(S0, (reg & 1) != 0);
+        emit_fcom_body(S0, (reg & 1) != 0, esc == 0);
         u32 *done = tr_cc;
         b_rel(0);
         patch_slow(&sl);
@@ -2792,6 +2840,10 @@ void emit_x87(const Insn *in) {
         return;
     }
     if (in->rm_reg) {
+        if (tr_x87_resident && tr_x87_mode == X87_MODE_FAST && in->sub != 6) {
+            emit_x87_res(in);
+            return;
+        }
         if ((tr_x87_resident || x87_nonres_fast()) && try_fast_reg(in))
             return;
         call_monitor(in);
@@ -2811,10 +2863,18 @@ void emit_x87(const Insn *in) {
         call_monitor(in);
         *no_pending |= ((u32)(tr_cc - no_pending) & 0x3fffu) << 5;
     }
+    // Wide integer loads/stores and m64 arithmetic use the lossless
+    // handlers below to retain exact integers and C1/PE on either path.
+    bool wide_int = (in->sub == 7 && (reg == 5 || reg == 7)) || (in->sub == 5 && reg == 1);
+    if (tr_x87_resident && tr_x87_mode == X87_MODE_FAST && !wide_int && in->sub != 4 &&
+        !((in->sub == 1 || in->sub == 5) && reg == 0)) {
+        emit_x87_res(in);
+        return;
+    }
     // Resident 32-bit fast paths skip upfront V_MEM/addr_reg so addr_prepare([ebp/esp+disp], SXTW, tr_ad_page) applies directly;
     // slow tails still emit V_MEM first for exact #NM > #PF ordering.
     if (tr_x87_resident) {
-        Addr dummy_ad = {.base = AD}, dummy_hi = {.base = AD, .imm = 8};
+        Addr dummy_ad = {.base = AD};
         if ((in->sub == 1 || in->sub == 5) && reg == 0) {
             load_fast_fp(in, in->sub == 1);
             return;
@@ -2824,7 +2884,7 @@ void emit_x87(const Insn *in) {
             return;
         }
         if (in->sub == 3 && reg == 7) {
-            store_m80_fast(in, dummy_ad, dummy_hi);
+            store_m80_fast(in);
             return;
         }
         if (in->sub == 1 && (reg == 5 || reg == 7)) {
@@ -2922,7 +2982,7 @@ void emit_x87(const Insn *in) {
         return;
     }
     if ((tr_x87_resident || x87_nonres_fast()) && in->sub == 3 && reg == 7) { // fstp m80
-        store_m80_fast(in, a, hi);
+        store_m80_fast(in);
         return;
     }
     if (in->sub == 1 && (reg == 5 || reg == 7)) { // fldcw / fnstcw
@@ -2992,8 +3052,7 @@ void emit_x87(const Insn *in) {
             ldst(0, 8, S0, a);
             break;
         case STORE80:
-            ldst(0, 2, S1, hi);
-            ldst(0, 8, S0, a);
+            emit_x87_store80_at_ad(S0, S1, S2);
             break;
         default:
             break;
@@ -3481,31 +3540,84 @@ void emit_x87_fstp_cvttsd2si(const Insn *in, int dst_gpr) {
         tr_ad_page = ~0ULL;
 }
 
-// #5: Inline fast path for same-page MSVC _ftol2_sse callee (061be1a3 fixes: cross-page flag_va guard & FRINT32Z=0x1E684000u).
+// Inline the 28-byte 32-bit MSVC _ftol2_sse fast branch. A negative
+// spec_top means the dynamic path already has the physical ST0 in S0 and
+// the cached double in V_S0. Both paths enter with x87 state committed.
+// The stack stores are guest-visible even though the frame is short-lived.
+void emit_x87_ftol2_body(const Insn *in, u32 flag_va, int spec_top,
+                        X87PcMapFn pcm_cb, void *pcm_ctx, u32 **cold_stack, u32 **cold_flag) {
+    // Leave wrapping or split-page stack frames to the regular CALL.
+    ubfx(0, S1, 4, 0, 12);
+    add_imm(0, 1, 0, S1, S1, 24);
+    *cold_stack = tr_cc;
+    tbz(1, S1, 31, 0);
+
+    // CALL pushes the return address before the callee can fault on its
+    // feature flag. A fault on STR itself must still have the caller's ESP.
+    tr_emit_movimm_gva(S1, in->next, true);
+    E(0xB8000C00u | ((u32)-4 & 0x1ff) << 12 | 4 << 5 | S1);
+    if (pcm_cb) pcm_cb(pcm_ctx, in->target);
+    tr_emit_movimm_gva(S1, flag_va, true);
+    ldst(1, 4, S2, (Addr){.base = S1});
+    cbz(1, 0, S2, 3);
+    add_imm(0, 0, 0, 4, 4, 4); // undo the push before the normal CALL
+    *cold_flag = tr_cc;
+    b_rel(0);
+
+    // CMP [flag],0; PUSH EBP; MOV EBP,ESP. Preserve CMP flags on a fault
+    // during the push. The helper subsequently leaves AND ESP,-8 flags.
+    add_imm(0, 1, 1, XZR, S2, 0);
+    mov_reg(0, R_PF, S2);
+    mov_reg(0, R_AF, S2);
+    if (pcm_cb) pcm_cb(pcm_ctx, in->target + 9);
+    E(0xB8000C00u | ((u32)-4 & 0x1ff) << 12 | 4 << 5 | 5);
+    mov_reg(0, 5, 4);
+    add_imm(0, 1, 0, 4, 4, 8);
+    movimm(S1, 0xfffffff8u);
+    logic_reg(0, 3, 0, 4, 4, S1);
+    cfinv(); // x86 CF=0 maps to AArch64 C=1
+    mov_reg(0, R_PF, 4);
+    mov_reg(0, R_AF, 4);
+
+    if (pcm_cb) pcm_cb(pcm_ctx, in->target + 18);
+    x87_vldst(3, false, spec_top < 0 ? V_S0 : 8 + spec_top, (Addr){.base = 4});
+    if (spec_top >= 0) movimm(S0, (u32)spec_top);
+    emit_pop_st0(S0);
+    if (pcm_cb) pcm_cb(pcm_ctx, in->target + 21);
+    x87_vldst(3, true, V_S0, (Addr){.base = 4});
+    frint32z_d(V_S0, V_S0);
+    fcvtzs_w_d(0, V_S0);
+    if (pcm_cb) pcm_cb(pcm_ctx, in->target + 26);
+    mov_reg(0, 4, 5);
+    ldst(1, 4, 5, (Addr){.base = 4});
+    add_imm(0, 0, 0, 4, 4, 8); // POP EBP + RET
+}
+
 void emit_x87_ftol2_sse_call(const Insn *in, int idx, u32 flag_va,
                              X87PcMapFn pcm_cb, void *pcm_ctx,
                              X87CallFn call_cb, void *call_ctx) {
+    if (!pcm_cb) {
+        if (call_cb) call_cb(call_ctx, in, idx);
+        return;
+    }
     SlowList sl = {.n = 0};
-    if (pcm_cb)
-        pcm_cb(pcm_ctx, in->rip);
+    pcm_cb(pcm_ctx, in->rip);
     emit_x87_guard_masked(&sl);
-    movimm(S0, flag_va);
-    ldst(1, 4, S0, (Addr){.base = S0});
-    add_cbz(&sl, 0, 0, S0); // SSE2 flag == 0 -> slow _ftol2 fallback
     emit_st_phys_nonempty(S0, 0, &sl);
     emit_load_cached_d(S0, V_S0, &sl);
-    frint32z_d(V_S0, V_S0); // 0x1E684000u
-    fcvtzs_w_d(0, V_S0);    // EAX
-    emit_pop_st0(S0);
+    u32 *cold_stack, *cold_flag;
+    emit_x87_ftol2_body(in, flag_va, -1, pcm_cb, pcm_ctx, &cold_stack, &cold_flag);
     u32 *done = tr_cc;
     b_rel(0);
 
     patch_slow(&sl);
+    *cold_stack |= ((u32)(tr_cc - cold_stack) & 0x3fffu) << 5;
+    patch_b(cold_flag);
+    pcm_cb(pcm_ctx, in->rip);
     if (call_cb)
         call_cb(call_ctx, in, idx);
     patch_b(done);
-    if (tr_x87_resident)
-        tr_ad_page = ~0ULL;
+    tr_ad_cache_forget();
 }
 
 // #11: Zero-conversion FLD m80 + FSTP m80 copy fusion (exact 80-bit transfer, #NM > #PF precise).
@@ -3571,8 +3683,7 @@ bool tr_try_emit_x87_fld_fstp_m80(const Insn *in_fld, const Insn *in_fstp,
     int w = addr_reg(in_fstp);
     if (w != AD)
         mov_reg(1, AD, w);
-    ldst(0, 8, S0, (Addr){.base = AD});
-    ldst(0, 2, S1, (Addr){.base = AD, .imm = 8});
+    emit_x87_store80_at_ad(S0, S1, S2);
     ubfx(0, S0, sr, 0, 3); // pushed new_top
     bfi(0, sr, XZR, 25, 1); // clear C1
     emit_pop_st0(S0);
@@ -4193,7 +4304,7 @@ static Addr x87_fold_addr(const Insn *in, int acc, X87FoldState *xf) {
                 u32 base = target & mask;
                 u32 off = target - base;
                 if (aligned || off < 256u) {
-                    movimm(S3, base);
+                    tr_emit_movimm_gva(S3, base, true);
                     xf->s3_pg_valid = true;
                     xf->s3_pg = base;
                     cur_off = off;
@@ -4389,13 +4500,13 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
             int d0 = xf_d(xf, 0);
             fmov_d_x(V_S1, XZR);
             xf->s2_valid = false;
-            emit_fcom_body_regs(xf->cur_top, d0, V_S1, false, preserve_nzcv);
+            emit_fcom_body_regs(xf->cur_top, d0, V_S1, false, preserve_nzcv, true);
             return;
         }
         if ((esc == 6 && m == 0xD9) || (esc == 2 && m == 0xE9)) { // FCOMPP / FUCOMPP
             int d0 = xf_d(xf, 0), d1 = xf_d(xf, 1);
             xf->s2_valid = false;
-            emit_fcom_body_regs(xf->cur_top, d0, d1, false, preserve_nzcv);
+            emit_fcom_body_regs(xf->cur_top, d0, d1, false, preserve_nzcv, esc == 6);
             u8 p0 = xf->cur_top, p1 = (u8)((p0 + 1) & 7);
             xf->cur_tags &= (u8)~((1u << p0) | (1u << p1));
             xf->cur_tag_known |= (u8)((1u << p0) | (1u << p1));
@@ -4432,7 +4543,7 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
         if ((esc == 0 && (reg == 2 || reg == 3)) || (esc == 5 && (reg == 4 || reg == 5))) { // FCOM*
             int d0 = xf_d(xf, 0), di = xf_d(xf, rm);
             xf->s2_valid = false;
-            emit_fcom_body_regs(xf->cur_top, d0, di, false, preserve_nzcv);
+            emit_fcom_body_regs(xf->cur_top, d0, di, false, preserve_nzcv, esc == 0);
             if (reg & 1) {
                 u8 p0 = xf->cur_top;
                 xf->cur_tags &= (u8)~(1u << p0);
@@ -4587,7 +4698,7 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
         int d0 = xf_d(xf, 0);
         if (reg == 2 || reg == 3) {
             xf->s2_valid = false;
-            emit_fcom_body_regs(xf->cur_top, d0, V_S1, false, preserve_nzcv);
+            emit_fcom_body_regs(xf->cur_top, d0, V_S1, false, preserve_nzcv, true);
             if (reg == 3) {
                 u8 p0 = xf->cur_top;
                 xf->cur_tags &= (u8)~(1u << p0);
@@ -4922,7 +5033,7 @@ static void emit_x87_fold_fast_span(const Insn *list, int idx, int end, const u8
         bool cls_write = false;
         u8 cls_width = 0;
         bool has_cls = x87_memop_classify(&list[k], &cls_write, &cls_width);
-        bool skip_trap_sync = has_cls && x87_safe_mem_hit(&list[k], cls_write, cls_width, sm, sm_n, pgs, pg_n, pgs_rw, pg_rw_n);
+        bool skip_trap_sync = tr_x87_mode == X87_MODE_FAST && has_cls && x87_safe_mem_hit(&list[k], cls_write, cls_width, sm, sm_n, pgs, pg_n, pgs_rw, pg_rw_n);
         bool is_fnstsw_mem = list[k].op == OP_X87 && !list[k].rm_reg && list[k].sub == 5 && ((list[k].opc >> 3) & 7) == 7;
         // Resident FIST* range bailouts call the monitor and must observe synced ST(0)/w8/w9 even on repeated destinations;
         // FNSTSW m16 reads w8 directly for TOP/FSW and must observe synced w8.
@@ -5837,7 +5948,7 @@ static int emit_x87_try_fold_nonres(const Insn *list, int idx, int count, const 
         bool cls_write = false;
         u8 cls_width = 0;
         bool has_cls = x87_memop_classify(&list[k], &cls_write, &cls_width);
-        bool skip_trap_sync = has_cls && x87_safe_mem_hit(&list[k], cls_write, cls_width, sm, sm_n, pgs, pg_n, pgs_rw, pg_rw_n);
+        bool skip_trap_sync = tr_x87_mode == X87_MODE_FAST && has_cls && x87_safe_mem_hit(&list[k], cls_write, cls_width, sm, sm_n, pgs, pg_n, pgs_rw, pg_rw_n);
         // Resident FIST* range bailouts call the monitor and must observe synced ST(0)/w8/w9 even on repeated destinations.
         if (list[k].op == OP_X87 && nonres_is_fist_mem(&list[k]))
             skip_trap_sync = false;
@@ -5920,7 +6031,7 @@ int emit_x87_try_fold_ex(const Insn *list, int idx, int count, const bool *is_ta
         memset(cold_bail, 0, sizeof(*cold_bail));
     if (tr_single_step || tr_is_fp_trap() || idx >= count || list[idx].op != OP_X87)
         return 0;
-    pthread_once(&x87_fold_mask_once, init_x87_fold_mask);
+    (void)x87_fold_mask();
     if (!tr_x87_resident) {
         if (!cold_bail && x87_nonres_fast())
             return emit_x87_try_fold_nonres(list, idx, count, is_target, live_after, zext8, zext16, pcm_cb, pcm_ctx, max_lookahead);
@@ -5997,9 +6108,1587 @@ int emit_x87_try_fold_ex(const Insn *list, int idx, int count, const bool *is_ta
     return plan.end - idx;
 }
 
+// Forward branches: point one at the current position, whatever its form (b, b.cond/cbz, tbz).
+static void x87_land(u32 *at) {
+    u32 words = (u32)(tr_cc - at), op = *at;
+    if ((op & 0x7C000000u) == 0x14000000u) *at |= words & 0x3FFFFFFu;
+    else if ((op & 0x7E000000u) == 0x36000000u) *at |= (words & 0x3FFFu) << 5;
+    else *at |= (words & 0x7FFFFu) << 5;
+}
+static inline void v_ldst_d(bool load, int vt, int rn, u32 imm) {
+    E((load ? 0xFD400000u : 0xFD000000u) | ((imm >> 3) << 10) | (u32)rn << 5 | (u32)vt);
+}
+
+static inline void v_fcvt_s_to_d(int vd, int sn) { E(0x1E22C000u | (u32)sn << 5 | (u32)vd); }
+static inline void v_fcvt_d_to_s(int sd, int dn) { E(0x1E624000u | (u32)dn << 5 | (u32)sd); }
+static inline void v_scvtf_d_w(int vd, int wn) { E(0x1E620000u | (u32)wn << 5 | (u32)vd); }
+static inline void v_scvtf_d_x(int vd, int xn) { E(0x9E620000u | (u32)xn << 5 | (u32)vd); }
+static inline void v_fmov_d(int vd, int dn) { E(0x1E604000u | (u32)dn << 5 | (u32)vd); }
+static inline void v_fneg_d(int vd, int dn) { E(0x1E614000u | (u32)dn << 5 | (u32)vd); }
+static inline void v_fabs_d(int vd, int dn) { E(0x1E60C000u | (u32)dn << 5 | (u32)vd); }
+static inline void v_fsqrt_d(int vd, int dn) { E(0x1E61C000u | (u32)dn << 5 | (u32)vd); }
+static inline void v_fcmp_d(int dn, int dm) { E(0x1E602000u | (u32)dm << 16 | (u32)dn << 5); }
+
+// ---- Block-level register-cached native-FP x87 Turbo Regions ----
+
+enum {
+    TK_NONE = 0,
+    TK_NOP,
+    TK_INT,
+    TK_FLD_M32,
+    TK_FLD_M64,
+    TK_FILD_M32,
+    TK_FILD_M16,
+    TK_FILD_M64,
+    TK_FLDZ,
+    TK_FLD1,
+    TK_FLDCST,
+    TK_FLD_ST,
+    TK_FXCH,
+    TK_FCHS,
+    TK_FABS,
+    TK_FSQRT,
+    TK_FST_ST,
+    TK_FFREE,
+    TK_ARITH_MEM,
+    TK_ARITH_REG,
+    TK_CMP_MEM,
+    TK_CMP_REG,
+    TK_STORE_MEM,
+    TK_FIST_MEM,
+    TK_FNSTSW_AX,
+    TK_FCOMI,
+    TK_FCMOV,
+    TK_TRANS,
+};
+
+typedef struct {
+    u8 kind;
+    u8 rm;
+    u8 arith_op;
+    u8 int_sz;
+    u8 cst_idx;
+    u8 trans_op;
+    u8 fcmov_cond;
+    bool mem64;
+    bool dst_is_rm;
+    bool pop;
+    u8 pop_count;
+    bool cmp_ftst;
+    bool cmp_ordered;
+    bool fist_chop;
+    bool int_mem_load;
+    bool int_writes_flags;
+} TurboOp;
+
+static bool classify_turbo_int(const Insn *in, u8 live_after, TurboOp *out,
+                               u32 *in_mask_out, u8 *dst_gpr_out, bool *full_write_out) {
+    u32 in_mask = 0;
+    u8 dst_gpr = 0;
+    bool full_write = false;
+    bool mem_load = false;
+    bool writes_flags = false;
+
+    u32 mem_regs = 0;
+    if (!in->rm_reg && !in->riprel) {
+        if (!in->no_base)
+            mem_regs |= 1u << in->base;
+        if (!in->no_index)
+            mem_regs |= 1u << in->index;
+    }
+
+    switch (in->op) {
+        case OP_LEA:
+            in_mask = mem_regs;
+            dst_gpr = in->reg;
+            full_write = (in->sz >= 4);
+            break;
+        case OP_MOV:
+            if (!in->rm_reg && !in->to_reg)
+                return false; // memory store
+            if (in->has_imm) {
+                u8 rd = in->to_reg ? in->reg : in->rm;
+                bool hi = in->to_reg ? in->high_reg : in->high_rm;
+                dst_gpr = (in->sz == 1 && hi) ? (u8)(rd - 4) : rd;
+                full_write = (in->sz >= 4);
+            } else if (in->rm_reg) {
+                u8 src = in->to_reg ? in->rm : in->reg;
+                bool shi = in->to_reg ? in->high_rm : in->high_reg;
+                u8 rd = in->to_reg ? in->reg : in->rm;
+                bool dhi = in->to_reg ? in->high_reg : in->high_rm;
+                in_mask = 1u << ((in->sz == 1 && shi) ? (src - 4) : src);
+                dst_gpr = (in->sz == 1 && dhi) ? (u8)(rd - 4) : rd;
+                full_write = (in->sz >= 4);
+            } else {
+                in_mask = mem_regs;
+                mem_load = true;
+                dst_gpr = (in->sz == 1 && in->high_reg) ? (u8)(in->reg - 4) : in->reg;
+                full_write = (in->sz >= 4);
+            }
+            break;
+        case OP_MOVZX:
+        case OP_MOVSX:
+            dst_gpr = in->reg;
+            full_write = (in->sz >= 4);
+            if (in->rm_reg) {
+                u8 src = (in->srcsz == 1 && in->high_rm) ? (u8)(in->rm - 4) : in->rm;
+                in_mask = 1u << src;
+            } else {
+                in_mask = mem_regs;
+                mem_load = true;
+            }
+            break;
+        case OP_ALU:
+            if (in->lock || in->sz < 4 || (!in->rm_reg && !in->to_reg))
+                return false;
+            if (in->sub != ALU_ADD && in->sub != ALU_SUB && in->sub != ALU_AND &&
+                in->sub != ALU_OR && in->sub != ALU_XOR)
+                return false;
+            dst_gpr = in->to_reg ? in->reg : in->rm;
+            full_write = true;
+            writes_flags = (live_after != 0);
+            if (in->sub == ALU_XOR && in->rm_reg && in->reg == in->rm) {
+                in_mask = 0;
+            } else {
+                in_mask = 1u << dst_gpr;
+                if (!in->rm_reg) {
+                    in_mask |= mem_regs;
+                    mem_load = true;
+                } else if (!in->has_imm) {
+                    u8 src = in->to_reg ? in->rm : in->reg;
+                    in_mask |= 1u << src;
+                }
+            }
+            break;
+        case OP_INCDEC:
+            if (in->lock || !in->rm_reg || in->sz < 4 || live_after != 0)
+                return false;
+            dst_gpr = in->rm;
+            in_mask = 1u << dst_gpr;
+            full_write = true;
+            break;
+        case OP_SHIFT:
+            if (!in->rm_reg || in->sz < 4 || live_after != 0)
+                return false;
+            if (in->sub != SH_SHL && in->sub != SH_SAL && in->sub != SH_SHR && in->sub != SH_SAR)
+                return false;
+            dst_gpr = in->rm;
+            in_mask = 1u << dst_gpr;
+            if (in->by_cl)
+                in_mask |= 1u << 1; // rcx/cl
+            full_write = true;
+            break;
+        default:
+            return false;
+    }
+
+    out->kind = TK_INT;
+    out->int_mem_load = mem_load;
+    out->int_writes_flags = writes_flags;
+    *in_mask_out = in_mask;
+    *dst_gpr_out = dst_gpr;
+    *full_write_out = full_write;
+    return true;
+}
+
+static TurboOp classify_turbo_x87(const Insn *in) {
+    TurboOp t = {0};
+    if (in->op == OP_NOP && in->sub == 0) {
+        t.kind = TK_NOP;
+        return t;
+    }
+    if (in->op != OP_X87)
+        return t;
+    u32 esc = in->sub, m = in->opc, reg = (m >> 3) & 7, rm = m & 7;
+    if (!in->rm_reg) {
+        if (esc == 1 && reg == 0) { t.kind = TK_FLD_M32; return t; }
+        if (esc == 5 && reg == 0) { t.kind = TK_FLD_M64; return t; }
+        if (esc == 3 && reg == 0) { t.kind = TK_FILD_M32; return t; }
+        if (esc == 7 && reg == 0) { t.kind = TK_FILD_M16; return t; }
+        if (esc == 7 && reg == 5) { t.kind = TK_FILD_M64; return t; }
+        if ((esc == 0 || esc == 4 || esc == 2 || esc == 6) && reg != 2 && reg != 3) {
+            t.kind = TK_ARITH_MEM;
+            t.mem64 = (esc == 4);
+            t.int_sz = (esc == 2) ? 4 : (esc == 6) ? 2 : 0;
+            t.arith_op = (u8)reg;
+            return t;
+        }
+        if ((esc == 0 || esc == 4 || esc == 2 || esc == 6) && (reg == 2 || reg == 3)) {
+            t.kind = TK_CMP_MEM;
+            t.mem64 = (esc == 4);
+            t.int_sz = (esc == 2) ? 4 : (esc == 6) ? 2 : 0;
+            t.pop_count = (u8)(reg == 3 ? 1 : 0);
+            t.cmp_ordered = true;
+            return t;
+        }
+        if ((esc == 1 || esc == 5) && (reg == 2 || reg == 3)) {
+            t.kind = TK_STORE_MEM;
+            t.mem64 = (esc == 5);
+            t.pop = (reg == 3);
+            return t;
+        }
+        if ((esc == 3 || esc == 7) && reg >= 1 && reg <= 3) {
+            t.kind = TK_FIST_MEM;
+            t.int_sz = (esc == 3) ? 4 : 2;
+            t.fist_chop = (reg == 1);
+            t.pop = (reg != 2);
+            return t;
+        }
+        if ((esc == 5 && reg == 1) || (esc == 7 && reg == 7)) {
+            t.kind = TK_FIST_MEM;
+            t.int_sz = 8;
+            t.fist_chop = (esc == 5);
+            t.pop = true;
+            return t;
+        }
+        return t;
+    }
+    if (esc == 8) return t; // fwait
+    if (esc == 1 && reg == 0) { t.kind = TK_FLD_ST; t.rm = (u8)rm; return t; }
+    if (esc == 1 && reg == 1) { t.kind = TK_FXCH; t.rm = (u8)rm; return t; }
+    if (esc == 1 && m == 0xE0) { t.kind = TK_FCHS; return t; }
+    if (esc == 1 && m == 0xE1) { t.kind = TK_FABS; return t; }
+    if (esc == 1 && m == 0xE4) { t.kind = TK_CMP_REG; t.cmp_ftst = true; t.cmp_ordered = true; return t; }
+    if (esc == 1 && m == 0xE8) { t.kind = TK_FLD1; return t; }
+    if (esc == 1 && m == 0xEE) { t.kind = TK_FLDZ; return t; }
+    if (tr_x87_mode >= X87_MODE_FAST && esc == 1 && m >= 0xE9 && m <= 0xED) {
+        t.kind = TK_FLDCST;
+        t.cst_idx = (u8)(m - 0xE9);
+        return t;
+    }
+    if (tr_x87_mode >= X87_MODE_BALANCED && (tr_x87_stubs_mask & 0x400000u) && esc == 1) {
+        int top = -1;
+        switch (m) {
+            case 0xFE: top = 0; break; // fsin
+            case 0xFF: top = 1; break; // fcos
+            case 0xFB: top = 2; break; // fsincos
+            case 0xF2: top = 3; break; // fptan
+            case 0xF3: top = 4; break; // fpatan
+            case 0xF0: top = 5; break; // f2xm1
+            case 0xF1: top = 6; break; // fyl2x
+            case 0xF9: top = 7; break; // fyl2xp1
+            case 0xFD: top = 8; break; // fscale
+            default: break;
+        }
+        if (top >= 0) {
+            t.kind = TK_TRANS;
+            t.trans_op = (u8)top;
+            return t;
+        }
+    }
+    if (esc == 1 && m == 0xFA) { t.kind = TK_FSQRT; return t; }
+    if (esc == 5 && reg == 0) { t.kind = TK_FFREE; t.rm = (u8)rm; return t; }
+    if (esc == 5 && (reg == 2 || reg == 3)) {
+        t.kind = TK_FST_ST;
+        t.rm = (u8)rm;
+        t.pop = (reg == 3);
+        return t;
+    }
+    if (esc == 0 && (reg == 2 || reg == 3)) {
+        t.kind = TK_CMP_REG;
+        t.rm = (u8)rm;
+        t.pop_count = (u8)(reg == 3 ? 1 : 0);
+        t.cmp_ordered = true;
+        return t;
+    }
+    if (esc == 5 && (reg == 4 || reg == 5)) {
+        t.kind = TK_CMP_REG;
+        t.rm = (u8)rm;
+        t.pop_count = (u8)(reg == 5 ? 1 : 0);
+        return t;
+    }
+    if (esc == 6 && m == 0xD9) {
+        t.kind = TK_CMP_REG;
+        t.rm = 1;
+        t.pop_count = 2;
+        t.cmp_ordered = true;
+        return t;
+    }
+    if (esc == 2 && m == 0xE9) {
+        t.kind = TK_CMP_REG;
+        t.rm = 1;
+        t.pop_count = 2;
+        return t;
+    }
+    if ((esc == 0 || esc == 4 || esc == 6) && reg != 2 && reg != 3) {
+        bool dst_is_rm = (esc == 4 || esc == 6);
+        t.kind = TK_ARITH_REG;
+        t.rm = (u8)rm;
+        t.dst_is_rm = dst_is_rm;
+        t.pop = (esc == 6);
+        t.arith_op = (u8)(dst_is_rm ? (reg >= 4 ? (reg ^ 1) : reg) : reg);
+        return t;
+    }
+    if (esc == 7 && m == 0xE0) {
+        t.kind = TK_FNSTSW_AX;
+        return t;
+    }
+    if ((esc == 3 || esc == 7) && (reg == 5 || reg == 6)) {
+        t.kind = TK_FCOMI;
+        t.rm = (u8)rm;
+        t.pop = (esc == 7);
+        return t;
+    }
+    if ((esc == 2 || esc == 3) && reg <= 3) {
+        static const u8 fcmov_map[2][4] = {
+            {3, 0, 9, 0x10}, // DA: B(LO), E(EQ), BE(LS), U(PF==1)
+            {2, 1, 8, 0x11}, // DB: NB(HS), NE(NE), NBE(HI), NU(PF==0)
+        };
+        t.kind = TK_FCMOV;
+        t.rm = (u8)rm;
+        t.fcmov_cond = fcmov_map[esc == 3][reg];
+        return t;
+    }
+    return t;
+}
+
+static bool turbo_is_terminal(u8 kind) {
+    return kind == TK_FNSTSW_AX || kind == TK_FIST_MEM;
+}
+
+static bool turbo_touches_mem(u8 kind) {
+    return kind == TK_FLD_M32 || kind == TK_FLD_M64 || kind == TK_FILD_M32 || kind == TK_FILD_M16 ||
+           kind == TK_FILD_M64 || kind == TK_ARITH_MEM || kind == TK_CMP_MEM || kind == TK_STORE_MEM ||
+           kind == TK_FIST_MEM;
+}
+
+static void emit_slot_d_addr(int reg_phys, int k) {
+    if (k == 0) {
+        add_reg(1, 0, 0, reg_phys, CTX, S2, 3);
+    } else {
+        add_imm(0, 0, 0, S0, S2, (u32)k);
+        ubfx(0, S0, S0, 0, 3);
+        add_reg(1, 0, 0, reg_phys, CTX, S0, 3);
+    }
+}
+
+static void emit_turbo_fcom_flags(int da, int db, bool cmp_ordered) {
+    // Branchlessly set C3 (bit 30), C2 (bit 26), C1=0 (bit 25), C0 (bit 24) in w23 without touching NZCV or S5.
+    // Use only V_S0 (d24) as scratch so db (which may be V_S1 = d25 for TK_CMP_MEM/ftst) is preserved across all 3 compares.
+    E(0x5E60E400u | (u32)db << 16 | (u32)da << 5 | (u32)V_S0); // fcmeq d24, da, db
+    E(0x9E660000u | (u32)V_S0 << 5 | (u32)S0);                 // fmov x16, d24 (eq)
+    E(0x7EE0E400u | (u32)da << 16 | (u32)db << 5 | (u32)V_S0); // fcmgt d24, db, da (a < b)
+    E(0x9E660000u | (u32)V_S0 << 5 | (u32)S1);                 // fmov x17, d24 (lt)
+    E(0x7EE0E400u | (u32)db << 16 | (u32)da << 5 | (u32)V_S0); // fcmgt d24, da, db (a > b)
+    E(0x9E660000u | (u32)V_S0 << 5 | (u32)S4);                 // fmov x24, d24 (gt)
+    logic_reg(0, 1, 0, S1, S1, S4);                            // w17 = lt | gt
+    logic_reg(0, 1, 0, S0, S0, S4);                            // w16 = eq | gt
+    logic_reg(0, 1, 0, S4, S1, S0);                            // w24 = eq | lt | gt
+    logic_reg(0, 1, 1, S1, XZR, S1);                           // C3 = !(lt | gt) = eq | unord
+    logic_reg(0, 1, 1, S0, XZR, S0);                           // C0 = !(eq | gt) = lt | unord
+    logic_reg(0, 1, 1, S4, XZR, S4);                           // C2 = !(eq | lt | gt) = unord
+    bfi(0, S3, S1, 30, 1);
+    bfi(0, S3, S4, 26, 1);
+    bfi(0, S3, XZR, 25, 1);
+    bfi(0, S3, S0, 24, 1);
+    if (cmp_ordered) {
+        ubfx(0, S1, S4, 0, 1);
+        logic_sh(0, 1, 0, S3, S3, S1, 0, 16); // sticky FSW.IE on unordered (NaN)
+    }
+}
+
+// Turbo x87 allocates up to 6 live stack slots dynamically across ARM64 d26..d31 (never touching d16..d23,
+// which hold resident ymm0..7 upper halves, or d24/d25 = V_S0/V_S1 scratch).
+#define TURBO_V_BASE 26
+#define TURBO_MAX_LIVE 6
+
+static inline u8 turbo_alloc_reg(u32 *free_regs) {
+    int bit = __builtin_ctz(*free_regs);
+    *free_regs &= ~(1u << bit);
+    return (u8)(TURBO_V_BASE + bit);
+}
+
+static inline void turbo_free_slot(u8 reg_of[8], u32 *free_regs, int s) {
+    if (reg_of[s] != 0xFF) {
+        *free_regs |= 1u << (reg_of[s] - TURBO_V_BASE);
+        reg_of[s] = 0xFF;
+    }
+}
+
+int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx, int count) {
+    tr_ad_cache_forget();
+    if (!tr_can_add_pending())
+        return 0;
+
+    bool fast_mode = (tr_x87_mode == X87_MODE_FAST);
+    int limit = fast_mode ? 96 : 48;
+    int max_end = start_idx + limit;
+    if (max_end > count)
+        max_end = count;
+    int max_int_streak = fast_mode ? 8 : 6;
+    int max_int_total = fast_mode ? 24 : 12;
+
+    int top_off = 0;
+    u32 sim_occ = 0, sim_emp = 0, need_emp = 0, read_entry = 0, written_occ = 0;
+    bool need_store32 = false, need_hybrid_f64 = false, seen_mem_store = false, seen_mem_load = false, seen_flag_write = false;
+    bool seen_irreversible = false;
+    u32 gpr_live_in_read = 0, gpr_killed = 0, gpr_written = 0;
+    int int_streak = 0, int_total = 0, trans_count = 0, fild64_count = 0;
+    int x87_ops = 0;
+    int last_x87_idx = -1;
+
+    int last_cmp_idx = -1;
+    int fused_cmp_idx = -1, fused_jcc_idx = -1;
+    bool fused_is_sahf = false;
+    u8 fused_test_mask = 0;
+    int fused_arm_cc = -1;
+
+    TurboOp ops[96];
+    u8 hist_peak[96];
+    u8 hist_freed[96];
+    int hist_n = 0;
+    u32 ever_freed = 0;
+    for (int i = start_idx; i < max_end; i++) {
+        const Insn *in = &list[i];
+        TurboOp t = classify_turbo_x87(in);
+        if (t.kind == TK_NONE) {
+            u32 int_in = 0;
+            u8 int_dst = 0;
+            bool int_full = false;
+            if (int_streak >= max_int_streak || int_total >= max_int_total ||
+                !classify_turbo_int(in, live_after[i], &t, &int_in, &int_dst, &int_full))
+                break;
+            if ((seen_flag_write || seen_irreversible || (!fast_mode && seen_mem_store)) && t.int_mem_load)
+                break;
+            if (t.int_mem_load)
+                seen_mem_load = true;
+            gpr_live_in_read |= (int_in & ~gpr_killed);
+            bool irrev = (t.int_writes_flags && live_after[i] != 0) ||
+                         (gpr_live_in_read & (1u << int_dst)) != 0 ||
+                         (!((gpr_killed & (1u << int_dst)) != 0) &&
+                          ((int_in & (1u << int_dst)) != 0 || !int_full));
+            if (irrev) {
+                seen_irreversible = true;
+                if (t.int_writes_flags && live_after[i] != 0)
+                    seen_flag_write = true;
+            } else if (int_full) {
+                gpr_killed |= 1u << int_dst;
+            }
+            gpr_written |= 1u << int_dst;
+            last_cmp_idx = -1;
+            ops[i - start_idx] = t;
+            int_streak++;
+            int_total++;
+            continue;
+        }
+        if (t.kind == TK_NOP) {
+            ops[i - start_idx] = t;
+            continue;
+        }
+        if ((seen_flag_write || seen_irreversible) && turbo_touches_mem(t.kind))
+            break;
+        if (!fast_mode && seen_mem_store && turbo_touches_mem(t.kind)) {
+            if (seen_mem_load || t.kind != TK_STORE_MEM)
+                break;
+        }
+        if (t.kind == TK_FILD_M64) {
+            if (seen_mem_store || seen_irreversible || seen_flag_write || gpr_written != 0 || fild64_count >= 8)
+                break;
+        }
+        if (t.kind == TK_FIST_MEM) {
+            if (seen_mem_store || seen_irreversible || seen_flag_write || gpr_written != 0)
+                break;
+        }
+        if (t.kind == TK_TRANS) {
+            if (seen_mem_store || seen_irreversible || seen_flag_write || gpr_written != 0 || trans_count >= 8)
+                break;
+        }
+        if (t.kind == TK_FCMOV && trans_count > 0 && !seen_flag_write)
+            break;
+
+        u32 next_occ = sim_occ, next_emp = sim_emp;
+        u32 next_need_emp = need_emp;
+        u32 next_read = read_entry, next_written = written_occ;
+        int next_top = top_off;
+        bool next_s32 = need_store32;
+        u32 next_peak = next_occ;
+        u32 step_freed = 0;
+
+        #define REQ_OCC(slot_expr) do { \
+            int _s = (slot_expr) & 7; \
+            if (next_emp & (1u << _s)) goto stop_scan; \
+            if (!(next_occ & (1u << _s))) { \
+                next_read |= 1u << _s; \
+                next_occ |= 1u << _s; \
+                next_peak |= next_occ; \
+            } \
+        } while (0)
+
+        #define PUSH_ONE() do { \
+            int _s = (next_top - 1) & 7; \
+            if (next_occ & (1u << _s)) goto stop_scan; \
+            if (!(next_emp & (1u << _s))) \
+                next_need_emp |= 1u << _s; \
+            next_top = _s; \
+            next_occ |= 1u << _s; \
+            next_peak |= next_occ; \
+            next_emp &= ~(1u << _s); \
+        } while (0)
+
+        #define POP_ONE() do { \
+            int _s = next_top & 7; \
+            step_freed |= 1u << _s; \
+            next_occ &= ~(1u << _s); \
+            next_emp |= 1u << _s; \
+            next_top = (next_top + 1) & 7; \
+        } while (0)
+
+        switch (t.kind) {
+            case TK_FLD_M32:
+            case TK_FLD_M64:
+            case TK_FILD_M32:
+            case TK_FILD_M16:
+            case TK_FILD_M64:
+            case TK_FLDZ:
+            case TK_FLD1:
+                PUSH_ONE();
+                break;
+            case TK_FLDCST:
+                PUSH_ONE();
+                need_hybrid_f64 = true;
+                break;
+            case TK_FLD_ST:
+                REQ_OCC(next_top + t.rm);
+                PUSH_ONE();
+                break;
+            case TK_FXCH:
+                REQ_OCC(next_top);
+                REQ_OCC(next_top + t.rm);
+                break;
+            case TK_FCHS:
+            case TK_FABS:
+            case TK_FSQRT:
+            case TK_ARITH_MEM:
+                REQ_OCC(next_top);
+                break;
+            case TK_FST_ST:
+                REQ_OCC(next_top);
+                if (t.rm > 0) {
+                    int _sk = (next_top + t.rm) & 7;
+                    next_occ |= 1u << _sk;
+                    next_peak |= next_occ;
+                    next_emp &= ~(1u << _sk);
+                    next_written |= 1u << _sk;
+                }
+                if (t.pop)
+                    POP_ONE();
+                break;
+            case TK_FFREE: {
+                int _sk = (next_top + t.rm) & 7;
+                step_freed |= 1u << _sk;
+                next_occ &= ~(1u << _sk);
+                next_emp |= 1u << _sk;
+                break;
+            }
+            case TK_ARITH_REG:
+                REQ_OCC(next_top);
+                REQ_OCC(next_top + t.rm);
+                if (t.pop)
+                    POP_ONE();
+                break;
+            case TK_CMP_MEM:
+                REQ_OCC(next_top);
+                for (int p = 0; p < t.pop_count; p++)
+                    POP_ONE();
+                break;
+            case TK_CMP_REG:
+                REQ_OCC(next_top);
+                if (!t.cmp_ftst)
+                    REQ_OCC(next_top + t.rm);
+                for (int p = 0; p < t.pop_count; p++)
+                    POP_ONE();
+                break;
+            case TK_STORE_MEM:
+                REQ_OCC(next_top);
+                if (!t.mem64)
+                    next_s32 = true;
+                if (t.pop)
+                    POP_ONE();
+                break;
+            case TK_FIST_MEM:
+                REQ_OCC(next_top);
+                if (t.pop)
+                    POP_ONE();
+                break;
+            case TK_FNSTSW_AX:
+                break;
+            case TK_FCOMI:
+                REQ_OCC(next_top);
+                REQ_OCC(next_top + t.rm);
+                if (t.pop)
+                    POP_ONE();
+                break;
+            case TK_FCMOV:
+                REQ_OCC(next_top);
+                REQ_OCC(next_top + t.rm);
+                break;
+            case TK_TRANS:
+                REQ_OCC(next_top);
+                if (t.trans_op == 2 || t.trans_op == 3) {
+                    PUSH_ONE();
+                } else if (t.trans_op == 4 || t.trans_op == 6 || t.trans_op == 7) {
+                    REQ_OCC(next_top + 1);
+                    POP_ONE();
+                } else if (t.trans_op == 8) {
+                    REQ_OCC(next_top + 1);
+                }
+                need_hybrid_f64 = true;
+                trans_count++;
+                break;
+        }
+        #undef REQ_OCC
+        #undef PUSH_ONE
+        #undef POP_ONE
+
+        // read_entry slots are pre-allocated in d26..d31 at region entry; verify the budget fits
+        // both this step and every earlier step in the region before committing it.
+        if (__builtin_popcount(next_peak | (next_read & ~ever_freed)) > TURBO_MAX_LIVE)
+            goto stop_scan;
+        if (next_read != read_entry) {
+            for (int j = 0; j < hist_n; j++) {
+                if (__builtin_popcount((u32)hist_peak[j] | (next_read & ~(u32)hist_freed[j])) > TURBO_MAX_LIVE)
+                    goto stop_scan;
+            }
+        }
+
+        hist_peak[hist_n] = (u8)next_peak;
+        hist_freed[hist_n] = (u8)ever_freed;
+        hist_n++;
+        ever_freed |= step_freed;
+
+        top_off = next_top;
+        sim_occ = next_occ;
+        sim_emp = next_emp;
+        need_emp = next_need_emp;
+        read_entry = next_read;
+        written_occ = next_written;
+        need_store32 = next_s32;
+        if (!in->rm_reg && !in->riprel) {
+            u32 mem_regs = 0;
+            if (!in->no_base)
+                mem_regs |= 1u << in->base;
+            if (!in->no_index)
+                mem_regs |= 1u << in->index;
+            gpr_live_in_read |= (mem_regs & ~gpr_killed);
+        }
+        ops[i - start_idx] = t;
+        int_streak = 0;
+        x87_ops++;
+        last_x87_idx = i;
+        if (t.kind == TK_FILD_M64)
+            fild64_count++;
+        if (t.kind == TK_FLD_M32 || t.kind == TK_FLD_M64 || t.kind == TK_FILD_M32 ||
+            t.kind == TK_FILD_M16 || t.kind == TK_FILD_M64 || t.kind == TK_ARITH_MEM || t.kind == TK_CMP_MEM)
+            seen_mem_load = true;
+        if (t.kind == TK_STORE_MEM || t.kind == TK_FIST_MEM)
+            seen_mem_store = true;
+        if (t.kind == TK_FCOMI)
+            seen_flag_write = true;
+
+        if (t.kind == TK_CMP_MEM || t.kind == TK_CMP_REG) {
+            last_cmp_idx = i - start_idx;
+        } else if (turbo_touches_mem(t.kind) || t.kind == TK_FCOMI || t.kind == TK_FCMOV || t.kind == TK_TRANS) {
+            last_cmp_idx = -1;
+        }
+
+        if (t.kind == TK_FNSTSW_AX) {
+            if (last_cmp_idx >= 0 && i + 2 < count) {
+                bool sahf_flag = false;
+                u8 test_m = 0;
+                int acc = -1;
+                if (match_x87_cmp_jcc_tail(&list[i + 1], &list[i + 2], &sahf_flag, &test_m, &acc)) {
+                    fused_cmp_idx = last_cmp_idx;
+                    fused_jcc_idx = (i - start_idx) + 2;
+                    fused_is_sahf = sahf_flag;
+                    fused_test_mask = test_m;
+                    fused_arm_cc = acc;
+                    last_x87_idx = i + 2;
+                }
+            }
+            break;
+        }
+        if (turbo_is_terminal(t.kind))
+            break;
+    }
+
+stop_scan:
+    if (x87_ops < 2)
+        return 0;
+
+    int consumed = last_x87_idx - start_idx + 1;
+    int body_end = fused_jcc_idx >= 0 ? (fused_jcc_idx - 1) : consumed;
+
+    // Dry-run the exact alloc/free sequence across d26..d31 so FXCH or aliasing can never exhaust free_regs.
+    {
+        u8 sim_reg[8];
+        for (int k = 0; k < 8; k++)
+            sim_reg[k] = 0xFF;
+        u32 sim_free = (1u << TURBO_MAX_LIVE) - 1u;
+        int sim_top = 0;
+        for (int k = 0; k < 8; k++) {
+            if (read_entry & (1u << k)) {
+                if (!sim_free)
+                    return 0;
+                sim_reg[k] = turbo_alloc_reg(&sim_free);
+            }
+        }
+        for (int idx = 0; idx < body_end; idx++) {
+            TurboOp t = ops[idx];
+            switch (t.kind) {
+                case TK_FLD_M32: case TK_FLD_M64: case TK_FILD_M32: case TK_FILD_M16: case TK_FILD_M64:
+                case TK_FLDZ: case TK_FLD1: case TK_FLDCST: case TK_FLD_ST:
+                    sim_top = (sim_top - 1) & 7;
+                    if (sim_reg[sim_top] == 0xFF) {
+                        if (!sim_free) return 0;
+                        sim_reg[sim_top] = turbo_alloc_reg(&sim_free);
+                    }
+                    break;
+                case TK_FXCH:
+                    if (t.rm > 0) {
+                        int sk = (sim_top + t.rm) & 7;
+                        u8 tmp = sim_reg[sim_top];
+                        sim_reg[sim_top] = sim_reg[sk];
+                        sim_reg[sk] = tmp;
+                    }
+                    break;
+                case TK_FST_ST:
+                    if (t.rm > 0) {
+                        int sk = (sim_top + t.rm) & 7;
+                        if (sim_reg[sk] == 0xFF) {
+                            if (!sim_free) return 0;
+                            sim_reg[sk] = turbo_alloc_reg(&sim_free);
+                        }
+                    }
+                    if (t.pop) {
+                        turbo_free_slot(sim_reg, &sim_free, sim_top);
+                        sim_top = (sim_top + 1) & 7;
+                    }
+                    break;
+                case TK_FFREE:
+                    turbo_free_slot(sim_reg, &sim_free, (sim_top + t.rm) & 7);
+                    break;
+                case TK_ARITH_REG:
+                case TK_STORE_MEM:
+                case TK_FIST_MEM:
+                case TK_FCOMI:
+                    if (t.pop) {
+                        turbo_free_slot(sim_reg, &sim_free, sim_top);
+                        sim_top = (sim_top + 1) & 7;
+                    }
+                    break;
+                case TK_CMP_MEM:
+                case TK_CMP_REG:
+                    for (int p = 0; p < t.pop_count; p++) {
+                        turbo_free_slot(sim_reg, &sim_free, sim_top);
+                        sim_top = (sim_top + 1) & 7;
+                    }
+                    break;
+                case TK_TRANS:
+                    if (t.trans_op == 2 || t.trans_op == 3) {
+                        sim_top = (sim_top - 1) & 7;
+                        if (sim_reg[sim_top] == 0xFF) {
+                            if (!sim_free) return 0;
+                            sim_reg[sim_top] = turbo_alloc_reg(&sim_free);
+                        }
+                    } else if (t.trans_op == 4 || t.trans_op == 6 || t.trans_op == 7) {
+                        turbo_free_slot(sim_reg, &sim_free, sim_top);
+                        sim_top = (sim_top + 1) & 7;
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    tr_const_gpr_mask = 0;
+    tr_zext8 = tr_zext16 = 0;
+    tr_ad_page = ~0ULL;
+    sse_mmx_cache_reset();
+    // 1. Entry guard (never modifies NZCV; leaves x22=entry_top, w23=fp_top, w29=x87_fast).
+    // Check mode bits (9/12/13) and per-slot fp_d shadow validity rather than bit 15 (fast_all_d),
+    // which an earlier fld m80 clears until the next monitor call.
+    u32 *slow_b[128];
+    int nslow = 0;
+    ldst(1, 4, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+    slow_b[nslow++] = tr_cc;
+    tbz(0, S5, need_store32 ? 12 : 9, 0);
+    if (need_hybrid_f64 && !need_store32) {
+        slow_b[nslow++] = tr_cc;
+        tbz(0, S5, 13, 0);
+    }
+    ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    // x87_fast is guard-only in Chimera. The Tier-2/MMX-validity word has
+    // its own ABI offset and is the sole non-resident source of slot validity.
+    ldst(1, 8, S5, (Addr){.base = CTX, .imm = CTX_FP_D_VALID_OFFSET});
+    ubfx(0, S2, S3, 0, 3); // entry_top (0..7)
+
+    // 2. Allocate entry slots in d26..d31 and load entry values, specialized for TOP == 0.
+    u8 reg_of[8], init_reg_of[8];
+    for (int k = 0; k < 8; k++) {
+        reg_of[k] = 0xFF;
+        init_reg_of[k] = 0xFF;
+    }
+    u32 free_regs = (1u << TURBO_MAX_LIVE) - 1u;
+    for (int k = 0; k < 8; k++) {
+        if (read_entry & (1u << k)) {
+            reg_of[k] = turbo_alloc_reg(&free_regs);
+            init_reg_of[k] = reg_of[k];
+        }
+    }
+    bool need_top_pro = (read_entry != 0 || need_emp != 0);
+    u32 *top_nz_pro = NULL;
+    if (need_top_pro) {
+        top_nz_pro = tr_cc;
+        cbz(1, 0, S2, 0); // cbnz w22, L_top_nz_prologue
+        ubfx(0, S0, S3, 8, 8);
+        if (read_entry) {
+            logic_reg(0, 0, 0, S1, S0, S5);
+            if ((read_entry & (read_entry - 1)) == 0) {
+                slow_b[nslow++] = tr_cc;
+                tbz(0, S1, __builtin_ctz(read_entry), 0);
+            } else {
+                movimm(S4, read_entry);
+                logic_reg(0, 0, 1, S4, S4, S1);
+                slow_b[nslow++] = tr_cc;
+                cbz(1, 0, S4, 0);
+            }
+        }
+        if (need_emp) {
+            if ((need_emp & (need_emp - 1)) == 0) {
+                slow_b[nslow++] = tr_cc;
+                tbz(1, S0, __builtin_ctz(need_emp), 0);
+            } else {
+                movimm(S1, need_emp);
+                logic_reg(0, 0, 0, S1, S0, S1);
+                slow_b[nslow++] = tr_cc;
+                cbz(1, 0, S1, 0);
+            }
+        }
+        for (int k = 0; k < 8; k++) {
+            if (read_entry & (1u << k))
+                v_ldst_d(true, init_reg_of[k], CTX, CTX_FP_D_OFFSET + (u32)(k * 8));
+        }
+    }
+    u32 *body_start = tr_cc;
+
+    // 3. Emit region body using dynamic virtual x87 register file in d26..d31.
+    u32 dirty = 0;
+    int emit_top = 0;
+    bool c1_dirty = false, wrote_fsw_cc = false;
+    bool region_mutated = false;
+
+    for (int i = 0; i < body_end; i++) {
+        const Insn *in = &list[start_idx + i];
+        TurboOp t = ops[i];
+        if (t.kind == TK_NOP)
+            continue;
+        if (t.kind == TK_INT) {
+            emit_int(in, live_after[start_idx + i]);
+            region_mutated = true;
+            continue;
+        }
+
+        switch (t.kind) {
+            case TK_FLD_M32: {
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, 4);
+                emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
+                x87_vldst(2, true, V_S0, a);
+                v_fcvt_s_to_d(reg_of[emit_top], V_S0);
+                dirty |= 1u << emit_top;
+                c1_dirty = true;
+                break;
+            }
+            case TK_FLD_M64: {
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, 8);
+                emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
+                x87_vldst(3, true, reg_of[emit_top], a);
+                dirty |= 1u << emit_top;
+                c1_dirty = true;
+                break;
+            }
+            case TK_FILD_M32: {
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, 4);
+                ldst(1, 4, S0, a);
+                emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
+                v_scvtf_d_w(reg_of[emit_top], S0);
+                dirty |= 1u << emit_top;
+                c1_dirty = true;
+                break;
+            }
+            case TK_FILD_M16: {
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, 2);
+                ldst(1, 2, S0, a);
+                sbfx(0, S0, S0, 0, 16);
+                emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
+                v_scvtf_d_w(reg_of[emit_top], S0);
+                dirty |= 1u << emit_top;
+                c1_dirty = true;
+                break;
+            }
+            case TK_FILD_M64: {
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, 8);
+                ldst(1, 8, S0, a);
+                {
+                    sbfx(1, S4, S0, 0, 54);
+                    logic_reg(1, 2, 0, S4, S4, S0);
+                    slow_b[nslow++] = tr_cc;
+                    cbz(1, 1, S4, 0);
+                }
+                emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
+                v_scvtf_d_x(reg_of[emit_top], S0);
+                dirty |= 1u << emit_top;
+                c1_dirty = true;
+                break;
+            }
+            case TK_FLDZ:
+                emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
+                E(0x4F00E400u | reg_of[emit_top]); // movi v<dst>.16b, #0
+                dirty |= 1u << emit_top;
+                c1_dirty = true;
+                break;
+            case TK_FLD1:
+                emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
+                E(0x1E6E1000u | reg_of[emit_top]); // fmov d<dst>, #1.0
+                dirty |= 1u << emit_top;
+                c1_dirty = true;
+                break;
+            case TK_FLDCST: {
+                static const u64 cst_bits[5] = {
+                    0x400A934F0979A371ULL, // log2(10)
+                    0x3FF71547652B82FEULL, // log2(e)
+                    0x400921FB54442D18ULL, // pi
+                    0x3FD34413509F79FFULL, // log10(2)
+                    0x3FE62E42FEFA39EFULL, // ln(2)
+                };
+                movimm(S0, cst_bits[t.cst_idx]);
+                emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
+                E(0x9E670000u | (u32)S0 << 5 | (u32)reg_of[emit_top]); // fmov d<dst>, x16
+                dirty |= 1u << emit_top;
+                c1_dirty = true;
+                break;
+            }
+            case TK_FLD_ST: {
+                int src_r = reg_of[(emit_top + t.rm) & 7];
+                int dst_s = (emit_top - 1) & 7;
+                if (reg_of[dst_s] == 0xFF)
+                    reg_of[dst_s] = turbo_alloc_reg(&free_regs);
+                v_fmov_d(reg_of[dst_s], src_r);
+                emit_top = dst_s;
+                dirty |= 1u << dst_s;
+                c1_dirty = true;
+                break;
+            }
+            case TK_FXCH:
+                if (t.rm > 0) {
+                    int sk = (emit_top + t.rm) & 7;
+                    u8 tmp = reg_of[emit_top];
+                    reg_of[emit_top] = reg_of[sk];
+                    reg_of[sk] = tmp;
+                    dirty |= (1u << emit_top) | (1u << sk);
+                }
+                c1_dirty = true;
+                break;
+            case TK_FCHS:
+                v_fneg_d(reg_of[emit_top], reg_of[emit_top]);
+                dirty |= 1u << emit_top;
+                c1_dirty = true;
+                break;
+            case TK_FABS:
+                v_fabs_d(reg_of[emit_top], reg_of[emit_top]);
+                dirty |= 1u << emit_top;
+                c1_dirty = true;
+                break;
+            case TK_FSQRT:
+                v_fsqrt_d(reg_of[emit_top], reg_of[emit_top]);
+                dirty |= 1u << emit_top;
+                c1_dirty = true;
+                break;
+            case TK_FST_ST:
+                if (t.rm > 0) {
+                    int sk = (emit_top + t.rm) & 7;
+                    if (reg_of[sk] == 0xFF)
+                        reg_of[sk] = turbo_alloc_reg(&free_regs);
+                    v_fmov_d(reg_of[sk], reg_of[emit_top]);
+                    dirty |= 1u << sk;
+                }
+                if (t.pop) {
+                    turbo_free_slot(reg_of, &free_regs, emit_top);
+                    emit_top = (emit_top + 1) & 7;
+                }
+                c1_dirty = true;
+                break;
+            case TK_FFREE:
+                turbo_free_slot(reg_of, &free_regs, (emit_top + t.rm) & 7);
+                c1_dirty = true;
+                break;
+            case TK_ARITH_MEM: {
+                int ab = t.int_sz ? t.int_sz : (t.mem64 ? 8 : 4);
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, ab);
+                if (t.int_sz) {
+                    ldst(1, t.int_sz, S0, a);
+                    if (t.int_sz == 2)
+                        sbfx(0, S0, S0, 0, 16);
+                    v_scvtf_d_w(V_S1, S0);
+                } else if (t.mem64) {
+                    x87_vldst(3, true, V_S1, a);
+                } else {
+                    x87_vldst(2, true, V_S0, a);
+                    v_fcvt_s_to_d(V_S1, V_S0);
+                }
+                int dst_d = reg_of[emit_top];
+                int rn = (t.arith_op == 5 || t.arith_op == 7) ? V_S1 : dst_d;
+                int rm_v = (t.arith_op == 5 || t.arith_op == 7) ? dst_d : V_S1;
+                u32 enc = t.arith_op == 0 ? 0x1E602800u : t.arith_op == 1 ? 0x1E600800u :
+                          (t.arith_op == 4 || t.arith_op == 5) ? 0x1E603800u : 0x1E601800u;
+                E(enc | (u32)rm_v << 16 | (u32)rn << 5 | (u32)dst_d);
+                dirty |= 1u << emit_top;
+                c1_dirty = true;
+                break;
+            }
+            case TK_ARITH_REG: {
+                int s0 = emit_top;
+                int sk = (emit_top + t.rm) & 7;
+                int dst_s = t.dst_is_rm ? sk : s0;
+                int d_a = reg_of[dst_s];
+                int d_b = reg_of[t.dst_is_rm ? s0 : sk];
+                int rn = (t.arith_op == 5 || t.arith_op == 7) ? d_b : d_a;
+                int rm_v = (t.arith_op == 5 || t.arith_op == 7) ? d_a : d_b;
+                u32 enc = t.arith_op == 0 ? 0x1E602800u : t.arith_op == 1 ? 0x1E600800u :
+                          (t.arith_op == 4 || t.arith_op == 5) ? 0x1E603800u : 0x1E601800u;
+                E(enc | (u32)rm_v << 16 | (u32)rn << 5 | (u32)d_a);
+                dirty |= 1u << dst_s;
+                if (t.pop) {
+                    turbo_free_slot(reg_of, &free_regs, emit_top);
+                    emit_top = (emit_top + 1) & 7;
+                }
+                c1_dirty = true;
+                break;
+            }
+            case TK_CMP_MEM: {
+                int ab = t.int_sz ? t.int_sz : (t.mem64 ? 8 : 4);
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, ab);
+                if (t.int_sz) {
+                    ldst(1, t.int_sz, S0, a);
+                    if (t.int_sz == 2)
+                        sbfx(0, S0, S0, 0, 16);
+                    v_scvtf_d_w(V_S1, S0);
+                } else if (t.mem64) {
+                    x87_vldst(3, true, V_S1, a);
+                } else {
+                    x87_vldst(2, true, V_S0, a);
+                    v_fcvt_s_to_d(V_S1, V_S0);
+                }
+                if (i == fused_cmp_idx) {
+                    if (fused_is_sahf && (live_after[start_idx + fused_jcc_idx] & F_V))
+                        mrs_nzcv(S4);
+                    v_fcmp_d(reg_of[emit_top], V_S1);
+                    movimm(S0, 0x40);
+                    csel(0, S0, S0, XZR, 0);
+                    movimm(S1, 0x01);
+                    csel(0, S0, S1, S0, 4);
+                    movimm(S1, 0x45);
+                    csel(0, S0, S1, S0, 6);
+                    movimm(S1, 0x47000000u);
+                    logic_reg(0, 0, 1, S3, S3, S1);
+                    logic_sh(0, 1, 0, S3, S3, S0, 0, 24);
+                    if (t.cmp_ordered) {
+                        ubfx(0, S1, S0, 2, 1);
+                        logic_sh(0, 1, 0, S3, S3, S1, 0, 16);
+                    }
+                    if (!fused_is_sahf && live_after[start_idx + fused_jcc_idx] != 0)
+                        mov_reg(0, S4, S0);
+                } else {
+                    emit_turbo_fcom_flags(reg_of[emit_top], V_S1, t.cmp_ordered);
+                }
+                for (int p = 0; p < t.pop_count; p++) {
+                    turbo_free_slot(reg_of, &free_regs, emit_top);
+                    emit_top = (emit_top + 1) & 7;
+                }
+                c1_dirty = false;
+                wrote_fsw_cc = true;
+                break;
+            }
+            case TK_CMP_REG: {
+                int db;
+                if (t.cmp_ftst) {
+                    E(0x4F00E400u | V_S1); // movi v25.16b, #0
+                    db = V_S1;
+                } else {
+                    db = reg_of[(emit_top + t.rm) & 7];
+                }
+                if (i == fused_cmp_idx) {
+                    if (fused_is_sahf && (live_after[start_idx + fused_jcc_idx] & F_V))
+                        mrs_nzcv(S4);
+                    v_fcmp_d(reg_of[emit_top], db);
+                    movimm(S0, 0x40);
+                    csel(0, S0, S0, XZR, 0);
+                    movimm(S1, 0x01);
+                    csel(0, S0, S1, S0, 4);
+                    movimm(S1, 0x45);
+                    csel(0, S0, S1, S0, 6);
+                    movimm(S1, 0x47000000u);
+                    logic_reg(0, 0, 1, S3, S3, S1);
+                    logic_sh(0, 1, 0, S3, S3, S0, 0, 24);
+                    if (t.cmp_ordered) {
+                        ubfx(0, S1, S0, 2, 1);
+                        logic_sh(0, 1, 0, S3, S3, S1, 0, 16);
+                    }
+                    if (!fused_is_sahf && live_after[start_idx + fused_jcc_idx] != 0)
+                        mov_reg(0, S4, S0);
+                } else {
+                    emit_turbo_fcom_flags(reg_of[emit_top], db, t.cmp_ordered);
+                }
+                for (int p = 0; p < t.pop_count; p++) {
+                    turbo_free_slot(reg_of, &free_regs, emit_top);
+                    emit_top = (emit_top + 1) & 7;
+                }
+                c1_dirty = false;
+                wrote_fsw_cc = true;
+                break;
+            }
+            case TK_STORE_MEM: {
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, t.mem64 ? 8 : 4);
+                int src_d = reg_of[emit_top];
+                if (t.mem64) {
+                    x87_vldst(3, false, src_d, a);
+                } else {
+                    v_fcvt_d_to_s(V_S0, src_d);
+                    x87_vldst(2, false, V_S0, a);
+                }
+                region_mutated = true;
+                if (t.pop) {
+                    turbo_free_slot(reg_of, &free_regs, emit_top);
+                    emit_top = (emit_top + 1) & 7;
+                }
+                c1_dirty = true;
+                break;
+            }
+            case TK_FIST_MEM: {
+                Addr a = addr_prepare(in, t.int_sz);
+                int src_d = reg_of[emit_top];
+                int bits = t.int_sz * 8;
+                u32 max_exp = (bits == 16) ? 0x40E : (bits == 32) ? 0x41E : 0x43E;
+                E(0x9E660000u | (u32)src_d << 5 | (u32)S0); // fmov x16, d_src
+                ubfx(1, S4, S0, 52, 11);
+                u32 *not_zero = tr_cc; cbz(1, 0, S4, 0);
+                lsl_imm(1, S1, S0, 1);
+                slow_b[nslow++] = tr_cc; cbz(1, 1, S1, 0); // subnormal -> slow
+                movimm(S0, 0);
+                bfi(0, S3, XZR, 25, 1);
+                u32 *zero_store = tr_cc; b_rel(0);
+
+                x87_land(not_zero);
+                movimm(S1, max_exp);
+                add_reg(0, 1, 0, S4, S4, S1, 0);
+                slow_b[nslow++] = tr_cc; tbz(0, S4, 31, 0); // Inf/NaN/out-of-range -> slow
+                if (t.fist_chop) {
+                    E(0x9E780000u | (u32)src_d << 5 | (u32)S0); // fcvtzs x16, d_src
+                } else {
+                    ldst(1, 2, S4, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fcw)});
+                    ubfx(0, S4, S4, 10, 2);
+                    slow_b[nslow++] = tr_cc; cbz(1, 0, S4, 0); // RC != RN -> slow
+                    E(0x9E600000u | (u32)src_d << 5 | (u32)S0); // fcvtns x16, d_src
+                    if (bits < 64) {
+                        sbfx(1, S1, S0, 0, bits);
+                        logic_reg(1, 2, 0, S1, S1, S0);
+                        slow_b[nslow++] = tr_cc; cbz(1, 1, S1, 0); // overflow -> slow
+                    }
+                }
+                bfi(0, S3, XZR, 25, 1);
+                if (bits < 64)
+                    v_scvtf_d_w(V_S1, S0);
+                else
+                    v_scvtf_d_x(V_S1, S0);
+                E(0x5E60E400u | (u32)src_d << 16 | (u32)V_S1 << 5 | (u32)V_S0); // fcmeq d24, d25, d_src
+                E(0x9E660000u | (u32)V_S0 << 5 | (u32)S4);
+                u32 *exact = tr_cc; cbz(1, 1, S4, 0);
+                movimm(S4, 1u << 21);
+                logic_reg(0, 1, 0, S3, S3, S4); // FE_PE
+                if (!t.fist_chop) {
+                    v_fabs_d(V_S1, V_S1);
+                    v_fabs_d(V_S0, src_d);
+                    E(0x7EE0E400u | (u32)V_S0 << 16 | (u32)V_S1 << 5 | (u32)V_S0); // fcmgt d24, |res|, |orig|
+                    E(0x9E660000u | (u32)V_S0 << 5 | (u32)S4);
+                    u32 *no_c1 = tr_cc; cbz(0, 1, S4, 0);
+                    movimm(S4, 1u << 25);
+                    logic_reg(0, 1, 0, S3, S3, S4); // FSW.C1
+                    x87_land(no_c1);
+                }
+                x87_land(exact); x87_land(zero_store);
+                ldst(0, t.int_sz, S0, a);
+                region_mutated = true;
+                if (t.pop) {
+                    turbo_free_slot(reg_of, &free_regs, emit_top);
+                    emit_top = (emit_top + 1) & 7;
+                }
+                c1_dirty = false;
+                wrote_fsw_cc = true;
+                break;
+            }
+            case TK_FNSTSW_AX: {
+                region_mutated = true;
+                if (c1_dirty) {
+                    bfi(0, S3, XZR, 25, 1);
+                    c1_dirty = false;
+                    wrote_fsw_cc = true;
+                }
+                add_imm(0, 0, 0, S1, S2, (u32)emit_top);
+                ubfx(0, S1, S1, 0, 3);
+                lsr_imm(0, S0, S3, 16);
+                bfi(0, S0, S1, 11, 3);
+                gpr_write(0, 2, false, S0);
+                break;
+            }
+            case TK_FCOMI: {
+                region_mutated = true;
+                int d0 = reg_of[emit_top];
+                int dk = reg_of[(emit_top + t.rm) & 7];
+                v_fcmp_d(d0, dk);
+                cset(R_PF, 7);
+                axflag();
+                mov_reg(1, R_AF, R_PF);
+                if (t.pop) {
+                    turbo_free_slot(reg_of, &free_regs, emit_top);
+                    emit_top = (emit_top + 1) & 7;
+                }
+                c1_dirty = true;
+                break;
+            }
+            case TK_FCMOV: {
+                if (t.rm > 0) {
+                    int d0 = reg_of[emit_top];
+                    int dk = reg_of[(emit_top + t.rm) & 7];
+                    if (t.fcmov_cond < 16) {
+                        E(0x1E600C00u | (u32)d0 << 16 | (u32)t.fcmov_cond << 12 | (u32)dk << 5 | (u32)d0);
+                    } else {
+                        logic_sh(0, 2, 0, S0, R_PF, R_PF, 1, 4);
+                        ubfx(0, S0, S0, 0, 4);
+                        movimm(S1, 0x9669);
+                        var_shift(0, 1, S1, S1, S0);
+                        u32 *skip = tr_cc;
+                        tbz(t.fcmov_cond & 1, S1, 0, 0);
+                        v_fmov_d(d0, dk);
+                        *skip |= (u32)(tr_cc - skip) << 5;
+                    }
+                    dirty |= 1u << emit_top;
+                }
+                c1_dirty = true;
+                break;
+            }
+            case TK_TRANS: {
+                static const u64 trans_stubs[9] = {
+                    STUB_OFF_X87_FSIN,
+                    STUB_OFF_X87_FCOS,
+                    STUB_OFF_X87_FSINCOS,
+                    STUB_OFF_X87_FPTAN,
+                    STUB_OFF_X87_FPATAN,
+                    STUB_OFF_X87_F2XM1,
+                    STUB_OFF_X87_FYL2X,
+                    STUB_OFF_X87_FYL2XP1,
+                    STUB_OFF_X87_FSCALE,
+                };
+                v_fmov_d(V_S0, reg_of[emit_top]);
+                bool two_args = (t.trans_op == 4 || t.trans_op == 6 || t.trans_op == 7 || t.trans_op == 8);
+                bool pops_st0 = (t.trans_op == 4 || t.trans_op == 6 || t.trans_op == 7);
+                if (two_args)
+                    v_fmov_d(V_S1, reg_of[(emit_top + 1) & 7]);
+                u32 save_mask = 0;
+                for (int s = 0; s < 8; s++) {
+                    if (reg_of[s] == 0xFF || s == emit_top)
+                        continue;
+                    if (pops_st0 && s == ((emit_top + 1) & 7))
+                        continue;
+                    save_mask |= 1u << (reg_of[s] - TURBO_V_BASE);
+                }
+                if (t.trans_op == 8)
+                    save_mask &= 1u; // L_fscale_core only clobbers d24, d26
+                if (save_mask) {
+                    movimm(S0, __builtin_offsetof(EngineCtx, x87_turbo_tmp));
+                    add_reg(1, 0, 0, S0, CTX, S0, 0);
+                    for (int b = 0; b < TURBO_MAX_LIVE; b++) {
+                        if (save_mask & (1u << b))
+                            v_ldst_d(false, TURBO_V_BASE + b, S0, (u32)(b * 8));
+                    }
+                }
+                movimm(S1, 0x80);
+                tr_aot_note_stub(tr_cc, (AotStubId)(AOT_STUB_X87_FSIN + t.trans_op), true);
+                bl_rel((int)((i64)(STUB(PRIV_VA + OFF_STUBS + trans_stubs[t.trans_op]) - tr_cc_va(tr_cc)) / 4));
+                slow_b[nslow++] = tr_cc;
+                cbz(1, 0, S4, 0);
+                if (save_mask) {
+                    movimm(S0, __builtin_offsetof(EngineCtx, x87_turbo_tmp));
+                    add_reg(1, 0, 0, S0, CTX, S0, 0);
+                    for (int b = 0; b < TURBO_MAX_LIVE; b++) {
+                        if (save_mask & (1u << b))
+                            v_ldst_d(true, TURBO_V_BASE + b, S0, (u32)(b * 8));
+                    }
+                }
+                if (t.trans_op == 0 || t.trans_op == 1 || t.trans_op == 5 || t.trans_op == 8) {
+                    v_fmov_d(reg_of[emit_top], V_S0);
+                    dirty |= 1u << emit_top;
+                } else if (t.trans_op == 2 || t.trans_op == 3) {
+                    v_fmov_d(reg_of[emit_top], V_S0);
+                    dirty |= 1u << emit_top;
+                    emit_top = (emit_top - 1) & 7;
+                    if (reg_of[emit_top] == 0xFF)
+                        reg_of[emit_top] = turbo_alloc_reg(&free_regs);
+                    if (t.trans_op == 2)
+                        v_fmov_d(reg_of[emit_top], V_S1);
+                    else
+                        E(0x1E6E1000u | reg_of[emit_top]); // fmov d<dst>, #1.0
+                    dirty |= 1u << emit_top;
+                } else {
+                    turbo_free_slot(reg_of, &free_regs, emit_top);
+                    emit_top = (emit_top + 1) & 7;
+                    v_fmov_d(reg_of[emit_top], V_S0);
+                    dirty |= 1u << emit_top;
+                }
+                c1_dirty = true;
+                if (t.trans_op <= 3) {
+                    bfi(0, S3, XZR, 26, 1); // clear C2
+                    wrote_fsw_cc = true;
+                }
+                break;
+            }
+        }
+    }
+
+    // 4. Commit live dirty fp_d[], fp_d_valid[7:0], and fp_top AFTER all possible faulting accesses, specialized for TOP == 0.
+    u32 live_out_dirty = sim_occ & dirty;
+    u32 new_fp_d = live_out_dirty & ~read_entry;
+    u32 occ_set = (sim_occ & ~read_entry) | (written_occ & sim_occ);
+    u32 occ_clr = sim_emp & ~need_emp;
+    bool need_fp_top_write = (occ_clr || occ_set || top_off != 0 || c1_dirty || wrote_fsw_cc);
+    bool need_top_epi = (live_out_dirty || new_fp_d || occ_clr || occ_set || top_off != 0);
+    u32 *top_nz_epi = NULL;
+    if (need_top_epi) {
+        top_nz_epi = tr_cc;
+        cbz(1, 0, S2, 0); // cbnz w22, L_top_nz_epilogue
+        for (int k = 0; k < 8; k++) {
+            if (live_out_dirty & (1u << k))
+                v_ldst_d(false, reg_of[k], CTX, CTX_FP_D_OFFSET + (u32)(k * 8));
+        }
+        if (new_fp_d) {
+            u32 enc;
+            if (logimm(new_fp_d, 0, &enc)) {
+                E(0x32000000u | enc | (u32)S5 << 5 | (u32)S1);
+            } else {
+                movimm(S0, new_fp_d);
+                logic_reg(0, 1, 0, S1, S5, S0);
+            }
+            ldst(0, 8, S1, (Addr){.base = CTX, .imm = CTX_FP_D_VALID_OFFSET});
+        }
+        if (occ_clr) {
+            u32 enc;
+            u32 clr_val = occ_clr << 8;
+            if (logimm((u64)(~clr_val), 0, &enc)) {
+                E(0x12000000u | enc | (u32)S3 << 5 | (u32)S3);
+            } else {
+                movimm(S0, clr_val);
+                logic_reg(0, 0, 1, S3, S3, S0);
+            }
+        }
+        if (occ_set) {
+            u32 enc;
+            u32 set_val = occ_set << 8;
+            if (logimm(set_val, 0, &enc)) {
+                E(0x32000000u | enc | (u32)S3 << 5 | (u32)S3);
+            } else {
+                movimm(S0, set_val);
+                logic_reg(0, 1, 0, S3, S3, S0);
+            }
+        }
+        if (top_off != 0)
+            add_imm(0, 0, 0, S3, S3, (u32)(top_off & 7));
+        if (c1_dirty)
+            bfi(0, S3, XZR, 25, 1);
+        if (need_fp_top_write)
+            ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    } else if (need_fp_top_write) {
+        if (c1_dirty)
+            bfi(0, S3, XZR, 25, 1);
+        ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    }
+    u32 *epi_done = tr_cc;
+
+    // 4b. A1 fused compare-and-branch exit. (Use S2 for predicate since _stub_sahf clobbers AD/S0/S1.)
+    if (fused_jcc_idx >= 0) {
+        const Insn *in_jcc = &list[start_idx + fused_jcc_idx];
+        u8 jcc_live = live_after[start_idx + fused_jcc_idx];
+        u32 *back = tr_internal_target(in_jcc->target, start_idx);
+        if (jcc_live == 0) {
+            if (fused_arm_cc >= 0) {
+                if (back) {
+                    b_cond(fused_arm_cc, (int)(back - tr_cc));
+                } else {
+                    tr_add_pending(tr_cc, in_jcc->target, SVC_JCC, 0);
+                    b_cond(fused_arm_cc, 0);
+                }
+            } else {
+                cset(S2, 0);
+                csinc(0, S2, S2, XZR, 7);
+                int branch_nz = (fused_arm_cc == -3) ? 1 : 0;
+                if (back) {
+                    cbz(branch_nz, 0, S2, (int)(back - tr_cc));
+                } else {
+                    tr_add_pending(tr_cc, in_jcc->target, SVC_JCC, 0);
+                    cbz(branch_nz, 0, S2, 0);
+                }
+            }
+        } else {
+            int branch_nz = 1;
+            if (fused_arm_cc >= 0) {
+                cset(S2, fused_arm_cc);
+            } else {
+                cset(S2, 0);
+                csinc(0, S2, S2, XZR, 7);
+                branch_nz = (fused_arm_cc == -3) ? 1 : 0;
+            }
+            if (!fused_is_sahf) {
+                movimm(S0, fused_test_mask);
+                logic_reg(0, 3, 0, S1, S4, S0);
+                cfinv();
+                if (jcc_live & F_P)
+                    mov_reg(0, R_PF, S1);
+                if (jcc_live & F_A)
+                    mov_reg(0, R_AF, S1);
+            } else {
+                if (jcc_live & F_V)
+                    msr_nzcv(S4);
+                ubfx(1, S0, 0, 8, 8);
+                tr_aot_note_stub(tr_cc, AOT_STUB_SAHF, true);
+                bl_rel((int)((i64)(STUB(tr_stub_sahf) - tr_cc_va(tr_cc)) / 4));
+            }
+            if (back) {
+                cbz(branch_nz, 0, S2, (int)(back - tr_cc));
+            } else {
+                tr_add_pending(tr_cc, in_jcc->target, SVC_JCC, 0);
+                cbz(branch_nz, 0, S2, 0);
+            }
+        }
+    }
+
+    // 5. Cold TOP != 0 helpers and slow-path tail.
+    u32 *done = tr_cc;
+    b_rel(0);
+
+    if (need_top_pro) {
+        *top_nz_pro |= (u32)(tr_cc - top_nz_pro) << 5;
+        ubfx(0, S0, S3, 8, 8); // tags[7:0], upper bits zeroed
+        if (read_entry) {
+            logic_reg(0, 0, 0, S1, S0, S5); // occ & fp_d_valid
+            logic_sh(0, 1, 0, S1, S1, S1, 0, 8);
+            var_shift(0, 1, S1, S1, S2); // bit k is occ(k) && fp_d_valid(k)
+            if ((read_entry & (read_entry - 1)) == 0) {
+                slow_b[nslow++] = tr_cc;
+                tbz(0, S1, __builtin_ctz(read_entry), 0);
+            } else {
+                movimm(S4, read_entry);
+                logic_reg(0, 0, 1, S4, S4, S1);
+                slow_b[nslow++] = tr_cc;
+                cbz(1, 0, S4, 0);
+            }
+        }
+        if (need_emp) {
+            logic_sh(0, 1, 0, S0, S0, S0, 0, 8);
+            var_shift(0, 1, S0, S0, S2); // bit k is occ(k)
+            if ((need_emp & (need_emp - 1)) == 0) {
+                slow_b[nslow++] = tr_cc;
+                tbz(1, S0, __builtin_ctz(need_emp), 0);
+            } else {
+                movimm(S1, need_emp);
+                logic_reg(0, 0, 0, S1, S0, S1);
+                slow_b[nslow++] = tr_cc;
+                cbz(1, 0, S1, 0);
+            }
+        }
+        for (int k = 0; k < 8; k++) {
+            if (!(read_entry & (1u << k)))
+                continue;
+            emit_slot_d_addr(S1, k);
+            v_ldst_d(true, init_reg_of[k], S1, CTX_FP_D_OFFSET);
+        }
+        b_rel((int)(body_start - tr_cc));
+    }
+
+    if (need_top_epi) {
+        *top_nz_epi |= (u32)(tr_cc - top_nz_epi) << 5;
+        for (int k = 0; k < 8; k++) {
+            if (!(live_out_dirty & (1u << k)))
+                continue;
+            emit_slot_d_addr(S1, k);
+            v_ldst_d(false, reg_of[k], S1, CTX_FP_D_OFFSET);
+        }
+        if (new_fp_d) {
+            movimm(S0, new_fp_d | (new_fp_d << 8));
+            var_shift(0, 0, S0, S0, S2);
+            ubfx(0, S0, S0, 8, 8);
+            logic_reg(0, 1, 0, S1, S5, S0);
+            ldst(0, 8, S1, (Addr){.base = CTX, .imm = CTX_FP_D_VALID_OFFSET});
+        }
+        if (occ_clr) {
+            movimm(S0, occ_clr | (occ_clr << 8));
+            var_shift(0, 0, S0, S0, S2);
+            ubfx(0, S0, S0, 8, 8);
+            logic_sh(0, 0, 1, S3, S3, S0, 0, 8);
+        }
+        if (occ_set) {
+            movimm(S0, occ_set | (occ_set << 8));
+            var_shift(0, 0, S0, S0, S2);
+            ubfx(0, S0, S0, 8, 8);
+            logic_sh(0, 1, 0, S3, S3, S0, 0, 8);
+        }
+        if (top_off != 0) {
+            add_imm(0, 0, 0, S0, S2, (u32)top_off);
+            bfi(0, S3, S0, 0, 3);
+        }
+        if (c1_dirty)
+            bfi(0, S3, XZR, 25, 1);
+        if (need_fp_top_write)
+            ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+        b_rel((int)(epi_done - tr_cc));
+    }
+
+    for (int i = 0; i < nslow; i++)
+        x87_land(slow_b[i]);
+    tr_ad_page = ~0ULL;
+    emit_x87(&list[start_idx]);
+    tr_add_pending(tr_cc, list[start_idx].next, SVC_DIRECT, 1);
+    b_rel(0);
+    *done |= (u32)(tr_cc - done);
+    tr_ad_page = ~0ULL;
+    return consumed;
+}
+
 int emit_x87_try_fold(const Insn *list, int idx, int count, const bool *is_target,
                       const u8 *live_after, u16 *zext8, u16 *zext16,
                       X87PcMapFn pcm_cb, void *pcm_ctx) {
+    if (!tr_x87_resident && tr_x87_turbo && !tr_t2_mode && !tr_single_step && !tr_is_fp_trap() &&
+        !tr_precise_flags && x87_nonres_fast()) {
+        int end = idx + 1;
+        while (end < count && (!is_target || !is_target[end]))
+            ++end;
+        int n = emit_x87_turbo_region(list, live_after, idx, end);
+        if (n)
+            return n;
+    }
     return emit_x87_try_fold_ex(list, idx, count, is_target, live_after, zext8, zext16, pcm_cb, pcm_ctx, 384, NULL);
 }
 

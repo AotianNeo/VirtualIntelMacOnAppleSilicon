@@ -14,3 +14,7 @@ static const uint64_t kOffNoteRing = OFF_NOTE_RING, kOffNoteSummary = OFF_NOTE_S
 static const uint64_t kOffMonCPU = OFF_MON_CPU, kCtxSlot = CTX_SLOT;
 static const uint64_t kMaxVcpus = MAX_VCPUS;
 static const uint64_t kRStackBytes = RSTACK_BYTES, kRStackSlot = RSTACK_SLOT, kMaxViews = MAX_VIEWS, kPtStaticBytes = PT_STATIC_BYTES;
+const uint8_t *engine_gf2p8_inv_table_ptr(void);
+static const uint64_t kOffConst = OFF_CONST, kOffConstGf2p8Inv = OFF_CONST_GF2P8_INV;
+static const uint64_t kOffSharedHash = OFF_SHARED_HASH, kSharedHashBytes = SHARED_HASH_BYTES;
+static const uint64_t kStubsReservedBytes = STUBS_RESERVED_BYTES;

@@ -5,6 +5,8 @@
 #include "note-rescan-profile.h"
 
 // Register pinning for translated code (EL0). x86 rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,r8-r15 are x0-x15, xmm0-15 are v0-15.
+#define YMM_PINNED 8
+#define V_YMM_HI 16
 #define R_S0 16 // scratch
 #define R_S1 17 // scratch
 #define R_CTX 18 // EngineCtx, in private memory
@@ -55,20 +57,42 @@
 #define OFF_HASH (1024ULL << 20) // EL0 ro, per view: indirect-branch table (1024..1536 MB)
 #define HASH_ENTRIES (1ULL << 17)
 #define HASH_BYTES (HASH_ENTRIES * 16)
-// The gigabyte that XNU nests its shared libraries into from one page directory, whatever process maps it. Elsewhere, or under another OS, nothing is shared.
-#define SHARED_USER_BASE 0x7FFF00000000ULL // Mavericks' shared region starts at 0x7FFF80000000, and Mojave's lower
-#define SHARED_USER_END 0x7FFFC0000000ULL
+// The region where XNU nests its shared libraries (dyld shared cache), whatever process maps it.
+// Snow Leopard..Sierra slide up into 0x7FFFC0000000..0x7FFFFEFFFFFF (2 MB L1 page tables);
+// Mojave starts at 0x7FFF00000000, Monterey..Tahoe at 0x7FF800000000 (1 GB L2 directories).
+// Stop at 0x7FFFFF000000 so the 64-bit commpage (0x7FFFFFE00000) stays excluded.
+#define SHARED_USER_BASE 0x7FF800000000ULL
+#define SHARED_USER_END 0x7FFFFF000000ULL
+static inline bool engine_shared_user_address(uint64_t rip) {
+    return rip >= SHARED_USER_BASE && rip < SHARED_USER_END && (rip & ((1ULL << 30) - 1)) < (1ULL << 30) - 4096;
+}
 #define SHARED_USER_DIRS 512
 // 32-bit shared regions reuse 2MB page tables, not necessarily entire 1GB
 // directories. Keep the virtual slot in the identity too: a keeper must map
-// this same table at this same address. Physical RAM is bounded to 32GB.
+// this same table at this same address. Put the 11-bit virtual slot in bits
+// 51..61 so physical addresses up to 512 GB+ never collide with it.
 #define SHARED_COMPAT_TAG (1ULL << 63)
 #define SHARED_COMPAT_KERNEL (1ULL << 62)
+// 64-bit macOS 10.6-10.12 (Snow Leopard through Sierra) nests the dyld shared
+// cache at level 1 (2 MB page tables) rather than level 2 (1 GB directories).
+// Tag with bit 61 and carry the 14-bit 2 MB slot offset from SHARED_USER_BASE in bits 44..57.
+#define SHARED_USER_PT_TAG (1ULL << 61)
+static inline bool engine_shared_user_pt_address(uint64_t rip) {
+    return rip >= SHARED_USER_BASE && rip < SHARED_USER_END && (rip & ((1ULL << 21) - 1)) < (1ULL << 21) - 4096;
+}
+// A 32-bit (compat) domain carries rip bits 21..31 in bits 51..61, so one for code at or above 2 GB (Lion's
+// and Snow Leopard's 32-bit system libraries) also has bit 61 set: test the 64-bit 2 MB PT kind with this, never the bit alone.
+static inline bool engine_shared_is_user_pt_domain(uint64_t domain) {
+    return (domain & (SHARED_COMPAT_TAG | SHARED_USER_PT_TAG)) == SHARED_USER_PT_TAG;
+}
+static inline uint64_t engine_shared_user_pt_domain(uint64_t rip, uint64_t table) {
+    return SHARED_USER_PT_TAG | (((rip - SHARED_USER_BASE) >> 21) << 44) | table;
+}
 static inline bool engine_shared_compat_address(uint64_t rip) {
     return rip < (1ULL << 32) && (rip & ((1ULL << 21) - 1)) < (1ULL << 21) - 4096;
 }
 static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table) {
-    return SHARED_COMPAT_TAG | ((rip >> 21) << 35) | table;
+    return SHARED_COMPAT_TAG | ((rip >> 21) << 51) | table;
 }
 #define MAX_VIEWS 256 // two or three per x86 address space, and one that goes takes its blocks with it: a desktop has a hundred processes
 #define OFF_RSTACKS (OFF_HASH + MAX_VIEWS * HASH_BYTES) // EL0 rw, per vCPU and view: 16 KB guard (unmapped), then a 16 KB shadow return stack (1536..1664 MB)
@@ -89,6 +113,38 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_BLOCKS2 (1916ULL << 20) // 32 MB (1916..1948 MB)
 #define OFF_PCMAP2 (1948ULL << 20) // 128 MB (1948..2076 MB < 2304 MB PRIV_SIZE)
 #define CC_PART2_WORD ((OFF_CC2 - OFF_CC) / 4)
+
+// Dedicated read-only constant pages, clear of the note summary and translated code.
+#define OFF_CONST (1002ULL << 20)
+#define OFF_CONST_GF2P8_INV (OFF_CONST + 0x4000ULL)
+#define OFF_SHARED_HASH (2080ULL << 20)
+#define SHARED_HASH_BITS 22
+#define SHARED_HASH_ENTRIES (1ULL << SHARED_HASH_BITS)
+#define SHARED_HASH_BYTES (SHARED_HASH_ENTRIES * 32ULL)
+// Part 0 (shared kernel + dyld shared cache): 500 MB span (two 250 MB banks, each with 4 MB stubs+islands at its midpoint)
+// so every word in [0..250 MB) is within ARM64 +-128 MB b/bl reach of OFF_STUBS and every word in [250..500 MB) is within reach of OFF_STUBS_0B.
+#define OFF_FLAG_DEOPT (2208ULL << 20)
+#define FLAG_DEOPT_BYTES (32ULL << 20)
+#define OFF_FLAG_DEOPT2 (OFF_FLAG_DEOPT + FLAG_DEOPT_BYTES)
+#define FLAG_DEOPT_BYTES_1 (16ULL << 20)
+_Static_assert(OFF_PCMAP2 + PCMAP_BYTES <= OFF_SHARED_HASH, "shared hash overlaps private PcMap");
+_Static_assert(OFF_SHARED_HASH + SHARED_HASH_BYTES <= OFF_FLAG_DEOPT, "shared hash overlaps deopt records");
+_Static_assert(OFF_FLAG_DEOPT2 + FLAG_DEOPT_BYTES_1 <= PRIV_SIZE, "deopt storage exceeds private memory");
+typedef struct {
+    uint64_t rip; // 0 empty, 1 tombstone, else guest rip (atomic release/acquire)
+    uint64_t arm; // target ARM VA in Part 0 code cache
+    uint64_t key; // shared domain key
+    uint64_t seq; // 64-bit seqlock: even = quiescent, odd = writer mutating slot
+} SharedHashEntry;
+_Static_assert(sizeof(SharedHashEntry) == 32, "shared hash probe stride");
+#define TR_BUSY 0xB05B05ULL
+#define KEY_PFN_USER 0x60000000u
+#define KEY_PFN_COMPAT 0x01000000u
+#define KEY_PFN_KERN 0x02000000u
+#define KEY_PFN_FP_TRAP 0x04000000u
+#define KEY_PFN_LEGACY 0x08000000u
+#define KEY_PFN_AVX_OFF 0x10000000u
+#define IS_KEY_PFN_USER(k) (((uint32_t)(k) & 0xE0000000u) == KEY_PFN_USER)
 
 // Part 0 4-slot chronological ring-generation layout + mid-cache 4 MiB Tier-2 islands:
 //   Slot 0: [0..61 MiB), Slot 1: [61..122 MiB), CC_T2: [122..126 MiB), Slot 2: [126..187 MiB), Slot 3: [187..248 MiB).
@@ -181,7 +237,7 @@ _Static_assert(OFF_PCMAP_T2 + 2ULL * T2_PCMAP_ENTRIES * 4ULL <= OFF_SMC_MAX, "OF
 _Static_assert(OFF_SMC_HITS + (16ULL << 20) <= OFF_NOTE_RING, "OFF_SMC_HITS runs past OFF_NOTE_RING");
 _Static_assert((NOTE_RING_CAP & NOTE_RING_MASK) == 0, "NOTE_RING_CAP must be a power of two");
 _Static_assert(OFF_NOTE_RING + (uint64_t)NOTE_RING_CAP * sizeof(uint32_t) <= OFF_NOTE_SUMMARY, "OFF_NOTE_RING runs past OFF_NOTE_SUMMARY");
-_Static_assert(OFF_NOTE_SUMMARY + (uint64_t)NOTE_SUMMARY_WORDS * sizeof(uint64_t) <= OFF_HASH, "OFF_NOTE_SUMMARY runs past OFF_HASH");
+_Static_assert(OFF_NOTE_SUMMARY + (uint64_t)NOTE_SUMMARY_WORDS * sizeof(uint64_t) <= OFF_CONST && OFF_CONST + (2ULL << 20) <= OFF_HASH, "constant table overlap");
 _Static_assert(OFF_CTX + MAX_VCPUS * CTX_SLOT <= OFF_PIC_TABLE, "vCPU contexts overlap OFF_PIC_TABLE");
 _Static_assert(OFF_PIC_TABLE + PIC_TABLE_BYTES <= OFF_CTX_END, "OFF_PIC_TABLE exceeds OFF_CTX_END");
 _Static_assert(OFF_FEX_L1 - OFF_CTX == (4ULL << 20), "OFF_FEX_L1 must remain exactly 4 MiB past OFF_CTX for vectors.s and L1 inline probes");
@@ -212,6 +268,58 @@ _Static_assert(OFF_PCMAP2 + PCMAP_BYTES <= PRIV_SIZE, "part 1 pcmap runs past PR
 #define STUB_OFF_FEX_EXIT 0x600ULL
 #define STUB_OFF_FEX_EXIT_NATIVE 0x690ULL
 
+#define STUB_OFF_X87_START      0x1000ULL
+#define STUB_OFF_X87_LOAD_M32   0x1000ULL
+#define STUB_OFF_X87_LOAD_M64   0x1100ULL
+#define STUB_OFF_X87_STORE      0x1200ULL
+#define STUB_OFF_X87_FADD_M32   0x1400ULL
+#define STUB_OFF_X87_FMUL_M32   0x15C0ULL
+#define STUB_OFF_X87_FSUB_M32   0x1780ULL
+#define STUB_OFF_X87_FSUBR_M32  0x1940ULL
+#define STUB_OFF_X87_FDIV_M32   0x1B00ULL
+#define STUB_OFF_X87_FDIVR_M32  0x1CC0ULL
+#define STUB_OFF_X87_FADD_M64   0x1E80ULL
+#define STUB_OFF_X87_FMUL_M64   0x2040ULL
+#define STUB_OFF_X87_FSUB_M64   0x2200ULL
+#define STUB_OFF_X87_FSUBR_M64  0x23C0ULL
+#define STUB_OFF_X87_FDIV_M64   0x2580ULL
+#define STUB_OFF_X87_FDIVR_M64  0x2740ULL
+#define STUB_OFF_X87_FADD_REG   0x2900ULL
+#define STUB_OFF_X87_FMUL_REG   0x2B80ULL
+#define STUB_OFF_X87_FSUB_REG   0x2E00ULL
+#define STUB_OFF_X87_FSUBR_REG  0x3080ULL
+#define STUB_OFF_X87_FDIV_REG   0x3300ULL
+#define STUB_OFF_X87_FDIVR_REG  0x3580ULL
+#define STUB_OFF_X87_CMP_MEM    0x3800ULL
+#define STUB_OFF_X87_CMP_REG    0x3A00ULL
+#define STUB_OFF_X87_REG_SIMPLE 0x3C80ULL
+#define STUB_OFF_X87_FSQRT      0x4000ULL
+#define STUB_OFF_X87_FILD32     0x41C0ULL
+#define STUB_OFF_X87_FNSTSW     0x4240ULL
+#define STUB_OFF_X87_FIST32     0x4280ULL
+#define STUB_OFF_X87_FRNDINT    0x4480ULL
+#define STUB_OFF_X87_FLDCW      0x4640ULL
+#define STUB_OFF_X87_FNSTCW     0x4740ULL
+#define STUB_OFF_X87_FWAIT      0x4780ULL
+#define STUB_OFF_X87_LDMXCSR    0x47C0ULL
+#define STUB_OFF_X87_STMXCSR    0x4900ULL
+#define STUB_OFF_X87_FIST64     0x4940ULL
+#define STUB_OFF_X87_FCOMI      0x4B40ULL
+#define STUB_OFF_X87_FILD_EX    0x4DC0ULL
+#define STUB_OFF_X87_MISC       0x4E80ULL
+#define STUB_OFF_X87_TRANS_CONSTS 0x5100ULL
+#define STUB_OFF_X87_FSIN       0x5400ULL
+#define STUB_OFF_X87_FCOS       0x5780ULL
+#define STUB_OFF_X87_FSINCOS    0x5B00ULL
+#define STUB_OFF_X87_FPTAN      0x5E80ULL
+#define STUB_OFF_X87_FPATAN     0x6280ULL
+#define STUB_OFF_X87_F2XM1      0x6700ULL
+#define STUB_OFF_X87_FYL2X      0x6980ULL
+#define STUB_OFF_X87_FYL2XP1    0x6D80ULL
+#define STUB_OFF_X87_FSCALE     0x7100ULL
+#define STUB_OFF_X87_END        0x7a00ULL
+#define STUBS_RESERVED_BYTES    0x8000ULL
+
 #define RSTACK_BYTES (16ULL << 10)
 #define RSTACK_SLOT (32ULL << 10)
 static inline uint64_t engine_off_rstacks(uint32_t cpu) { return OFF_RSTACKS + (uint64_t)cpu * MAX_VIEWS * RSTACK_SLOT; }
@@ -240,6 +348,7 @@ enum {
     SVC_FEX_LINK, // FEX direct branch lazy linker: ELR points to 4 movz/movk words
     SVC_PIC_FILL, // Polymorphic/monomorphic inline PIC one-time way fill: x16 target, ELR points to 4 u32 meta words (off_br, off_gate, pic_slot, is_call)
     SVC_SMC_STALE, // PI_HOT_SMC entry byte/CRC mismatch: ELR points to u64 entry_rip; kills only this stale block and re-translates
+    SVC_STOP_CHECK = 15,
     // x86 events
     SVC_SYSCALL = 16, // x16 next rip
     SVC_SYSRET,
@@ -309,6 +418,11 @@ enum {
     SVC_RDPID = 80, // returns IA32_TSC_AUX (32-bit zero-extended) in x16 without touching flags
     SVC_XGETBV1 = 81, // ECX=1 XGETBV: checks CPUID.(0DH,1):EAX[2] (#GP(0) if absent) and returns XCR0 in EAX:EDX
     SVC_VM3D_HWVSYNC = 82, // EL0 Split-R/X vm3dmp HW-IRQ VSync trap; literal u64 guest RIP follows
+    SVC_X87_FLUSH_D = 83,
+    SVC_LAR = 84,
+    SVC_XSAVE = 85,
+    SVC_XRSTOR = 86,
+    SVC_XSETBV = 87,
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and
@@ -351,6 +465,8 @@ enum {
     HC_IPI_KICK, // a[0] bitmask of target vCPUs in engine needing batched hv_vcpus_exit (0 BQL); a[1] bitmask of targets off-engine needing TCG wake
     HC_RDRAND, // a[0] operand size (2,4,8); r[0] CSPRNG value, r[1] 1 on success (CF=1) or 0 on failure (CF=0)
     HC_VM3D_HWVSYNC, // a[0] view, a[1] hook rip, a[5] cr3 -> r[0] target_rip (0=fallback single-step), r[1] push_rs_zero
+    HC_APIC_KICK,
+    HC_VIEW_INVALIDATE_BATCH,
 };
 
 // Stop reasons for HC_STOP.
@@ -401,7 +517,14 @@ typedef struct {
     uint64_t kernel_gs_base; // +288
     uint64_t rs_top; // +296: reset value for R_RS in the current view
     uint64_t rflags_sys; // +304: every RFLAGS bit except CF PF AF ZF SF OF DF. Bit 1 always set
-    uint64_t rsvd_el0[3];
+    union {
+        uint64_t rsvd_el0[3];
+        struct {
+            uint32_t x87_fast, x87_fast_pad; // +312, guard bits for EL0 x87 stubs
+            uint32_t seg_fast_mask, seg_fast_pad;
+            uint64_t l1_cache_va;
+        };
+    };
 
     // Host request block.
     uint64_t req_a[6]; // +344
@@ -629,6 +752,50 @@ typedef struct {
     // Serializes tryPostVector classification against apic_merge_host() and IRR acceptance. Append-only.
     uint32_t apic_irr_lock;
     uint32_t pad_apic_irr_lock;
+    // Keep hot scaled loads below 32 KiB. The FEX register frame starts at +32768.
+    uint64_t seg_fast_desc[6];
+    uint64_t tsc_aux;
+    uint64_t x87_turbo_tmp[6];
+    uint32_t apic_irr_pending, host_kick_pending;
+    uint64_t irq_ack_gen;
+    uint64_t hv_stimer_deadline_cnt;
+    uint32_t shared_slot_active, shared_slot_key[32];
+    uint32_t kern_pml4_active, kern_pml4_idx[4], kern_pml4_key[4];
+    uint8_t reserved_to_fex[72];
+    uint8_t fex_scratch[16384];
+    uint64_t aes_key_scratch[9][2] __attribute__((aligned(16)));
+    uint32_t shared_pt_epoch, shared_pt_pad;
+    uint64_t shared_pt_cache[256];
+    uint64_t rdrand_buf[64];
+    uint32_t rdrand_left, nobody_home_flood_writes;
+    uint32_t apic_x2apic, apic_id_x2;
+    uint64_t high_direct_base[4], high_direct_end[4];
+#define INV_BATCH_MAX 64u
+    uint32_t inv_count, inv_pad;
+    uint64_t inv_va[INV_BATCH_MAX], inv_meta[INV_BATCH_MAX];
+    // EL1 monitor timing profile, sampled only when profile_el1 != 0 (LC_HVDBT_TALLY / VAG_HVDBT_TALLY):
+    // counter ticks in mon_sync by SVC number, by data-abort kind (0 PT store, 1 shadow fill, 2 device, 3 other),
+    // mon_irq ticks, and shadow fills by VA region (0 user private, 1 shared, 2 kernel, 3 user <4GB).
+    uint32_t profile_el1, pad_profile_el1;
+    uint64_t prof_svc_ticks[128], prof_abort_ticks[4], prof_abort_n[4], prof_irq_ticks, prof_irq_n;
+    uint64_t prof_fill_kind[4];
+    // Lockless EL1 direct-mode Hyper-V STIMER0..3 handoff staging (synced in hvdbt_get_state under BQL).
+    uint64_t hv_stimer_handoff_cfg[4];
+    uint64_t hv_stimer_handoff_cnt[4];
+    uint32_t hv_stimer_handoff_mask, hv_stimer_handoff_pad;
+    // Lockless host->EL1 Hyper-V STIMER0..3 adoption staging (populated by engine_apic_sync_from_host).
+    uint64_t hv_stimer_adopt_cfg[4];
+    uint64_t hv_stimer_adopt_cnt[4];
+    uint32_t hv_stimer_adopt_mask, hv_stimer_adopt_pad;
+    // Lockless host->EL1 SynIC SIMP/SINT snapshot and bidirectional STIMER pending-message handoff.
+    uint64_t hv_synic_simp;
+    uint64_t hv_synic_sint[16];
+    uint32_t hv_synic_valid;
+    uint32_t hv_stimer_handoff_pending_mask;
+    uint64_t hv_stimer_handoff_pending_exp[4];
+    uint32_t hv_stimer_adopt_pending_mask;
+    uint32_t hv_stimer_adopt_pending_pad;
+    uint64_t hv_stimer_adopt_pending_exp[4];
 } EngineCtx;
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {
@@ -655,7 +822,7 @@ _Static_assert((__builtin_offsetof(EngineCtx, t2_saved_fpsr) & 7ULL) == 0 &&
 _Static_assert(__builtin_offsetof(EngineCtx, x87_mode) == 32384ULL &&
                __builtin_offsetof(EngineCtx, x87_res_disabled) == 32388ULL,
                "EngineCtx.x87_mode/x87_res_disabled offsets must remain append-only at 32384/32388");
-_Static_assert(sizeof(EngineCtx) <= 32768, "EngineCtx must stay below the +32 KB per-vCPU scratch region");
+_Static_assert(__builtin_offsetof(EngineCtx, fex_scratch) == 32768, "EngineCtx must stay below the +32 KB per-vCPU scratch region");
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 #define X87_MODE_ACCURATE 0U
 #define X87_MODE_BALANCED 1U
@@ -666,12 +833,25 @@ _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing p
 #define X87_W9_RC03_MASKED (1U << 10) // (fcw & 0x003F) == 0x003F && RC in {0, 3}
 #define X87_W9_PC023_RC03  (1U << 12) // (fcw & 0x003F) == 0x003F && RC in {0, 3} && PC in {0, 2, 3}
 #define X87_W9_MASKED      (1U << 13) // (fcw & 0x003F) == 0x003F
+#define X87_MODE_STRICT X87_MODE_ACCURATE
+#define MON_FP_RES_X87_BIT 1
+#define MON_FP_RELOAD_X87_BIT 3
+#define X87_FAST_ALL_D (1u << 15)
 #define MON_FP_AVX_YMM    (1U << 0) // (cr4 & OSXSAVE) && (xcr0 & 4) && avx_active -> v16..v23 hold ymm0..7_hi
 #define MON_FP_RES_X87    (1U << 1) // compat (legacy32 or WOW64): d8..d15=fp_d[0..7], w8={fsw,fp_tags,fp_top}, w9={fcw,flags,fp_d_valid}
 #define MON_FP_MMX_RES    (1U << 2) // reserved for MMX d16..d23 residency when AVX is inactive in legacy32
 #define MON_FP_RELOAD_X87 (1U << 3) // EL1 touched fp_d or q8..q15; reload d8..d15 in _mon_enter_guest
 
 // Monitor/vectors.s reads these from x18 with fixed offsets.
+#define CTX_X87_FAST_OFFSET 312
+#define CTX_X87_MODE_OFFSET 32384
+#define CTX_MM_OFFSET 4704
+#define CTX_FP_EXP_OFFSET 4768
+#define CTX_FP_TOP_OFFSET 4784
+#define CTX_MXCSR_OFFSET 544
+#define CTX_HYBRID_OFFSET 6416
+#define CTX_VCPU_COUNT_OFFSET 556
+#define CTX_L1_CACHE_OFFSET 328
 #define CTX_CR0_OFFSET 416
 #define CTX_CR4_OFFSET 440
 #define CTX_FP_TOP_WORD_OFFSET 4784
@@ -695,6 +875,29 @@ _Static_assert(__builtin_offsetof(EngineCtx, fp_d) == CTX_FP_D_OFFSET, "update C
 _Static_assert(__builtin_offsetof(EngineCtx, avx_active) == CTX_AVX_ACTIVE_OFFSET, "update CTX_AVX_ACTIVE in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, ymm_hi) == CTX_YMM_HI_OFFSET, "update CTX_YMM_HI in Monitor/vectors.s");
 
+_Static_assert(__builtin_offsetof(EngineCtx, x87_fast) == CTX_X87_FAST_OFFSET, "check x87_fast offset");
+_Static_assert(__builtin_offsetof(EngineCtx, x87_mode) == CTX_X87_MODE_OFFSET, "check x87_mode offset");
+_Static_assert(__builtin_offsetof(EngineCtx, mm) == CTX_MM_OFFSET, "check mm offset");
+_Static_assert(__builtin_offsetof(EngineCtx, fp_exp) == CTX_FP_EXP_OFFSET, "check fp_exp offset");
+_Static_assert(__builtin_offsetof(EngineCtx, fp_top) == CTX_FP_TOP_OFFSET, "check fp_top offset");
+_Static_assert(__builtin_offsetof(EngineCtx, mxcsr) == CTX_MXCSR_OFFSET, "check mxcsr offset");
+_Static_assert(__builtin_offsetof(EngineCtx, hybrid) == CTX_HYBRID_OFFSET, "check hybrid offset");
+_Static_assert(__builtin_offsetof(EngineCtx, vcpu_count) == CTX_VCPU_COUNT_OFFSET, "check vcpu_count offset");
+_Static_assert(__builtin_offsetof(EngineCtx, l1_cache_va) == CTX_L1_CACHE_OFFSET, "check l1_cache_va offset");
+#define CTX_SHARED_SLOT_ACTIVE_OFFSET 32528
+_Static_assert(__builtin_offsetof(EngineCtx, shared_slot_active) == CTX_SHARED_SLOT_ACTIVE_OFFSET, "check shared_slot_active offset");
+#define CTX_SHARED_SLOT_KEY_OFFSET 32532
+_Static_assert(__builtin_offsetof(EngineCtx, shared_slot_key) == CTX_SHARED_SLOT_KEY_OFFSET, "check shared_slot_key offset");
+#define CTX_KERN_PML4_ACTIVE_OFFSET 32660
+_Static_assert(__builtin_offsetof(EngineCtx, kern_pml4_active) == CTX_KERN_PML4_ACTIVE_OFFSET, "check kern_pml4_active offset");
+#define CTX_KERN_PML4_IDX_OFFSET 32664
+_Static_assert(__builtin_offsetof(EngineCtx, kern_pml4_idx) == CTX_KERN_PML4_IDX_OFFSET, "check kern_pml4_idx offset");
+#define CTX_KERN_PML4_KEY_OFFSET 32680
+_Static_assert(__builtin_offsetof(EngineCtx, kern_pml4_key) == CTX_KERN_PML4_KEY_OFFSET, "check kern_pml4_key offset");
+#define CTX_SHARED_PT_EPOCH_OFFSET 49296
+_Static_assert(__builtin_offsetof(EngineCtx, shared_pt_epoch) == CTX_SHARED_PT_EPOCH_OFFSET, "check shared_pt_epoch offset");
+#define CTX_SHARED_PT_CACHE_OFFSET 49304
+_Static_assert(__builtin_offsetof(EngineCtx, shared_pt_cache) == CTX_SHARED_PT_CACHE_OFFSET, "check shared_pt_cache offset");
 // Block table, one entry per translated block, ordered by arm_off because the code cache only grows.
 typedef struct {
     uint64_t rip;
@@ -708,8 +911,48 @@ typedef struct {
 // One x86 instruction boundary inside a block.
 typedef struct {
     uint16_t arm_word;
-    uint16_t rip_off;
+    uint16_t rip_off; // signed displacement from block RIP, including backward folded calls
 } PcMap;
+
+enum {
+    FDEOPT_LOGIC       = 1,  // AND/OR/XOR: result in dst; CF=0, OF=0, AF=0, ZF/SF/PF from dst
+    FDEOPT_ADD         = 2,  // ADD: old = new - s
+    FDEOPT_SUB         = 3,  // SUB: old = new + s
+    FDEOPT_INC         = 4,  // INC: old = new - 1, preserves CF from c->spsr
+    FDEOPT_DEC         = 5,  // DEC: old = new + 1, preserves CF from c->spsr
+    FDEOPT_CONST_EQ    = 6,  // CMP/TEST+JNE fallthrough: ZF=1, PF=1, SF=CF=OF=AF=0
+    FDEOPT_SHL         = 7,  // SHL/SAL $imm (1..bits-1): old in R_PF (FDEOPT_F_OLD_PF) or src
+    FDEOPT_SHR         = 8,  // SHR $imm (1..bits-1)
+    FDEOPT_SAR         = 9,  // SAR $imm (1..bits-1)
+    FDEOPT_IMUL_NO_OVF = 10, // IMUL proven not to overflow: CF=0, OF=0, preserves N/Z/PF/AF
+    FDEOPT_IMUL        = 11, // IMUL dst, src, imm (dst != src): CF=OF=signed overflow, preserves N/Z/PF/AF
+    FDEOPT_MMX_SPILL   = 12, // Deferred MMX store: c->mm[dst&7] = d28, c->fp_exp[dst&7] = 0xFFFF
+    FDEOPT_SHL_CL      = 13, // SHL/SAL %cl: old in R_PF (FDEOPT_F_OLD_PF), count in src (low bits)
+    FDEOPT_SHR_CL      = 14, // SHR %cl
+    FDEOPT_SAR_CL      = 15, // SAR %cl
+    FDEOPT_ROL         = 16, // ROL $imm (1..bits-1): result in dst, preserves SF/ZF/PF/AF (+ OF if n!=1)
+    FDEOPT_ROR         = 17, // ROR $imm (1..bits-1): result in dst, preserves SF/ZF/PF/AF (+ OF if n!=1)
+};
+#define FDEOPT_F_IMM    1u
+#define FDEOPT_F_MEMVAL 0x02u // result kept in R_PF (x21), untouched by safe middle insns
+#define FDEOPT_F_OLD_PF 0x04u // pre-op operand kept in R_PF (x21) for standalone shifts
+#define FDEOPT_F_CF0    0x08u // preceding op cleared CF=0 (for INC/DEC)
+#define FDEOPT_F_CMP    0x10u // CMP (with FDEOPT_SUB) / TEST (with FDEOPT_LOGIC): dst was not written
+#define FDEOPT_REG_PF   16u   // sentinel register encoding: read snapshot from c->x[R_PF]
+#define FDEOPT_REG_AF   17u   // sentinel register encoding: read snapshot from c->x[R_AF]
+
+// Deferred flag reconstruction entry keyed by [arm_lo, arm_hi) word offsets from BlockEntry.arm_off.
+typedef struct {
+    uint16_t arm_lo;
+    uint16_t arm_hi;
+    uint8_t  op;
+    uint8_t  sz;
+    uint8_t  dst;
+    uint8_t  src;
+    uint8_t  flags;
+    uint8_t  pad[3];
+    int32_t  imm;
+} FlagDeopt;
 
 // ---- Hyper-V Enlightenments shared block (OFF_MON_DATA + 0x81000, 16 KiB) ----
 // Shared across Monitor/monitor.c (EL1), CEngine/api_atomics.c, Engine.swift, and Tally.swift.

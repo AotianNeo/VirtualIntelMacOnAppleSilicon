@@ -1402,7 +1402,7 @@ void kmain(uint64_t ram) {
 
 
 def build_and_run_mode(mode: str, bench_only: bool, check_perf: bool = True) -> str:
-    mode_id = {"accurate": 0, "balanced": 1, "unified": 1, "fast": 2}[mode]
+    mode_id = {"strict": 0, "accurate": 0, "balanced": 1, "unified": 1, "fast": 2}[mode]
     with tempfile.TemporaryDirectory(prefix=f"hvdbt-fild64-{mode}-") as td:
         with open(os.path.join(td, "shared_tests.h"), "w") as f:
             f.write(SHARED_TESTS_H)
@@ -1473,7 +1473,7 @@ def build_and_run_mode(mode: str, bench_only: bool, check_perf: bool = True) -> 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--modes", default="unified")
+    ap.add_argument("--modes", default="accurate,balanced,fast")
     ap.add_argument("--bench-only", action="store_true")
     ap.add_argument("--no-perf-gate", action="store_true")
     args = ap.parse_args()

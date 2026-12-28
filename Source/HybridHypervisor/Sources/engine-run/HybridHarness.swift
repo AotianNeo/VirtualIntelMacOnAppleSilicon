@@ -261,9 +261,19 @@ final class HybridHarness {
             has_interrupt_waiting: { _ in HybridHarness.current!.pendingVector },
             wait_for_interrupt: { _, _ in false },
             apic_eoi: { _, _ in },
-            apic_icr: { _, icr in HybridHarness.current!.icrSeen.append(icr) }, apic_tpr: nil, vmport: nil,
-            apic_fast_ipi_wake: nil,
-            qos_sample: nil)
+            apic_icr: { _, icr in HybridHarness.current!.icrSeen.append(icr) },
+            apic_tpr: nil, vmport: nil, apic_fast_ipi_wake: nil,
+            qos_sample: nil,
+            poll_and_ack_interrupt: nil,
+            cpuid_ex: { _, leaf, subleaf, _, _, _, cr4, _, xcr0, _, out in
+                guard let out else { return }
+                out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0
+                if leaf == 1 {
+                    out[2] = (cr4 & (1 << 18)) != 0 ? (1 << 27) : 0
+                } else if leaf == 0xD && subleaf == 0 {
+                    out[1] = (xcr0 & 4) != 0 ? 832 : 576
+                }
+            })
         guard let created = engine_create(&config, &ops) else { return 3 }
         machineOps = ops
         if ProcessInfo.processInfo.environment["ENGINE_HYBRID_SMP"] == "1" { engine_prepare_count(created, 2) }
@@ -323,6 +333,11 @@ final class HybridHarness {
                     FileHandle.standardError.write(Data("host check failed: \(failed)\n".utf8))
                     return 4
                 }
+                if exitCode != 0 {
+                    engine_tally_write(handle)
+                    FileHandle.standardError.write(Data("hybrid guest exited with code \(exitCode) before completing its checks\n".utf8))
+                    return Int32(bitPattern: exitCode)
+                }
                 if deviceWrites == 0 { return 5 }
                 engine_tally_refused(handle, "refused for the test")
                 engine_tally_sample(handle, 0x1234, 0, 0)
@@ -332,7 +347,7 @@ final class HybridHarness {
                 engine_tally_write(handle)
                 let tally = (try? String(contentsOfFile: tallyPath, encoding: .utf8)) ?? ""
                 for reason in [
-                    "unknown opcode", "x87: fcos", "hlt", "far return", "mov cr8", "rdmsr 0x1b", "wrmsr 0x277",
+                    "unknown opcode", "x87 with an exception unmasked or pending", "hlt", "far return", "mov cr8", "rdmsr 0x1b", "wrmsr 0x277",
                     "mmio form", "verr", "BCD adjust"
                 ]
                 where !tally.contains(reason) {
@@ -355,12 +370,12 @@ final class HybridHarness {
                 }
                 // 300 processes ran kernel code and exited, which must not cost the kernel its translations each time.
                 let higher =
-                    tally.split(separator: "\n").first { $0.hasSuffix("a store higher in the tables") }?.split(
+                    tally.split(separator: "\n").first { $0.contains("a store higher in the tables") }?.split(
                         separator: " "
                     ).dropFirst(2).first.flatMap { Int($0) } ?? .max
                 if ProcessInfo.processInfo.environment["LC_HVDBT_NO_SHARE"] != "1", higher > 300 {
                     FileHandle.standardError.write(
-                        Data("kernel blocks died with exiting processes: \\(higher) times\n".utf8))
+                        Data("kernel blocks died with exiting processes: \(higher) times\n".utf8))
                     return 6
                 }
                 // 250,000 stores go to a frame that stopped being a table: only the first may trap.

@@ -12,6 +12,9 @@ public protocol EngineMachine: AnyObject {
     func readMSR(_ msr: UInt32) -> UInt64?
     func writeMSR(_ msr: UInt32, value: UInt64) -> Bool
     func cpuid(leaf: UInt32, subleaf: UInt32) -> (eax: UInt32, ebx: UInt32, ecx: UInt32, edx: UInt32)
+    func cpuidEx(leaf: UInt32, subleaf: UInt32, argsVA: UInt64,
+                 cr3: UInt64, cr0: UInt64, cr4: UInt64, efer: UInt64, xcr0: UInt64, cpl: UInt32)
+        -> (eax: UInt32, ebx: UInt32, ecx: UInt32, edx: UInt32)
     /// Returns the next external interrupt vector the local APIC model would deliver, if any.
     func acknowledgeInterrupt() -> UInt8?
     /// The guest ran `hlt`. Blocks until an interrupt may be pending. False: nothing can ever wake it, the run ends.
@@ -20,6 +23,8 @@ public protocol EngineMachine: AnyObject {
     func apicEOI(vector: UInt8)
     /// An IPI the local APIC model cannot finish alone. High word in bits 63:32.
     func apicICR(_ icr: UInt64)
+    /// Combined poll+ack for Hybrid HC_IRQ to avoid taking the host lock multiple times per interrupt.
+    func pollAndAckInterrupt(canAck: Bool) -> (vector: UInt8?, stillWaiting: Bool)?
     /// Hybrid: CR8/TPR update forwarded directly to QEMU's APIC.
     func apicTPR(_ tpr: UInt8)
     /// Hybrid: VMware backdoor (0x5658) syncing [RAX,RCX,RDX,RBX,RBP,RSI,RDI] directly with QEMU vmport.
@@ -40,6 +45,14 @@ public protocol EngineMachine: AnyObject {
 
 extension EngineMachine {
     public var shouldStopRun: Bool { false }
+    public func cpuidEx(leaf: UInt32, subleaf: UInt32, argsVA: UInt64,
+                        cr3: UInt64, cr0: UInt64, cr4: UInt64, efer: UInt64, xcr0: UInt64, cpl: UInt32)
+        -> (eax: UInt32, ebx: UInt32, ecx: UInt32, edx: UInt32) {
+        cpuid(leaf: leaf, subleaf: subleaf)
+    }
+    public func pollAndAckInterrupt(canAck: Bool) -> (vector: UInt8?, stillWaiting: Bool)? {
+        nil // Use the split callbacks, rechecking stop after polling.
+    }
     public func apicTPR(_ tpr: UInt8) {}
     public func vmport(regs: inout [UInt64], port: UInt16, size: Int, isWrite: Bool) -> Bool { false }
     public func apicFastIpiWake(_ tcgWakeMask: UInt32) {}
@@ -79,6 +92,7 @@ final class CodeCacheGate: @unchecked Sendable {
     var flushing = false
     var flushGeneration: UInt64 = 0
     var engines: [Engine] = []
+    var byIndex: [Engine?] = Array(repeating: nil, count: Int(kMaxVcpus))
     /// Lock-free vCPU handle table indexed by cpuIndex (0..<kMaxVcpus), written once at vCPU setup before any IPI targets it.
     let vcpuHandles = UnsafeMutablePointer<hv_vcpu_t>.allocate(capacity: Int(kMaxVcpus))
     let vcpuRegistered = UnsafeMutablePointer<UInt8>.allocate(capacity: Int(kMaxVcpus))
@@ -158,8 +172,18 @@ public final class Engine {
     private var vtimerMasked = false
     private var vtimerExits = 0
     private var irqLine = false
+    private var lastIrqAckGen: UInt64 = 0
+    private let hltCond = NSCondition()
+    private var hltWoken = false
+    private let apicLock = NSLock()
+    private var apicActive = false
+    // The old shared-APIC-pointer API remains active until an explicit
+    // engine_apic_sync_from_host transfers ownership to the in-VM APIC.
+    private var apicManaged = false
+    private let splitAbove4G: Bool
+    private let ips40: Bool
     private var vtimerOffset: UInt64 = 0
-    /// One past the highest RAM GPA. Below it there can be holes, which `PI_RAM` tells apart.
+    /// End of the guest frame table. Below it there can be holes, which `PI_RAM` tells apart.
     public let ramTop: UInt64
     private let resolvedX87Mode: UInt32
     public var tally: Tally?
@@ -206,17 +230,17 @@ public final class Engine {
         }
         self.options = options
         let environment = ProcessInfo.processInfo.environment
-        let defaultX87Mode: UInt32 = options.hybrid ? 1 : 0 // 0=accurate, 1=balanced, 2=fast
+        let defaultMode: UInt32 = options.hybrid ? UInt32(X87_MODE_BALANCED) : UInt32(X87_MODE_ACCURATE)
         var x87Mode: UInt32 = switch Int(options.x87Mode) {
-        case Int(ENGINE_X87_MODE_ACCURATE): 0
-        case Int(ENGINE_X87_MODE_BALANCED): 1
-        case Int(ENGINE_X87_MODE_FAST): 2
-        default: defaultX87Mode
+        case Int(ENGINE_X87_MODE_ACCURATE): UInt32(X87_MODE_ACCURATE)
+        case Int(ENGINE_X87_MODE_BALANCED): UInt32(X87_MODE_BALANCED)
+        case Int(ENGINE_X87_MODE_FAST): UInt32(X87_MODE_FAST)
+        default: defaultMode
         }
         switch environment["VAG_X87_MODE"] {
-        case "accurate": x87Mode = 0
-        case "balanced": x87Mode = 1
-        case "fast": x87Mode = 2
+        case "accurate", "strict": x87Mode = UInt32(X87_MODE_ACCURATE)
+        case "balanced": x87Mode = UInt32(X87_MODE_BALANCED)
+        case "fast": x87Mode = UInt32(X87_MODE_FAST)
         default: break
         }
         self.resolvedX87Mode = x87Mode
@@ -224,12 +248,25 @@ public final class Engine {
         translatorLock = try TranslationLock()
         gate = CodeCacheGate()
         let below = options.ramBelow4G
-        ramTop = below != 0 && options.ramBytes > below ? (1 << 32) + options.ramBytes - below : options.ramBytes
+        splitAbove4G = below != 0 && options.ramBytes > below
+        let ramEnd = splitAbove4G ? (1 << 32) + options.ramBytes - below : options.ramBytes
+        // Hybrid guests with <= 3 GB RAM place PCI BARs (vga.vram, vmsvga.fifo, headless mailbox) in the 32-bit MMIO hole
+        // above RAM and below 4 GB. Keep pageInfo/ramTop covering at least 4 GB so mapDirect accepts those regions instead
+        // of forcing every framebuffer write through MMIO/TCG fallback.
+        ramTop = options.hybrid ? max(ramEnd, 1 << 32) : ramEnd
         // The monitor's per-frame tables hold 32 GB of frames; see MIRROR_HEAD_OFF and RMAP_HEAD_OFF.
         if ramTop > 32 << 30 { throw EngineError.stop("RAM reaches past GPA 32 GB") }
+        var maxIPA: UInt32 = 36
+        if #available(macOS 13.0, *), hv_vm_config_get_max_ipa_size(&maxIPA) != HV_SUCCESS { maxIPA = 36 }
+        let largeIPA = maxIPA >= 40
+        ips40 = largeIPA
         try hvCheck("hv_vm_create") {
             if #available(macOS 13.0, *) {
                 let config = hv_vm_config_create()
+                if largeIPA {
+                    let result = hv_vm_config_set_ipa_size(config, 40)
+                    if result != HV_SUCCESS { return result }
+                }
                 if #available(macOS 26.0, *),
                    let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "hv_vm_config_set_ipa_granule") {
                     typealias SetGranuleFn = @convention(c) (hv_vm_config_t, UInt32) -> hv_return_t
@@ -264,7 +301,7 @@ public final class Engine {
         priv = try anon(kPrivSize)
         ctx = (priv + Int(kOffCtx)).bindMemory(to: EngineCtx.self, capacity: 1)
         let rwx = hv_memory_flags_t(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)
-        if ramTop > options.ramBytes {
+        if splitAbove4G {
             try hvCheck("hv_vm_map ram below 4 GB") { hv_vm_map(ram, 0, Int(below), rwx) }
             try hvCheck("hv_vm_map ram above 4 GB") { hv_vm_map(ram + Int(below), 1 << 32, Int(options.ramBytes - below), rwx) }
         } else {
@@ -276,8 +313,9 @@ public final class Engine {
         config.priv = priv.assumingMemoryBound(to: UInt8.self)
         config.ram = ram.assumingMemoryBound(to: UInt8.self)
         config.ram_size = ramTop
-        config.ram_below_4g = ramTop > options.ramBytes ? below : 0
+        config.ram_below_4g = splitAbove4G ? below : 0
         config.hybrid = options.hybrid
+        config.x87_mode = resolvedX87Mode
         config.no_bulk_rep = options.hybrid && environment["LC_HVDBT_NO_BULK"] == "1"
         // A host with little RAM beside the guest's (an 8 GB Mac running a 4 GB guest) can't hold the engine's
         // caches too: they push guest RAM into the host's compressor and swap, and a busy guest then spends its
@@ -295,10 +333,14 @@ public final class Engine {
         config.invalidation_membership = true
         config.profile_shift_helpers = environment["LC_HVDBT_PROFILE_SHIFT_HELPERS"] == "1"
         if environment["VIM_HYBRID_HELPER_CENSUS"] == "1" { config.profile_shift_helpers = true }
-        config.inline_shr8 = environment["LC_HVDBT_INLINE_SHR8"] == "1"
-        config.retain_shared_dead = environment["LC_HVDBT_RETAIN_SHARED_DEAD"] == "1"
+        config.inline_shr8 = options.hybrid ? (environment["LC_HVDBT_INLINE_SHR8"] != "0") : (environment["LC_HVDBT_INLINE_SHR8"] == "1")
+        config.retain_shared_dead = options.hybrid ? (environment["LC_HVDBT_RETAIN_SHARED_DEAD"] != "0") : (environment["LC_HVDBT_RETAIN_SHARED_DEAD"] == "1")
         config.profile_compile_inputs = environment["LC_HVDBT_PROFILE_COMPILE_INPUTS"] == "1"
+        config.recip_tables = environment["ENGINE_RECIP_TABLES"] == "1"
         config.page_rep = environment["LC_HVDBT_PAGE_REP"] == "1"
+        config.share_user_pfn = options.hybrid
+            ? (environment["LC_HVDBT_NO_SHARE"] != "1" && environment["ENGINE_SHARE_PFN"] != "0")
+            : environment["ENGINE_SHARE_PFN"] == "1"
         config.no_return_prediction = options.hybrid && environment["LC_HVDBT_NO_RETURN_PREDICTION"] == "1"
         config.all_flags_live = options.hybrid && environment["LC_HVDBT_ALL_FLAGS"] == "1"
         config.keep_kernel_tables = !options.hybrid || environment["LC_HVDBT_KEEP_KPTI"] == "1"
@@ -315,9 +357,11 @@ public final class Engine {
         config.stub_ret_miss = stubs + 0x80
         config.stub_pushf = stubs + 0x100
         config.stub_sahf = stubs + 0x180
+        x86_zydis_register()
         tr_init(&config)
         ctx.pointee.vcpu_count = 1
         gate.engines = [self]
+        gate.byIndex[0] = self
         profPending.initialize(to: 0)
         if tr_profile_enabled() {
             for (name, va) in monSymbols where va >= kPrivVA && va < kPrivVA + kOffMonData {
@@ -347,6 +391,8 @@ public final class Engine {
         ram = first.ram
         priv = first.priv
         ramTop = first.ramTop
+        splitAbove4G = first.splitAbove4G
+        ips40 = first.ips40
         bootTTBR = first.bootTTBR
         ctx = (priv + Int(kOffCtx + UInt64(index) * kCtxSlot)).bindMemory(to: EngineCtx.self, capacity: 1)
         profPending.initialize(to: 0)
@@ -356,6 +402,8 @@ public final class Engine {
         vtimerOffset = first.vtimerOffset
         try hvCheck("set vtimer offset") { hv_vcpu_set_vtimer_offset(vcpu, vtimerOffset) }
         gate.condition.lock()
+        gate.byIndex[Int(index)] = self
+        if first.ctx.pointee.profile_el1 != 0 { ctx.pointee.profile_el1 = 1 }
         gate.engines.append(self)
         gate.condition.unlock()
     }
@@ -460,11 +508,14 @@ public final class Engine {
         let image = try MachOImage(bytes: bytes)
         monSymbols = image.symbols
         image.copy(to: priv, origin: kPrivVA)
-        let stubsBytes = Int(kOffCC - kOffStubs) // 2 MiB: covers all EL0 stubs (0x000..0xfff+)
+        let stubsBytes = Int(kStubsReservedBytes)
         for dstOff in [kOffStubsHi, kOffStubs2, kOffStubs2Hi] {
             memcpy(priv + Int(dstOff), priv + Int(kOffStubs), stubsBytes) // position independent, within ±128 MiB of each half
             sys_icache_invalidate(priv + Int(dstOff), stubsBytes)
         }
+
+        memcpy(priv + Int(kOffConst), engine_recip_table_ptr(), 2 * Int(RECIP_ENTRIES) * MemoryLayout<UInt32>.size)
+        memcpy(priv + Int(kOffConstGf2p8Inv), engine_gf2p8_inv_table_ptr(), 256)
 
         // Static tables for the private slots, 2 MB blocks, shared by every shadow root.
         var next = kOffPT
@@ -510,10 +561,11 @@ public final class Engine {
             case kOffMonText..<kOffMonData: attrs = apEL1RO | uxn  // monitor text: EL1 execute
             case kOffStubs..<(kOffCC + kCCSize), kOffStubs2..<(kOffCC2 + kCCSize): attrs = apEL1RW | pxn  // stubs and code: EL0 execute-only
             case kOffCtx..<kOffCtxEnd, kOffFexL1..<kOffFexL1End: attrs = apRW | uxn | pxn
-            case kOffHash..<kOffRStacks: attrs = apRO | uxn | pxn
+            case kOffHash..<kOffRStacks, kOffSharedHash..<(kOffSharedHash + kSharedHashBytes), kOffConst..<(kOffConst + (2 << 20)):
+                attrs = apRO | uxn | pxn
             default: attrs = apEL1RW | uxn | pxn
             }
-            if off == kOffStubs || off == kOffStubsHi || off == kOffStubs2 || off == kOffStubs2Hi { attrs = apEL1RO | pxn }
+            if off == kOffStubs || off == kOffStubsHi || off == kOffStubs2 || off == kOffStubs2Hi { attrs = apRO | pxn }
             block2M(off).pointee = ipa(off) | block | attrs
             off += 2 << 20
         }
@@ -542,6 +594,9 @@ public final class Engine {
             slot(ramL1, Int((kRamAliasVA + gb) >> 30) & 0x1FF).pointee = gb | block | apEL1RW | uxn | pxn
             gb += 1 << 30
         }
+        guard next <= kOffPT + kPtStaticBytes else {
+            throw EngineError.stop("Static private page tables overflowed PT_STATIC_BYTES")
+        }
         // Handed to the monitor: the root-level descriptors of its private slots.
         let handoff = (priv + Int(kOffMonData) + (1 << 19)).assumingMemoryBound(to: UInt64.self)
         handoff[0] = ipa(privL1) | valid
@@ -566,9 +621,10 @@ public final class Engine {
             throw EngineError.stop("Hybrid hardware TSO requires macOS 15 or later")
         }
         try sys(HV_SYS_REG_MAIR_EL1, 0xFF)
-        // 48-bit VA both ways, 4 KB granule, 16-bit ASIDs from TTBR0, 36-bit IPA.
+        // 48-bit VA both ways, 4 KB granule, 16-bit ASIDs from TTBR0, 36-bit or 40-bit IPA.
+        let ips: UInt64 = ips40 ? 2 : 1
         let tcrLo: UInt64 = 16 | (16 << 16) | (3 << 12) | (1 << 10) | (1 << 8)
-        let tcrHi: UInt64 = (3 << 28) | (1 << 26) | (1 << 24) | (2 << 30) | (1 << 32) | (1 << 36)
+        let tcrHi: UInt64 = (3 << 28) | (1 << 26) | (1 << 24) | (2 << 30) | (ips << 32) | (1 << 36)
         let tcr: UInt64 = tcrLo | tcrHi
         try sys(HV_SYS_REG_TCR_EL1, tcr)
         try sys(HV_SYS_REG_TTBR0_EL1, bootTTBR)
@@ -589,15 +645,17 @@ public final class Engine {
         ctx.pointee.hybrid = options.hybrid ? 1 : 0
         ctx.pointee.x87_mode = resolvedX87Mode // 0=accurate, 1=balanced, 2=fast (contract #255)
         let environment = ProcessInfo.processInfo.environment
-        ctx.pointee.x87_res_disabled = environment["LC_HVDBT_NO_X87_RES"] == "1" ? 1 : 0
+        ctx.pointee.profile_el1 = environment["LC_HVDBT_TALLY"] != nil || environment["VAG_HVDBT_TALLY"] != nil ? 1 : 0
+        let disableResidentX87 = environment["LC_HVDBT_NO_X87_RES"] == "1" || environment["VAG_X87_RES"]?.first == "0"
+        ctx.pointee.x87_res_disabled = disableResidentX87 ? 1 : 0
         ctx.pointee.profile_mmu_observations = latencyTracing || environment["LC_HVDBT_MMU_OBSERVATIONS"] == "1" ? 1 : 0
         ctx.pointee.hybrid_xp_smp = environment["LC_HVDBT_XP_SMP"] == "1" ? 1 : 0
         ctx.pointee.profile_el1_ticks = tr_profile_enabled() ? 1 : 0
-        ctx.pointee.keeper_inactive_guard = environment["LC_HVDBT_KEEPER_INACTIVE_GUARD"] == "1" ? 1 : 0
+        ctx.pointee.keeper_inactive_guard = (options.hybrid ? (environment["LC_HVDBT_KEEPER_INACTIVE_GUARD"] != "0") : (environment["LC_HVDBT_KEEPER_INACTIVE_GUARD"] == "1")) ? 1 : 0
         ctx.pointee.profile_shift_helpers = environment["LC_HVDBT_PROFILE_SHIFT_HELPERS"] == "1" ? 1 : 0
         if environment["VIM_HYBRID_HELPER_CENSUS"] == "1" { ctx.pointee.profile_shift_helpers = 1 }
         ctx.pointee.profile_x87_helpers = environment["VIM_HYBRID_HELPER_CENSUS"] == "1" ? 1 : 0
-        ctx.pointee.pte_same64 = environment["LC_HVDBT_PTE_SAME64"] == "1" ? 1 : 0
+        ctx.pointee.pte_same64 = (options.hybrid ? (environment["LC_HVDBT_PTE_SAME64"] != "0") : (environment["LC_HVDBT_PTE_SAME64"] == "1")) ? 1 : 0
         // hugepages_disabled bitmask:
         //   bit 0 (1): disable 2 MiB L2 Block
         //   bit 1 (2): disable 64 KiB PTE_CONT (fractured large pages)
@@ -609,6 +667,7 @@ public final class Engine {
         if environment["LC_HVDBT_NO_HP_64K"] == "1" { hpDisabled |= 6 }
         ctx.pointee.hugepages_disabled = hpDisabled
         ctx.pointee.global_mon_lock = environment["LC_HVDBT_GLOBAL_MON_LOCK"] == "1" ? 1 : 0
+        ctx.pointee.nobody_home_flood_writes = options.hybrid ? 16 : 0
         ctx.pointee.opt_hot_smc = environment["LC_HVDBT_HOT_SMC"] == "1" ? 1 : 0
         // ENGINE_SHARE: the keeper rule in a test with no fallbacks, as --smp is, so that it runs with vCPUs really side by side.
         ctx.pointee.share_user = (options.hybrid && environment["LC_HVDBT_NO_SHARE"] != "1") || environment["ENGINE_SHARE"] == "1" ? 1 : 0
@@ -619,7 +678,7 @@ public final class Engine {
             let pageInfo = priv + Int(kOffPageInfo)
             let lowFrames = Int(min(options.ramBelow4G != 0 ? options.ramBelow4G : options.ramBytes, options.ramBytes) >> 12)
             memset(pageInfo, Int32(PI_RAM), lowFrames)
-            if ramTop > options.ramBytes { memset(pageInfo + (1 << 20), Int32(PI_RAM), Int((ramTop - (1 << 32)) >> 12)) }
+            if splitAbove4G { memset(pageInfo + (1 << 20), Int32(PI_RAM), Int((ramTop - (1 << 32)) >> 12)) }
         }
         ctx.pointee.df = 1
         ctx.pointee.rflags_sys = 0x202
@@ -635,14 +694,25 @@ public final class Engine {
         ctx.pointee.dr.7 = 0x400
     }
 
+    func enableTally(_ newTally: Tally) {
+        tally = newTally
+        gate.condition.lock()
+        for engine in gate.engines { engine.ctx.pointee.profile_el1 = 1 }
+        gate.condition.unlock()
+        tr_set_timing(true)
+    }
+
     // ---- Hyper-V Enlightenments shared block at OFF_MON_DATA + 0x81000 (16 KiB) ----
     static let hvSharedOffset = Int(kOffMonData) + 0x81000
-    static let hvSharedMagic: UInt64 = 0x4856_454E_4C49_4748 // "HVENLIGH"
-    static let hvSharedVersion: UInt32 = 1
+    static let hvSharedSize = Int(HV_SHARED_SIZE)
+    static let hvSharedMagic: UInt64 = HV_SHARED_MAGIC
+    static let hvSharedVersion: UInt32 = UInt32(HV_SHARED_VERSION)
     static let hvCpuBaseOffset = 64
     static let hvCpuStride = 192
 
-    func initHyperVSharedBlock() {
+    public func initHyperVSharedBlock() {
+        gate.hvSyncLock.lock()
+        defer { gate.hvSyncLock.unlock() }
         let base = priv + Self.hvSharedOffset
         if base.load(fromByteOffset: 0, as: UInt64.self) == Self.hvSharedMagic { return }
         guard let machine else { return }
@@ -664,7 +734,16 @@ public final class Engine {
         gate.hvSyncLock.unlock()
     }
 
-    func syncHyperVFromHost(_ state: EngineHyperVState, mask: UInt32) {
+    public func hyperVState() -> EngineHyperVState {
+        if cpuIndex == 0 { initHyperVSharedBlock() }
+        var state = EngineHyperVState()
+        engine_hv_get_state(priv, cpuIndex, &state)
+        return state
+    }
+
+    public func syncHyperVFromHost(_ state: EngineHyperVState, mask: UInt32) {
+        if cpuIndex == 0 { initHyperVSharedBlock() }
+        guard mask != 0 else { return }
         gate.hvSyncLock.lock()
         var s = state
         engine_hv_sync_from_host(priv, cpuIndex, &s, mask)
@@ -702,6 +781,19 @@ public final class Engine {
     var translatorWaits: UInt64 = 0
     var translatorWaitTicks: UInt64 = 0
     var invalidations: UInt64 = 0, invalidationWaitTicks: UInt64 = 0, invalidationTicks: UInt64 = 0 // HC_VIEW_INVALIDATE_VA, for the tally
+    var translatorBusyReplies: UInt64 = 0
+    /// Waits for the translator like lockTranslator, but gives up, returning false, once this vCPU has an interrupt
+    /// due: QEMU's line, a posted vector, or the APIC timer. Blocks on the lock's condvar so `unlock()` wakes it
+    /// immediately while periodic wakeups still let pending interrupts preempt long contention bursts.
+    private func lockTranslatorUnlessInterrupt() -> Bool {
+        if translatorLock.tryLock() { return true }
+        let start = mach_absolute_time()
+        defer { translatorWaits &+= 1; translatorWaitTicks &+= mach_absolute_time() &- start }
+        return translatorLock.lockUnless(timeoutNanos: 100_000) {
+            engine_ctx_irq_due(ctx, mach_absolute_time() &- vtimerOffset)
+        }
+    }
+
     private func lockTranslator() {
         if translatorLock.tryLock() { return }
         let start = mach_absolute_time()
@@ -715,6 +807,8 @@ public final class Engine {
         defer { gate.leave() }
         while true {
             // The hypervisor forgets a pending interrupt at each exit, so the line is held here until the monitor takes it.
+            // hv_vcpus_exit does not latch a kick received between calls to hv_vcpu_run.
+            if engine_ctx_take_host_kick(ctx) { irqLine = true }
             if irqLine { hv_vcpu_set_pending_interrupt(vcpu, HV_INTERRUPT_TYPE_IRQ, true) }
             inVCPURun = true
             let entered = mach_absolute_time()
@@ -723,6 +817,10 @@ public final class Engine {
             ticksInVCPU &+= left &- entered
             inVCPURun = false
             if r != HV_SUCCESS { throw EngineError.hypervisor("hv_vcpu_run", r) }
+            if ctx.pointee.irq_ack_gen != lastIrqAckGen {
+                lastIrqAckGen = ctx.pointee.irq_ack_gen
+                irqLine = false
+            }
             exitCount += 1
             switch vcpuExit.pointee.reason {
             case HV_EXIT_REASON_EXCEPTION:
@@ -812,6 +910,10 @@ public final class Engine {
                     hv_vcpu_get_reg(vcpu, HV_REG_LR, &lrAtKick)
                 }
                 if options.hybrid {
+                    if ctx.pointee.apic_enabled != 0 {
+                        irqLine = true
+                        continue
+                    }
                     let hasFastIpi = engine_ctx_has_fast_ipi(ctx)
                     let line = machine?.hasInterruptWaiting() ?? false
                     engine_ctx_set_irq_line(ctx, line)
@@ -827,6 +929,63 @@ public final class Engine {
                 irqLine = true
                 continue
             case HV_EXIT_REASON_VTIMER_ACTIVATED:
+                if options.hybrid && ctx.pointee.apic_enabled != 0 {
+                    vtimerExits += 1
+                    _ = machine?.qosSample(hltEnter: false, hltExit: false)
+                    // Hybrid in-VM APIC + EL1 Hyper-V STIMER (direct & SynIC message modes):
+                    // deliver expired APIC timer directly here, and enter mon_irq whenever an
+                    // EL1 STIMER is due (mon_irq runs hv_stimer_check() and rearms
+                    // CNTV_CVAL_EL0 cleanly with zero HC_IRQ round-trip and zero BQL).
+                    let now = mach_absolute_time() &- vtimerOffset
+                    let deadline = ctx.pointee.apic_deadline_cnt
+                    let lvt = ctx.pointee.apic_lvt_timer
+                    let masked = (lvt & 0x10000) != 0
+                    var fired = false
+                    var nextApic: UInt64 = 0
+                    if deadline != 0 && now >= deadline {
+                        if !masked {
+                            engine_ctx_post_vector(ctx, UInt8(truncatingIfNeeded: lvt), false)
+                            fired = true
+                        }
+                        ctx.pointee.stat_apic_timer &+= 1
+                        if ((lvt >> 17) & 3) == 1 && ctx.pointee.apic_tmict != 0 {
+                            let ticks = UInt64(ctx.pointee.apic_tmict) << UInt64(ctx.pointee.apic_timer_shift)
+                            let period = (ticks * 3 / 125) | 1
+                            var next = deadline &+ period
+                            if next <= now { next = now &+ period }
+                            ctx.pointee.apic_timer_start_cnt = next &- period
+                            ctx.pointee.apic_deadline_cnt = next
+                            if !masked { nextApic = next }
+                        } else {
+                            ctx.pointee.apic_deadline_cnt = 0
+                        }
+                    } else if deadline != 0 && !masked {
+                        nextApic = deadline
+                    }
+                    let stimerDl = ctx.pointee.hv_stimer_deadline_cnt
+                    if stimerDl != 0 && now >= stimerDl {
+                        hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, 2)
+                        fired = true
+                    } else {
+                        let best: UInt64
+                        if nextApic != 0 && stimerDl != 0 {
+                            best = min(nextApic, stimerDl)
+                        } else {
+                            best = nextApic != 0 ? nextApic : stimerDl
+                        }
+                        if best != 0 {
+                            hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CVAL_EL0, best)
+                            hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, 1)
+                        } else {
+                            hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, 2)
+                        }
+                    }
+                    hv_vcpu_set_vtimer_mask(vcpu, false)
+                    vtimerMasked = false
+                    if fired { irqLine = true }
+                    _ = machine?.qosSample(hltEnter: false, hltExit: false)
+                    continue
+                }
                 // The APIC or Hyper-V direct STIMER compare fired. The monitor rearms it during the IRQ it now takes, then HC_IRQ unmasks.
                 hv_vcpu_set_vtimer_mask(vcpu, true)
                 vtimerMasked = true
@@ -881,12 +1040,27 @@ public final class Engine {
         let c = ctx
         // The translator's tables are one set for the VM. Taken here, in the slow path of a host exit that costs far more.
         let isTranslate = code == Int(HC_TRANSLATE)
-        let translating = isTranslate || code == Int(HC_SMC) || code == Int(HC_VIEW_INVALIDATE_VA) || code == Int(HC_VIEW_FORGET) || code == Int(HC_VIEW_DROP) || code == Int(HC_CALL_TAIL)
+        let invalidating = code == Int(HC_VIEW_INVALIDATE_VA) || code == Int(HC_VIEW_INVALIDATE_BATCH)
+        let translating = isTranslate || code == Int(HC_SMC) || invalidating || code == Int(HC_VIEW_FORGET) || code == Int(HC_VIEW_DROP) || code == Int(HC_CALL_TAIL)
         var cacheWasReset = false
         var lockHeld = false
-        let parFastTranslate = isTranslate && severalVCPUs && (c.pointee.req_a.4 == 0) && tr_par_enabled()
+        let single = isTranslate && (c.pointee.req_a.4 & 1) != 0
+        let interruptible = isTranslate && (c.pointee.req_a.4 & 2) != 0
+        let parFastTranslate = isTranslate && severalVCPUs && !single && tr_par_enabled()
+        // Once a translation has prepared per-thread state, always finish
+        // committing it. Interruptible waits are safe before that point.
+        func acquireForTranslation() -> Bool {
+            if !interruptible {
+                lockTranslator()
+                return true
+            }
+            if lockTranslatorUnlessInterrupt() { return true }
+            c.pointee.req_r = (0, 0, 0, UInt64(TR_BUSY))
+            translatorBusyReplies &+= 1
+            return false
+        }
         if isTranslate && severalVCPUs && !parFastTranslate {
-            lockTranslator()
+            guard acquireForTranslation() else { return nil }
             lockHeld = true
             while tr_needs_flush() {
                 lockHeld = false
@@ -897,7 +1071,7 @@ public final class Engine {
                 lockHeld = true
             }
         } else if translating && !parFastTranslate {
-            let start = code == Int(HC_VIEW_INVALIDATE_VA) ? mach_absolute_time() : 0
+            let start = invalidating ? mach_absolute_time() : 0
             lockTranslator()
             lockHeld = true
             if start != 0 { invalidationWaitTicks &+= mach_absolute_time() &- start }
@@ -912,14 +1086,13 @@ public final class Engine {
             let cr3 = c.pointee.req_a.5
             let cpl = Int32(c.pointee.cpl)
             let compat = c.pointee.compat != 0
-            let single = c.pointee.req_a.4 != 0
             var walkMode: UInt32 = 0
             if (c.pointee.efer & (1 << 10)) == 0 { walkMode |= UInt32(TR_WALK_LEGACY32) }
             if (c.pointee.cr4 & (1 << 5)) != 0 { walkMode |= UInt32(TR_WALK_PAE) }
             if (c.pointee.cr4 & (1 << 4)) != 0 { walkMode |= UInt32(TR_WALK_PSE) }
             if (c.pointee.efer & (1 << 11)) != 0 { walkMode |= UInt32(TR_WALK_NXE) }
             if (c.pointee.cr0 & 0xC) != 0 { walkMode |= UInt32(TR_WALK_FP_TRAP) }
-            if (c.pointee.cr4 & (1 << 18)) != 0 && (c.pointee.xcr0 & 6) == 6 {
+            if options.tzcntLzcnt && (c.pointee.cr4 & (1 << 18)) != 0 && (c.pointee.xcr0 & 6) == 6 {
                 walkMode |= UInt32(TR_WALK_AVX)
             }
             tr_set_walk_mode(walkMode)
@@ -934,7 +1107,11 @@ public final class Engine {
                     var r = TrResult()
                     // 1-lock parallel fast path: probe lock-free and prepare (AOT or decode+DAG+emit) BEFORE taking translatorLock!
                     let prepared = tr_translate_try_prepare_unlocked(view, cr3, cpl, compat, rip)
-                    lockTranslator()
+                    if prepared {
+                        lockTranslator()
+                    } else if !acquireForTranslation() {
+                        return nil
+                    }
                     lockHeld = true
                     if !prepared {
                         // Fast hit, dead-block reuse, unprotected frame, or cache-full: resolve under single lock!
@@ -1017,7 +1194,7 @@ public final class Engine {
             }
             if let tally, c.pointee.cpl == 3, (c.pointee.efer & (1 << 10)) != 0, tr_stats().blocks != coldBefore { tally.coldUserBlock(rip: rip, cr3: cr3) }
             if result.fetch_fault_va != 0 {
-                c.pointee.req_r.1 = result.fetch_fault_va + 1
+                c.pointee.req_r = (0, result.fetch_fault_va &+ 1, 0, 0)
                 if needPost { lockHeld = false; translatorLock.unlock(); tr_translate_post() }
                 return nil
             }
@@ -1030,7 +1207,7 @@ public final class Engine {
                 return nil
             }
             c.pointee.req_r.0 = result.arm
-            c.pointee.req_r.1 = 0
+            c.pointee.req_r.1 = result.frames.1 == ~0 ? 0 : result.page1
             c.pointee.req_r.2 = result.frames.0 == ~0 ? 0 : result.frames.0 | 1
             c.pointee.req_r.3 = result.frames.1 == ~0 ? 0 : result.frames.1 | 1
             if !single {
@@ -1059,6 +1236,22 @@ public final class Engine {
             let start = mach_absolute_time()
             defer { invalidations &+= 1; invalidationTicks &+= mach_absolute_time() &- start }
             _ = tr_invalidate_view_va(Int32(c.pointee.req_a.0), c.pointee.req_a.1, UInt32(c.pointee.req_a.2), c.pointee.req_a.3 != 0, c.pointee.req_a.4 != 0)
+        case Int(HC_VIEW_INVALIDATE_BATCH):
+            let start = mach_absolute_time()
+            let count = min(c.pointee.inv_count, UInt32(INV_BATCH_MAX))
+            defer { invalidations &+= UInt64(count); invalidationTicks &+= mach_absolute_time() &- start }
+            if count > 0 {
+                withUnsafePointer(to: &c.pointee.inv_va) { vaPtr in
+                    withUnsafePointer(to: &c.pointee.inv_meta) { metaPtr in
+                        vaPtr.withMemoryRebound(to: UInt64.self, capacity: Int(INV_BATCH_MAX)) { vas in
+                            metaPtr.withMemoryRebound(to: UInt64.self, capacity: Int(INV_BATCH_MAX)) { metas in
+                                _ = tr_invalidate_view_va_batch(vas, metas, count)
+                            }
+                        }
+                    }
+                }
+            }
+            c.pointee.inv_count = 0
         case Int(HC_YIELD):
             let waitTicks = c.pointee.req_a.1
             if waitTicks > 5 * 24_000_000 && (waitTicks % (5 * 24_000_000)) < 500_000 {
@@ -1081,7 +1274,7 @@ public final class Engine {
             if (c.pointee.cr4 & (1 << 4)) != 0 { walkMode |= UInt32(TR_WALK_PSE) }
             if (c.pointee.efer & (1 << 11)) != 0 { walkMode |= UInt32(TR_WALK_NXE) }
             if (c.pointee.cr0 & 0xC) != 0 { walkMode |= UInt32(TR_WALK_FP_TRAP) }
-            if (c.pointee.cr4 & (1 << 18)) != 0 && (c.pointee.xcr0 & 6) == 6 {
+            if options.tzcntLzcnt && (c.pointee.cr4 & (1 << 18)) != 0 && (c.pointee.xcr0 & 6) == 6 {
                 walkMode |= UInt32(TR_WALK_AVX)
             }
             tr_set_walk_mode(walkMode)
@@ -1136,12 +1329,62 @@ public final class Engine {
             let ok = machine?.writeMSR(msr, value: c.pointee.req_a.1) ?? false
             c.pointee.req_r.1 = ok ? 0 : 1
         case Int(HC_CPUID):
+            let leaf = UInt32(truncatingIfNeeded: c.pointee.req_a.0)
+            let subleaf = UInt32(truncatingIfNeeded: c.pointee.req_a.1)
             let v =
-                machine?.cpuid(
-                    leaf: UInt32(truncatingIfNeeded: c.pointee.req_a.0),
-                    subleaf: UInt32(truncatingIfNeeded: c.pointee.req_a.1)) ?? (0, 0, 0, 0)
+                machine?.cpuidEx(
+                    leaf: leaf,
+                    subleaf: subleaf,
+                    argsVA: c.pointee.req_a.2,
+                    cr3: c.pointee.cr3,
+                    cr0: c.pointee.cr0,
+                    cr4: c.pointee.cr4,
+                    efer: c.pointee.efer,
+                    xcr0: c.pointee.xcr0,
+                    cpl: c.pointee.cpl) ?? (0, 0, 0, 0)
             c.pointee.req_r = (UInt64(v.0), UInt64(v.1), UInt64(v.2), UInt64(v.3))
         case Int(HC_HLT):
+            if options.hybrid && c.pointee.apic_enabled != 0 {
+                // In-engine HLT sleep with zero BQL, zero TCG fallback, and microsecond wakeup on MSI, IPI, timer, or boundary stop.
+                let deadlineCnt = c.pointee.req_a.1
+                var qosCapNanos = machine?.qosSample(hltEnter: true, hltExit: false) ?? 0
+                gate.leave()
+                engine_burst_halt()
+                hltCond.lock()
+                while !hltWoken && !engine_ctx_stop_requested(c) {
+                    let now = mach_absolute_time() &- vtimerOffset
+                    if engine_ctx_irq_due(c, now) { break }
+                    var waitNanos: UInt64 = 0
+                    var hasDeadline = false
+                    if deadlineCnt != 0 {
+                        if now >= deadlineCnt { break }
+                        let deltaTicks = min(deadlineCnt &- now, 24_000_000 * 60)
+                        waitNanos = deltaTicks * 125 / 3
+                        hasDeadline = true
+                    }
+                    if qosCapNanos != 0 && (!hasDeadline || qosCapNanos < waitNanos) {
+                        let timedOut = !hltCond.wait(until: Date(timeIntervalSinceNow: Double(qosCapNanos) / 1e9))
+                        if timedOut {
+                            hltCond.unlock()
+                            qosCapNanos = machine?.qosSample(hltEnter: true, hltExit: false) ?? 0
+                            hltCond.lock()
+                            continue
+                        }
+                    } else if hasDeadline {
+                        if !hltCond.wait(until: Date(timeIntervalSinceNow: Double(waitNanos) / 1e9)) { break }
+                    } else {
+                        hltCond.wait()
+                    }
+                }
+                hltWoken = false
+                hltCond.unlock()
+                engine_burst_resume()
+                gate.enter()
+                _ = machine?.qosSample(hltEnter: false, hltExit: true)
+                c.pointee.req_r.0 = ~0
+                c.pointee.req_r.1 = 0
+                return nil
+            }
             guard let machine else { throw EngineError.stop("hlt with no machine attached") }
             if options.hybrid {
                 var deadlineNanos: UInt64 = 0
@@ -1285,19 +1528,89 @@ public final class Engine {
                 machine?.apicFastIpiWake(tcgWakeMask)
             }
         case Int(HC_RDRAND):
-            let rawSz = Int(c.pointee.req_a.0)
-            let sz = (rawSz == 2 || rawSz == 4 || rawSz == 8) ? rawSz : 8
-            var rnd: UInt64 = 0
-            let ok = withUnsafeMutableBytes(of: &rnd) { buf in
-                engine_csprng_fill(buf.baseAddress, sz)
+            // getentropy accepts at most 256 bytes. Publish the cached words
+            // only after both calls succeed, preserving CF=0 on failure.
+            let ok = withUnsafeMutableBytes(of: &c.pointee.rdrand_buf) { buf in
+                engine_csprng_fill(buf.baseAddress, 256) && engine_csprng_fill(buf.baseAddress! + 256, 256)
             }
-            c.pointee.req_r.0 = ok ? rnd : 0
+            c.pointee.rdrand_left = ok ? 63 : 0
+            c.pointee.req_r.0 = ok ? c.pointee.rdrand_buf.63 : 0
             c.pointee.req_r.1 = ok ? 1 : 0
+        case Int(HC_APIC_KICK):
+            gate.condition.lock()
+            let targets = gate.byIndex
+            gate.condition.unlock()
+            let rawMask = c.pointee.req_a.0
+            let vec = UInt8(truncatingIfNeeded: c.pointee.req_a.1)
+            if rawMask & (rawMask &- 1) == 0 {
+                // Fast path: single-target Fixed IPI (99% of remote IPIs) — zero heap allocation, single uncontended lock.
+                let idx = rawMask.trailingZeroBitCount
+                if idx < targets.count, let target = targets[idx] {
+                    c.pointee.req_r.0 = target.tryPostVector(vec, level: false).handled ? 0 : 1
+                } else {
+                    c.pointee.req_r.0 = 1
+                }
+                return nil
+            }
+            // Multi-target IPI: lock targets in ascending CPU index order without heap allocation.
+            var mask = rawMask
+            var lockedMask: UInt64 = 0
+            var allActive = true
+            while mask != 0 {
+                let idx = mask.trailingZeroBitCount
+                mask &= mask &- 1
+                guard idx < targets.count, let target = targets[idx] else {
+                    allActive = false
+                    break
+                }
+                target.apicLock.lock()
+                lockedMask |= (1 &<< idx)
+                if !target.apicActive {
+                    allActive = false
+                    break
+                }
+            }
+            if allActive {
+                var postMask = rawMask
+                while postMask != 0 {
+                    let idx = postMask.trailingZeroBitCount
+                    postMask &= postMask &- 1
+                    if let target = targets[idx] {
+                        engine_ctx_post_vector(target.ctx, vec, false)
+                    }
+                }
+            }
+            var unlockMask = lockedMask
+            while unlockMask != 0 {
+                let idx = 63 &- unlockMask.leadingZeroBitCount
+                unlockMask &= ~(1 &<< idx)
+                targets[idx]?.apicLock.unlock()
+            }
+            if allActive {
+                var wakeMask = rawMask
+                while wakeMask != 0 {
+                    let idx = wakeMask.trailingZeroBitCount
+                    wakeMask &= wakeMask &- 1
+                    targets[idx]?.apicWake()
+                }
+                c.pointee.req_r.0 = 0
+            } else {
+                c.pointee.req_r.0 = 1
+            }
         case Int(HC_BOUNDARY):
             if !options.hybrid && severalVCPUs && machine?.shouldStopRun != true { // a cache reset keeps this vCPU in the monitor; an explicit machine stop does not
                 gate.leave()
                 gate.enter()
                 return nil
+            }
+            // In hybrid mode exit_check skips HC_IRQ while stopping; clear any latched kick line so
+            // re-entry does not take a spurious virtual IRQ (hvdbt_run re-arms irq_line if needed).
+            if options.hybrid {
+                irqLine = false
+                if vtimerMasked {
+                    vtimerMasked = false
+                    hv_vcpu_set_vtimer_mask(vcpu, false)
+                }
             }
             boundaryRIP = c.pointee.req_a.0
             tally?.boundary(rip: boundaryRIP, cpl: c.pointee.cpl, cr3: c.pointee.cr3)
@@ -1331,19 +1644,27 @@ public final class Engine {
             if options.hybrid {
                 // QEMU's APIC keeps a vector until it is taken, so take one only when it can go in at once. The monitor comes back here when IF opens.
                 c.pointee.req_r.0 = ~0
-                // When req_a.0 == 0, mon_irq only needed a host exit to drop Hypervisor.framework's level-asserted virtual IRQ line;
-                // HV_EXIT_REASON_CANCELED already refreshed c->irq_line without extra BQL contention.
-                if c.pointee.req_a.0 != 0 {
-                    // Lower the line before asking, so a device's kick in between either sets it again or is seen by the question.
+                // A pure line-drop exit needs no host APIC poll. Clear the
+                // old line before polling so a concurrent kick survives.
+                if c.pointee.req_a.0 != 0 || (c.pointee.apic_enabled != 0 && c.pointee.irq_line != 0) {
                     engine_ctx_set_irq_line(c, false)
-                    let line = machine?.hasInterruptWaiting() ?? false
-                    if line { engine_ctx_set_irq_line(c, true) }
-                    if line && c.pointee.irq_pending == 0 && c.pointee.rflags_sys & 0x200 != 0
-                        && c.pointee.stop_requested == 0 && !(machine?.shouldStopRun ?? false)
-                    {
-                        if let vector = machine?.acknowledgeInterrupt() { c.pointee.req_r.0 = UInt64(vector) }
-                        engine_ctx_set_irq_line(c, false)
-                        if machine?.hasInterruptWaiting() ?? false { engine_ctx_set_irq_line(c, true) }
+                    let canAck = c.pointee.req_a.0 != 0 && c.pointee.irq_pending == 0
+                        && c.pointee.rflags_sys & 0x200 != 0 && !engine_ctx_stop_requested(c)
+                        && !(machine?.shouldStopRun ?? false)
+                    if let result = machine?.pollAndAckInterrupt(canAck: canAck) {
+                        if let vector = result.vector { c.pointee.req_r.0 = UInt64(vector) }
+                        if result.stillWaiting { engine_ctx_set_irq_line(c, true) }
+                    } else if let machine, machine.hasInterruptWaiting() {
+                        // Legacy poll may synchronously request a stop. Never
+                        // acknowledge on its behalf once it requested one.
+                        if canAck && !engine_ctx_stop_requested(c) && !machine.shouldStopRun {
+                            if let vector = machine.acknowledgeInterrupt() {
+                                c.pointee.req_r.0 = UInt64(vector)
+                            }
+                            if machine.hasInterruptWaiting() { engine_ctx_set_irq_line(c, true) }
+                        } else {
+                            engine_ctx_set_irq_line(c, true)
+                        }
                     }
                 }
             } else if let vector = machine?.acknowledgeInterrupt() {
@@ -1373,7 +1694,7 @@ public final class Engine {
                 3: "split locked access", 4: "mmio form: pair, atomic or SIMD to a device", 5: "split store on a page table",
                 7: "16 or 32-bit iret", 8: "entering compatibility mode with a segment only TCG runs", 9: "TF set",
                 10: "CR0 write: paging, protection or WP off", 11: "CR4 write: unsupported bit", 13: "segment load only TCG runs in compatibility mode",
-                14: "unmasked SSE exceptions", 15: "split access across a device page", 18: "far transfer through a gate, to 16-bit code or with a 16-bit operand", 19: "stack or frame outside RAM", 16: "x87 with an exception unmasked or pending", 17: "x87 area on a device", 20: "32-bit task or 16-bit IDT gate",
+                14: "unmasked SSE exceptions", 15: "split access across a device page", 18: "far transfer through a gate, to 16-bit code or with a 16-bit operand", 19: "stack or frame outside RAM", 16: "x87 with an exception unmasked or pending", 17: "x87 area on a device", 20: "fsin/fcos range or 32-bit task/16-bit IDT gate",
             ]
             return names[a.2] ?? "unsupported case \(a.2)"
         default:
@@ -1477,12 +1798,26 @@ public final class Engine {
     /// The host address of a RAM GPA.
     public func host(_ gpa: UInt64) -> UnsafeMutableRawPointer? {
         guard gpa < ramTop, (priv + Int(kOffPageInfo)).load(fromByteOffset: Int(gpa >> 12), as: UInt8.self) & UInt8(PI_RAM) != 0 else { return nil }
-        return ram + Int(ramTop > options.ramBytes && gpa >= 1 << 32 ? gpa - (1 << 32) + options.ramBelow4G : gpa)
+        return ram + Int(splitAbove4G && gpa >= 1 << 32 ? gpa - (1 << 32) + options.ramBelow4G : gpa)
     }
 
     public func mapDirect(gpa: UInt64, host: UnsafeMutableRawPointer, bytes: UInt64) -> Bool {
-        // A frame must fit within page_info (covers [0, PRIV_IPA) = 60 GB < 64 GB table), and must not be RAM already.
-        guard gpa <= kPrivIPA, bytes <= kPrivIPA - gpa else { return false }
+        guard bytes != 0, gpa &+ bytes > gpa else { return false }
+        if gpa + bytes > kPrivIPA {
+            // Low PCI BARs retain the existing page_info representation.
+            // Only high mappings need one of the four range slots.
+            guard gpa >= kPrivIPA + kPrivSize, gpa + bytes <= (UInt64(1) << (ips40 ? 40 : 36)) else { return false }
+            let rwx = hv_memory_flags_t(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)
+            return withUnsafeMutableBytes(of: &firstContext.pointee.high_direct_end) { raw in
+                let ends = raw.bindMemory(to: UInt64.self)
+                guard let slot = ends.firstIndex(of: 0), hv_vm_map(host, gpa, Int(bytes), rwx) == HV_SUCCESS else { return false }
+                withUnsafeMutableBytes(of: &firstContext.pointee.high_direct_base) {
+                    $0.bindMemory(to: UInt64.self)[slot] = gpa
+                }
+                ends[slot] = gpa + bytes
+                return true
+            }
+        }
         let pageInfo = (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self)
         for frame in stride(from: gpa >> 12, to: (gpa + bytes) >> 12, by: 1) where pageInfo[Int(frame)] & UInt8(PI_RAM) != 0 { return false }
         let rwx = hv_memory_flags_t(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)
@@ -1492,10 +1827,21 @@ public final class Engine {
     }
 
     public func remapDirect(gpa: UInt64, host: UnsafeMutableRawPointer, bytes: UInt64) -> Bool {
-        guard gpa <= kPrivIPA, bytes <= kPrivIPA - gpa, bytes > 0 else { return false }
+        guard bytes != 0, gpa &+ bytes > gpa else { return false }
+        let high = gpa + bytes > kPrivIPA
+        if high {
+            let mapped = withUnsafeBytes(of: firstContext.pointee.high_direct_base) { rawBases in
+                withUnsafeBytes(of: firstContext.pointee.high_direct_end) { rawEnds in
+                    let bases = rawBases.bindMemory(to: UInt64.self)
+                    let ends = rawEnds.bindMemory(to: UInt64.self)
+                    return bases.indices.contains { bases[$0] <= gpa && gpa + bytes <= ends[$0] }
+                }
+            }
+            if !mapped { return false }
+        }
         let pageInfo = (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self)
         let startFrame = gpa >> 12
-        let endFrame = (gpa + bytes) >> 12
+        let endFrame = high ? startFrame : (gpa + bytes) >> 12
         for frame in stride(from: startFrame, to: endFrame, by: 1) where pageInfo[Int(frame)] & UInt8(PI_RAM) != 0 {
             return false
         }
@@ -1527,7 +1873,7 @@ public final class Engine {
             gate.condition.broadcast()
             gate.condition.unlock()
         }
-        var hadDirect = false
+        var hadDirect = high
         for frame in stride(from: startFrame, to: endFrame, by: 1) {
             if pageInfo[Int(frame)] & UInt8(PI_DIRECT) != 0 { hadDirect = true; break }
         }
@@ -1565,9 +1911,22 @@ public final class Engine {
 
     public func unmapDirect(gpa: UInt64, bytes: UInt64) {
         let pageInfo = (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self)
-        let end = min(gpa &+ bytes, kPrivIPA)
-        if gpa < end {
+        guard bytes != 0, gpa &+ bytes > gpa else { return }
+        let end = gpa + bytes
+        if end <= kPrivIPA {
             for frame in stride(from: gpa >> 12, to: end >> 12, by: 1) { pageInfo[Int(frame)] &= ~UInt8(PI_DIRECT) }
+        } else {
+            let removed = withUnsafeMutableBytes(of: &firstContext.pointee.high_direct_base) { rawBases in
+                withUnsafeMutableBytes(of: &firstContext.pointee.high_direct_end) { rawEnds in
+                    let bases = rawBases.bindMemory(to: UInt64.self)
+                    let ends = rawEnds.bindMemory(to: UInt64.self)
+                    guard let slot = bases.indices.first(where: { bases[$0] == gpa && ends[$0] == end }) else { return false }
+                    ends[slot] = 0
+                    bases[slot] = 0
+                    return true
+                }
+            }
+            if !removed { return }
         }
         gate.condition.lock()
         let engines = gate.engines
@@ -1588,7 +1947,8 @@ public final class Engine {
     }
 
     /// Any thread: guest RAM was written other than by this engine. See `engine_note_write`.
-    public func noteWrite(gpa: UInt64, bytes: UInt64) {
+    @discardableResult
+    public func noteWrite(gpa: UInt64, bytes: UInt64) -> Bool {
         guard engine_ctx_note_write(
             firstContext,
             (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self),
@@ -1596,7 +1956,7 @@ public final class Engine {
             (priv + Int(kOffNoteSummary)).assumingMemoryBound(to: UInt64.self),
             gpa,
             bytes
-        ) else { return }
+        ) else { return false }
         if severalVCPUs {
             gate.condition.lock()
             let engines = gate.engines
@@ -1605,6 +1965,7 @@ public final class Engine {
         } else {
             interruptRequested()
         }
+        return true
     }
 
     /// Software walk with no permission checks.
@@ -1670,10 +2031,10 @@ public final class Engine {
         var out = [UInt8](repeating: 0, count: count)
         var done = 0
         while done < count {
-            guard let gpa = translate(va + UInt64(done)) else { return nil }
+            guard let gpa = translate(va + UInt64(done)), let src = host(gpa) else { return nil }
             let chunk = min(4096 - Int((va + UInt64(done)) & 0xFFF), count - done)
             out.withUnsafeMutableBytes { dest in
-                dest.baseAddress!.advanced(by: done).copyMemory(from: host(gpa) ?? ram, byteCount: chunk)
+                dest.baseAddress!.advanced(by: done).copyMemory(from: src, byteCount: chunk)
             }
             done += chunk
         }
@@ -1684,26 +2045,36 @@ public final class Engine {
     public func writeGuest(_ va: UInt64, bytes: [UInt8]) -> Bool {
         var done = 0
         while done < bytes.count {
-            guard let gpa = translate(va + UInt64(done)) else { return false }
+            guard let gpa = translate(va + UInt64(done)), let dst = host(gpa) else { return false }
             let chunk = min(4096 - Int((va + UInt64(done)) & 0xFFF), bytes.count - done)
             bytes.withUnsafeBytes { src in
-                (host(gpa) ?? ram).copyMemory(from: src.baseAddress!.advanced(by: done), byteCount: chunk)
+                dst.copyMemory(from: src.baseAddress!.advanced(by: done), byteCount: chunk)
             }
             done += chunk
         }
         return true
     }
 
-    /// Any thread: forces a VM exit, after which the run loop asks the machine about pending interrupts.
-    public func interruptRequested() {
+    /// Any thread: wakes a halted vCPU and forces a VM exit if running.
+    public func apicWake() {
+        engine_ctx_set_host_kick(ctx)
+        hltCond.lock()
+        hltWoken = true
+        hltCond.signal()
+        hltCond.unlock()
         var v = vcpu
         hv_vcpus_exit(&v, 1)
+    }
+
+    /// Any thread: forces a VM exit, after which the run loop asks the machine about pending interrupts.
+    public func interruptRequested() {
+        apicWake()
     }
 
     /// Any thread: `run` returns `.boundary` at the next x86 instruction boundary.
     public func requestBoundary() {
         engine_ctx_set_stop(ctx)
-        interruptRequested()
+        apicWake()
     }
 
     /// Current vCPU thread inside a host call: mark stop_requested without latching a self-cancel via hv_vcpus_exit.
@@ -1721,45 +2092,82 @@ public final class Engine {
     /// it was newly latched (delivered == true) rather than coalesced onto an already-pending bit.
     @discardableResult
     public func tryPostVector(_ vector: UInt8, level: Bool, autoEOI: Bool = false) -> (handled: Bool, delivered: Bool) {
-        let raw = UnsafeMutableRawPointer(ctx)
-        let idx = Int(vector >> 5)
-        let bit = UInt32(1) << (vector & 31)
-        let hostIrrPtr = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_host_irr)!).assumingMemoryBound(to: UInt32.self)
-        let hostLevelPtr = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_host_level)!).assumingMemoryBound(to: UInt32.self)
-        let hostAutoEOIPtr = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_host_auto_eoi)!).assumingMemoryBound(to: UInt32.self)
-        let irrPtr = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_irr)!).assumingMemoryBound(to: UInt32.self)
-        let lockPtr = (raw + MemoryLayout<EngineCtx>.offset(of: \.apic_irr_lock)!).assumingMemoryBound(to: UInt32.self)
-        let prioPtr = (raw + MemoryLayout<EngineCtx>.offset(of: \.hybrid_fast_irr_prio)!).assumingMemoryBound(to: Int32.self)
-        let prevHost: UInt32
-        let prevIrr: UInt32
-        while !OSAtomicCompareAndSwap32Barrier(0, 1, UnsafeMutablePointer<Int32>(OpaquePointer(lockPtr))) {
-            sched_yield()
+        apicLock.lock()
+        let managed = apicManaged
+        if managed && !apicActive {
+            apicLock.unlock()
+            return (false, false)
         }
-        prevIrr = (irrPtr + idx).pointee
-        if autoEOI {
-            _ = OSAtomicOr32OrigBarrier(bit, hostAutoEOIPtr + idx)
-            prevHost = UInt32(bitPattern: OSAtomicOr32OrigBarrier(bit, hostIrrPtr + idx))
-        } else if level {
-            _ = OSAtomicOr32OrigBarrier(bit, hostLevelPtr + idx)
-            prevHost = UInt32(bitPattern: OSAtomicOr32OrigBarrier(bit, hostIrrPtr + idx)) | (hostAutoEOIPtr + idx).pointee
-        } else {
-            _ = OSAtomicAnd32OrigBarrier(~bit, hostLevelPtr + idx)
-            prevHost = UInt32(bitPattern: OSAtomicOr32OrigBarrier(bit, hostIrrPtr + idx)) | (hostAutoEOIPtr + idx).pointee
+        let delivered = engine_ctx_try_post_vector_ex(ctx, vector, level, autoEOI)
+        apicLock.unlock()
+        apicWake()
+        if !managed, let machine, cpuIndex < 32 {
+            machine.apicFastIpiWake(1 << cpuIndex)
         }
-        OSAtomicAnd32Barrier(0, lockPtr)
-        OSMemoryBarrier() // Dekker SEQ_CST pairing with hybrid_fast_irr_prio_recompute()
-        let prio = Int32(vector & 0xF0)
-        while true {
-            let cur = prioPtr.pointee
-            if prio <= cur { break }
-            if OSAtomicCompareAndSwap32Barrier(cur, prio, prioPtr) { break }
+        return (true, delivered)
+    }
+
+    /// While stopped: sync QEMU's APICCommonState into the engine's in-VM APIC and arm CNTV.
+    public func apicSyncFromHost(_ state: EngineApicState) {
+        var copy = state
+        let now = mach_absolute_time() &- vtimerOffset
+        apicLock.lock()
+        apicManaged = true
+        engine_ctx_apic_sync_from_host(ctx, &copy, now)
+        // The EL1 monitor and the pointer-based QEMU API use the same
+        // shared STIMER mailbox. Keep one owner of adopted timer state.
+        var timers = EngineHvStimerState()
+        timers.cfg = copy.hv_stimer_cfg
+        timers.cnt = copy.hv_stimer_cnt
+        timers.mask = copy.hv_stimer_mask
+        timers.pending_mask = copy.hv_stimer_pending_mask
+        timers.pending_exp = copy.hv_stimer_pending_exp
+        timers.synic_valid = copy.hv_synic_valid
+        timers.synic_simp = copy.hv_synic_simp
+        timers.synic_sint = copy.hv_synic_sint
+        engine_hv_set_stimer_adopt_priv(priv, cpuIndex, &timers)
+        ctx.pointee.hv_stimer_adopt_mask = 0
+        ctx.pointee.hv_stimer_adopt_pending_mask = 0
+        apicActive = ctx.pointee.apic_enabled != 0
+        apicLock.unlock()
+        if ctx.pointee.apic_enabled != 0 {
+            let apicDl = (ctx.pointee.apic_lvt_timer & 0x10000) == 0 ? ctx.pointee.apic_deadline_cnt : 0
+            let stimerDl = ctx.pointee.hv_stimer_deadline_cnt
+            let best: UInt64
+            if apicDl != 0 && stimerDl != 0 {
+                best = min(apicDl, stimerDl)
+            } else {
+                best = apicDl != 0 ? apicDl : stimerDl
+            }
+            if best != 0 {
+                hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CVAL_EL0, best)
+                hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, 1)
+            } else {
+                hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, 2)
+            }
+            vtimerMasked = false
+            hv_vcpu_set_vtimer_mask(vcpu, false)
         }
-        if let machine = machine, cpuIndex < 32 {
-            machine.apicFastIpiWake(1 << UInt32(cpuIndex))
-        } else {
-            interruptRequested()
-        }
-        return (true, ((prevHost | prevIrr) & bit) == 0)
+    }
+
+    /// While stopped: sync the engine's in-VM APIC back into QEMU's APICCommonState and disarm CNTV.
+    public func apicSyncToHost() -> EngineApicState {
+        var state = EngineApicState()
+        hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, 2)
+        let now = mach_absolute_time() &- vtimerOffset
+        apicLock.lock()
+        apicActive = false
+        engine_ctx_apic_sync_to_host(ctx, &state, now)
+        var timers = EngineHvStimerState()
+        engine_hv_get_stimer_handoff_priv(priv, cpuIndex, &timers)
+        state.hv_stimer_cfg = timers.cfg
+        state.hv_stimer_cnt = timers.cnt
+        state.hv_stimer_mask = timers.mask
+        state.hv_stimer_pending_mask = timers.pending_mask
+        state.hv_stimer_pending_exp = timers.pending_exp
+        ctx.pointee.apic_enabled = 0
+        apicLock.unlock()
+        return state
     }
 
     /// Continues after `.boundary`. The rip in `req_r.0` is where execution resumes.
@@ -1934,6 +2342,27 @@ public final class Engine {
             for i in 0..<16 {
                 let value = input.loadUnaligned(fromByteOffset: i * 16, as: hv_simd_fp_uchar16_t.self)
                 hv_vcpu_set_simd_fp_reg(vcpu, hv_simd_fp_reg_t(rawValue: HV_SIMD_FP_REG_Q0.rawValue + UInt32(i)), value)
+            }
+        }
+    }
+
+    /// The first YMM_PINNED registers use v16-v23 while AVX is active.
+    func readPinnedYMM(into s: inout EngineX86State) {
+        withUnsafeMutableBytes(of: &s.ymm_hi) { out in
+            for i in 0..<Int(YMM_PINNED) {
+                var value = hv_simd_fp_uchar16_t()
+                hv_vcpu_get_simd_fp_reg(vcpu, hv_simd_fp_reg_t(rawValue: HV_SIMD_FP_REG_Q0.rawValue + UInt32(V_YMM_HI) + UInt32(i)), &value)
+                withUnsafeBytes(of: value) { (out.baseAddress! + i * 16).copyMemory(from: $0.baseAddress!, byteCount: 16) }
+            }
+        }
+    }
+
+    func writePinnedYMM(from s: EngineX86State) {
+        var copy = s
+        withUnsafeBytes(of: &copy.ymm_hi) { input in
+            for i in 0..<Int(YMM_PINNED) {
+                let value = input.loadUnaligned(fromByteOffset: i * 16, as: hv_simd_fp_uchar16_t.self)
+                hv_vcpu_set_simd_fp_reg(vcpu, hv_simd_fp_reg_t(rawValue: HV_SIMD_FP_REG_Q0.rawValue + UInt32(V_YMM_HI) + UInt32(i)), value)
             }
         }
     }

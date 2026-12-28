@@ -187,8 +187,7 @@ static void test_fallback_state(void) {
     __asm__ volatile("movaps %[xi], %%xmm15\n"
                      "stc\n"
                      "mov $1, %%r13\n mov $5, %%r14\n"
-                     ".byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n" // phminposuw xmm0, xmm1: the decoder has no SSE4 and #UD is
-                                                            // not its call to make
+                     ".byte 0x66, 0x0F, 0x38, 0xFF, 0xC1\n" // reserved opcode to exercise FB_UD
                      "pushfq\n popq %[fl]\n"
                      "movaps %%xmm15, %[xo]\n"
                      : "=b"(rbx), [fl] "=r"(flags), [xo] "=m"(back), "+r"(r15)
@@ -199,8 +198,48 @@ static void test_fallback_state(void) {
     CHECK(r15 == 0xF15F15F15F15F15ULL);
     CHECK(back[0] == xmm[0] && back[1] == xmm[1]);
 
+    // IA32_TSC_AUX is monitor-owned in hybrid mode (no fallback) and survives a fallback round-trip.
+    __asm__ volatile("wrmsr" : : "c"(0xC0000103u), "a"(0xCAFE0042u), "d"(0u));
+    u64 aux = ~0ULL;
+    u32 tsc_lo, tsc_hi;
+    __asm__ volatile("rdtscp" : "=a"(tsc_lo), "=d"(tsc_hi), "+c"(aux));
+    CHECK(aux == 0xCAFE0042ULL);
+
     // Other kinds of stop: x87, far return, an MSR the APIC owns, hlt, cr8.
-    __asm__ volatile("mov $0, %%r13\n mov $2, %%r14\n .byte 0xD9, 0xFF\n" : : : "r13", "r14"); // fninit
+    __asm__ volatile("mov $0, %%r13\n mov $2, %%r14\n .byte 0xD9, 0xF0\n" : : : "r13", "r14"); // f2xm1, now implemented in the monitor
+    __asm__ volatile("mov $0, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0xFF, 0xC1\n" : : : "r13", "r14");
+    aux = ~0ULL;
+    __asm__ volatile("rdtscp" : "=a"(tsc_lo), "=d"(tsc_hi), "+c"(aux));
+    CHECK(aux == 0xCAFE0042ULL);
+    __asm__ volatile("rdmsr" : "=a"(tsc_lo), "=d"(tsc_hi) : "c"(0xC0000103u));
+    CHECK(tsc_lo == 0xCAFE0042u && tsc_hi == 0u);
+    __asm__ volatile("wrmsr" : : "c"(0xC0000103u), "a"(0u), "d"(0u));
+
+    // CPUID leaf 1 (OSXSAVE) and leaf 0xD (XSAVE size) must track in-engine CR4 and XSETBV changes without a host exit.
+    {
+        u64 cr4_saved;
+        __asm__ volatile("mov %%cr4, %0" : "=r"(cr4_saved));
+        u64 cr4_no_osx = cr4_saved & ~(1ULL << 18);
+        __asm__ volatile("mov %0, %%cr4" : : "r"(cr4_no_osx));
+        u32 eax, ebx, ecx, edx;
+        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
+        CHECK((ecx & (1u << 27)) == 0);
+        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0xDu), "c"(0u));
+        CHECK(ebx == 576u);
+
+        __asm__ volatile("mov %0, %%cr4" : : "r"(cr4_no_osx | (1ULL << 18)));
+        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
+        CHECK((ecx & (1u << 27)) != 0);
+
+        __asm__ volatile("xsetbv" : : "c"(0u), "a"(7u), "d"(0u));
+        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0xDu), "c"(0u));
+        CHECK(ebx == 832u);
+
+        __asm__ volatile("xsetbv" : : "c"(0u), "a"(1u), "d"(0u));
+        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0xDu), "c"(0u));
+        CHECK(ebx == 576u);
+        __asm__ volatile("mov %0, %%cr4" : : "r"(cr4_saved));
+    }
     __asm__ volatile("mov $0, %%r13\n mov $1, %%r14\n hlt\n" : : : "r13", "r14");
     u64 rax = 0;
     __asm__ volatile("mov $5, %%r13\n mov $4, %%r14\n mov %%cr8, %%rax\n" : "=a"(rax) : : "r13", "r14");
@@ -214,6 +253,10 @@ static void test_fallback_state(void) {
                      :
                      :
                      : "r13", "r14", "rcx", "rax", "rdx");
+    // POPCNT is supported in the kernel, including under CR0.TS below.
+    __asm__ volatile("mov $5, %%r13\n mov $5, %%r14\n popcntq %%rcx, %%rax"
+                     : "=a"(rax) : "c"(0x1000000000000001ULL) : "r13", "r14", "cc");
+    CHECK(rax == 2);
     // lretq, played by the host: it takes the target from r11 and CS from r10.
     rax = 0;
     __asm__ volatile("mov $3, %%r13\n mov $0, %%r14\n"
@@ -433,6 +476,15 @@ static void test_ts(void) {
     __asm__ volatile("mov $2, %%r13\n mov $2, %%r14\n .byte 0x0F, 0x06\n" : : : "r13", "r14");
     __asm__ volatile("movaps %%xmm1, %%xmm0" : : : "xmm0");
     CHECK(nm_count == 2);
+    // ldmxcsr with TS set: #NM before anything changes, then the load as written.
+    __asm__ volatile("mov %0, %%cr0" : : "r"(cr0 | 8));
+    m = 0x7FA5;
+    __asm__ volatile("ldmxcsr %0" : : "m"(m));
+    CHECK(nm_count == 3);
+    __asm__ volatile("stmxcsr %0" : "=m"(m));
+    CHECK(m == 0x7FA5);
+    m = 0x1F80;
+    __asm__ volatile("ldmxcsr %0" : : "m"(m));
 }
 
 static void test_level_interrupts(void) {
@@ -730,7 +782,7 @@ static void test_lazy_fp(u64 root) {
             task_touch(t->steps);
             if ((t->steps & 0xFFF) ==
                 0) // a fallback in the middle of a task: its xmm state goes through the host and back
-                __asm__ volatile("mov $0, %%r13\n mov $2, %%r14\n .byte 0xD9, 0xFF\n" : : : "r13", "r14");
+                __asm__ volatile("mov $0, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0xFF, 0xC1\n" : : : "r13", "r14");
         }
         if (t->steps == LAZY_STEPS) {
             t->steps++;
@@ -1180,8 +1232,6 @@ static void test_shared_return(u64 root) {
     CHECK(shared_run_with_stack(b, root) == 21);
 }
 
-// rcpps and rsqrtps as TCG computes them: exact, against divps and sqrtps here, with no flag raised even where those
-// raise one.
 // The TSC deadline goes to the APIC with no step on TCG, whose stand-in here would leave this alone. r13 0: nothing
 // played.
 static void test_tsc_deadline(void) {
@@ -1193,60 +1243,46 @@ static void test_tsc_deadline(void) {
     command(17); // the harness checks what reached it
 }
 
+// rcpps and rsqrtps as Rosetta computes them, which recip.h describes: twelve bits out of a table, and no flag raised for
+// any input. The scalar forms change the low lane alone. TCG still divides exactly, so the two differ in the low bits.
 static void test_reciprocals(void) {
     static const u32 values[12]
         __attribute__((aligned(16))) = {0x3F800000, 0x40490FDB, 0xC0000000, 0x00000000, 0x80000000, 0x7F800000,
                                         0xFF800000, 0x7FC00001, 0x7F800001, 0x00000001, 0x3EAAAAAB, 0x7F7FFFFF};
+    static const u32 want[2][12] = {{0x3F7FF000, 0x3EA30000, 0xBEFFF000, 0x7F800000, 0xFF800000, 0x00000000,
+                                     0x80000000, 0x7FC00001, 0x7FC00001, 0x7F800000, 0x40400000, 0x00000000},
+                                    {0x3F7FF000, 0x3F107000, 0xFFC00000, 0x7F800000, 0xFF800000, 0x00000000,
+                                     0xFFC00000, 0x7FC00001, 0x7FC00001, 0x7F800000, 0x3FDDB000, 0x1F800800}};
     static const u32 ones[4] __attribute__((aligned(16))) = {0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000};
     for (int at = 0; at < 12; at += 4) {
-        u32 got[4] __attribute__((aligned(16))), want[4] __attribute__((aligned(16))),
-            scalar[4] __attribute__((aligned(16)));
-        u32 before, after, clean = 0x1F80;
+        u32 got[4] __attribute__((aligned(16))), scalar[4] __attribute__((aligned(16)));
+        u32 after, clean = 0x1F80;
         __asm__ volatile("ldmxcsr %0" : : "m"(clean));
         __asm__ volatile("movaps %2, %%xmm1\n rcpps %%xmm1, %%xmm2\n movaps %%xmm2, %0\n stmxcsr %1\n"
-                         : "=m"(got), "=m"(before)
+                         : "=m"(got), "=m"(after)
                          : "m"(values[at])
                          : "xmm1", "xmm2");
-        CHECK(before == clean);
-        __asm__ volatile("movaps %1, %%xmm2\n divps %2, %%xmm2\n movaps %%xmm2, %0\n"
-                         : "=m"(want)
-                         : "m"(ones), "m"(values[at])
-                         : "xmm2");
+        CHECK(after == clean);
         for (int i = 0; i < 4; i++)
-            CHECK(got[i] == want[i]);
-        __asm__ volatile("ldmxcsr %0" : : "m"(clean));
+            CHECK(got[i] == want[0][at + i]);
         __asm__ volatile("movaps %2, %%xmm1\n rsqrtps %%xmm1, %%xmm2\n movaps %%xmm2, %0\n stmxcsr %1\n"
                          : "=m"(got), "=m"(after)
                          : "m"(values[at])
                          : "xmm1", "xmm2");
         CHECK(after == clean);
-        __asm__ volatile("sqrtps %2, %%xmm1\n movaps %1, %%xmm2\n divps %%xmm1, %%xmm2\n movaps %%xmm2, %0\n"
-                         : "=m"(want)
-                         : "m"(ones), "m"(values[at])
-                         : "xmm1", "xmm2");
         for (int i = 0; i < 4; i++)
-            CHECK(got[i] == want[i]);
-        // Scalar: only the low lane.
-        __asm__ volatile("ldmxcsr %0" : : "m"(clean));
+            CHECK(got[i] == want[1][at + i]);
         __asm__ volatile("movaps %1, %%xmm2\n rcpss %2, %%xmm2\n movaps %%xmm2, %0\n"
                          : "=m"(scalar)
                          : "m"(ones), "m"(values[at])
                          : "xmm2");
-        __asm__ volatile("movaps %1, %%xmm2\n divps %2, %%xmm2\n movaps %%xmm2, %0\n"
-                         : "=m"(want)
+        CHECK(scalar[0] == want[0][at] && scalar[1] == ones[1] && scalar[2] == ones[2] && scalar[3] == ones[3]);
+        __asm__ volatile("movaps %2, %%xmm2\n rsqrtss %3, %%xmm2\n movaps %%xmm2, %0\n stmxcsr %1\n"
+                         : "=m"(scalar), "=m"(after)
                          : "m"(ones), "m"(values[at])
                          : "xmm2");
-        CHECK(scalar[0] == want[0] && scalar[1] == ones[1] && scalar[2] == ones[2] && scalar[3] == ones[3]);
-        __asm__ volatile("movaps %1, %%xmm2\n rsqrtss %2, %%xmm2\n movaps %%xmm2, %0\n"
-                         : "=m"(scalar)
-                         : "m"(ones), "m"(values[at])
-                         : "xmm2");
-        __asm__ volatile("sqrtps %2, %%xmm1\n movaps %1, %%xmm2\n divps %%xmm1, %%xmm2\n movaps %%xmm2, %0\n"
-                         : "=m"(want)
-                         : "m"(ones), "m"(values[at])
-                         : "xmm1", "xmm2");
-        CHECK(scalar[0] == want[0] && scalar[1] == ones[1]);
-        __asm__ volatile("ldmxcsr %0" : : "m"(clean));
+        CHECK(scalar[0] == want[1][at] && scalar[1] == ones[1] && scalar[2] == ones[2] && scalar[3] == ones[3]);
+        CHECK(after == clean);
     }
 }
 
@@ -1467,7 +1503,7 @@ static void test_forget_all(u64 root) {
     MAILBOX[1] = code + 1; // the function's mov $value, %eax
     MAILBOX[2] = 6;
     u64 rbx = 0;
-    __asm__ volatile("mov $30, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n" : "=b"(rbx) : : "r13", "r14", "xmm0");
+    __asm__ volatile("mov $30, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0xFF, 0xC1\n" : "=b"(rbx) : : "r13", "r14", "xmm0");
     CHECK(f() == 6);
 }
 
@@ -1583,7 +1619,7 @@ static u8 second_stack[16384] __attribute__((aligned(16)));
 void second_vcpu(void) {
     for (int i = 0; i < 2000; i++) {
         u64 rbx = 0;
-        __asm__ volatile("mov $1, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n"
+        __asm__ volatile("mov $1, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0xFF, 0xC1\n"
                          : "=b"(rbx)
                          :
                          : "r13", "r14", "xmm0");
@@ -1624,7 +1660,7 @@ static void test_second_vcpu(u64 root) {
     second_joined = 1;
     for (u64 turns = 0; !second_done; turns++) {
         u64 rbx = 0;
-        __asm__ volatile("mov $1, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n"
+        __asm__ volatile("mov $1, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0xFF, 0xC1\n"
                          : "=b"(rbx)
                          :
                          : "r13", "r14", "xmm0");
@@ -1865,12 +1901,12 @@ static void test_mmx(void) {
     u64 value = 0x1122334455667788ULL, out = 0, after = 0;
     // Action 9 checks and swaps what TCG would see: mm3 holds value, MMX has entered; it hands back ~value.
     __asm__ volatile(
-        "movq %1, %%mm3\n mov $9, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n movq %%mm3, %0\n"
+        "movq %1, %%mm3\n mov $9, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0xFF, 0xC1\n movq %%mm3, %0\n"
         : "=r"(out)
         : "r"(value)
         : "r13", "r14", "xmm0", "memory");
     CHECK(out == ~value);
-    __asm__ volatile("emms\n mov $10, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n"
+    __asm__ volatile("emms\n mov $10, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0xFF, 0xC1\n"
                      :
                      :
                      : "r13", "r14", "xmm0", "memory");
@@ -2148,7 +2184,8 @@ static void test_x87(void) {
     // At a fallback TCG gets all of it. Action 13 checks the stack as this leaves it, and writes ST0 and the status
     // word for the way back.
     __asm__ volatile("fninit\n fldcw (%0)\n fld1\n fldpi\n" : : "r"((const u16[1]){0xB7F}) : "memory");
-    __asm__ volatile("mov $13, %%r13\n mov $2, %%r14\n .byte 0xD9, 0xFF\n fxsave64 (%0)"
+    // FCOS and F2XM1 execute in the monitor. Use the same reserved opcode as the MMX round trip.
+    __asm__ volatile("mov $13, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0xFF, 0xC1\n fxsave64 (%0)"
                      :
                      : "r"(area)
                      : "r13", "r14", "memory");
@@ -2201,8 +2238,8 @@ static void test_x87_memory(u64 root) {
 }
 
 void kmain(void) {
-    __asm__ volatile("mov $0x10, %%ax\n mov %%ax, %%ds\n mov %%ax, %%es\n mov %%ax, %%ss\n" : : : "ax");
     tables();
+    __asm__ volatile("mov $0x10, %%ax\n mov %%ax, %%ds\n mov %%ax, %%es\n mov %%ax, %%ss\n" : : : "ax");
     u64 root = read_cr3();
     test_ram_map(root);
     test_fallback_state();
