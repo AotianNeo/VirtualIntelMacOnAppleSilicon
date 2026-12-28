@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
 NS_ASSUME_NONNULL_BEGIN
+/// Respects VAG_FORCE_HOST_BATTERY for tests.
+BOOL VIMHostHasInternalBattery(void);
 /// PVG-backed guests have additional host requirements.
 BOOL VIMGuestRequiresPVGHostSupport(NSString *guest);
 /// Period startup/APFS tools still run as Intel binaries on these native-install routes.

@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Cocoa/Cocoa.h>
 #import <CoreVideo/CoreVideo.h>
+#import "VIMGuestFamilies.h"
 #include <math.h>
 
 // Request the actual view geometry, not an artificially narrowed framebuffer.
@@ -76,12 +77,13 @@ static inline NSSize VIMDefaultWindowsContentSize(NSSize visible, CGFloat chrome
 }
 
 // Windows dynamic resize target: 8px width alignment, 2px height alignment,
-// bounded to [800x600, maxWidth x maxHeight] while preserving aspect ratio.
+// bounded to [800x600, maxWidth x maxHeight] while preserving aspect ratio when capped.
 static inline NSSize VIMRequestedWindowsGuestPixelSizeWithin(NSSize view, CGFloat factor,
     CGFloat maxWidth, CGFloat maxHeight) {
-    if(view.width<=0||view.height<=0)return NSMakeSize(1280,720);
-    if(maxWidth<800.0)maxWidth=3840.0;
-    if(maxHeight<600.0)maxHeight=2160.0;
+    if(!isfinite(view.width)||!isfinite(view.height)||view.width<=0||view.height<=0)return NSMakeSize(1280,720);
+    if(!isfinite(factor)||factor<=0)factor=1.0;
+    if(!isfinite(maxWidth)||maxWidth<800.0)maxWidth=3840.0;
+    if(!isfinite(maxHeight)||maxHeight<600.0)maxHeight=2160.0;
     CGFloat w=view.width*factor,h=view.height*factor;
     if(w>maxWidth||h>maxHeight) {
         CGFloat scale=MIN(maxWidth/w,maxHeight/h);
@@ -96,14 +98,116 @@ static inline NSSize VIMRequestedWindowsGuestPixelSizeWithin(NSSize view, CGFloa
 static inline NSSize VIMRequestedWindowsGuestPixelSize(NSSize view, CGFloat factor) {
     return VIMRequestedWindowsGuestPixelSizeWithin(view,factor,5120.0,2880.0);
 }
+
 // Quantize host backing scale factor (e.g. 1.0, 1.5, 2.0) to VMware Tools
 // desktopEvents.dll percentage steps (100..300 in 25% increments).
 static inline uint32_t VIMQuantizedDisplayScalePercent(CGFloat factor) {
     if(!isfinite(factor)||factor<=1.0)return 100u;
+    if(factor>=3.0)return 300u;
     long pct=llround(factor*4.0)*25L;
     if(pct<100L)pct=100L;
     if(pct>300L)pct=300L;
     return (uint32_t)pct;
+}
+
+// Maximum Retina pixel/DPI scale cleanly supported by each Windows guest.
+// Derived continuously from VIMWindowsProfiles.h:
+// - Pre-WDDM (< 6000: Win2k / XP / Longhorn pre-reset): 1.0x (96 DPI)
+// - WDDM 1.0–1.2 (6000..9599: Vista / Win7 / Win8.0): 1.5x (144 DPI / 150%)
+// - WDDM 1.3+ HiDPI (>= 9600: Win8.1 / Win10 / Win11+): 2.0x (192 DPI / 200%)
+static inline CGFloat VIMWindowsMaxRetinaScaleForGuest(NSString *guest) {
+    return (CGFloat)VIMWindowsMaxRetinaScaleForConfiguration(guest, nil);
+}
+static inline CGFloat VIMWindowsEffectiveRetinaScaleForConfiguration(NSString *guest, NSDictionary *configuration, BOOL retinaEnabled, CGFloat hostBackingScale) {
+    if(!retinaEnabled)return 1.0;
+    CGFloat backing=(isfinite(hostBackingScale)&&hostBackingScale>1.0)?hostBackingScale:1.0;
+    if(backing<=1.0)return 1.0;
+    return MIN(backing,(CGFloat)VIMWindowsMaxRetinaScaleForConfiguration(guest,configuration));
+}
+static inline CGFloat VIMWindowsEffectiveRetinaScale(NSString *guest, BOOL retinaEnabled, CGFloat hostBackingScale) {
+    return VIMWindowsEffectiveRetinaScaleForConfiguration(guest,nil,retinaEnabled,hostBackingScale);
+}
+// Quantize effective Windows scale factor to supported Windows DPI scaling
+// presets (100% / 125% / 150% / 200%; LogPixels 96 / 120 / 144 / 192).
+// Vista/Win7/Win8.0 cap at 1.5 -> 150% (144); Win8.1/10/11 reach 2.0 -> 200% (192).
+static inline uint32_t VIMWindowsScalePercentForBackingScale(CGFloat factor) {
+    if(!isfinite(factor)||factor<=1.125)return 100u;
+    if(factor<=1.375)return 125u;
+    if(factor<=1.75)return 150u;
+    return 200u;
+}
+static inline uint32_t VIMWindowsLogPixelsForScalePercent(uint32_t percent) {
+    if(percent>=175u)return 192u;
+    if(percent>=138u)return 144u;
+    if(percent>=113u)return 120u;
+    return 96u;
+}
+static inline uint32_t VIMWindowsDesiredDPIForConfiguration(NSString *guest, NSDictionary *configuration, BOOL retinaEnabled, CGFloat hostBackingScale) {
+    CGFloat effective=VIMWindowsEffectiveRetinaScaleForConfiguration(guest,configuration,retinaEnabled,hostBackingScale);
+    return VIMWindowsLogPixelsForScalePercent(VIMWindowsScalePercentForBackingScale(effective));
+}
+static inline uint32_t VIMWindowsDesiredDPI(NSString *guest, BOOL retinaEnabled, CGFloat hostBackingScale) {
+    return VIMWindowsDesiredDPIForConfiguration(guest,nil,retinaEnabled,hostBackingScale);
+}
+static inline BOOL VIMWindowsRetinaEnabled(NSDictionary *configuration) {
+    if(![configuration isKindOfClass:NSDictionary.class])return NO;
+    id retinaVal=configuration[@"RetinaEnabled"];
+    if([retinaVal isKindOfClass:NSNumber.class])return [retinaVal boolValue];
+    id mode=configuration[@"DisplayMode"];
+    if([mode isKindOfClass:NSString.class])return ![mode isEqual:@"scaled"];
+    return VIMWindowsDefaultRetinaEnabled(configuration[@"Guest"],configuration);
+}
+static inline BOOL VIMWindowsAutoDisplayScalingEnabled(NSDictionary *configuration) {
+    if(![configuration isKindOfClass:NSDictionary.class])return NO;
+    id val=configuration[@"AutoDisplayScalingEnabled"];
+    if([val isKindOfClass:NSNumber.class])return [val boolValue];
+    return VIMWindowsDefaultAutoDisplayScalingEnabled(configuration[@"Guest"],configuration);
+}
+static inline NSString *VIMWindowsDisplayMode(NSDictionary *configuration) {
+    return VIMWindowsRetinaEnabled(configuration)?@"space":@"scaled";
+}
+static inline CGFloat VIMEffectiveBackingScale(NSWindow *window) {
+    NSScreen *screen=window.screen;
+    CGFloat scale=screen?window.backingScaleFactor:0;
+    if(scale<=0)scale=screen.backingScaleFactor;
+    if(scale<=0)scale=NSScreen.mainScreen.backingScaleFactor;
+    return scale>0?scale:1.0;
+}
+
+// Normalize a window's logical Auto-Fit target size in AppKit points.
+// Returns NSZeroSize for non-finite or non-positive sizes.
+static inline NSSize VIMNormalizedAutoFitLogicalSize(NSSize size) {
+    if(!isfinite(size.width)||!isfinite(size.height)||size.width<=0||size.height<=0)return NSZeroSize;
+    CGFloat width=round(MAX(640.0,MIN(8192.0,size.width)));
+    CGFloat height=round(MAX(400.0,MIN(8192.0,size.height)));
+    return NSMakeSize(width,height);
+}
+static inline NSSize VIMAutoFitLogicalSizeFromDictionary(NSDictionary *dict) {
+    if(![dict isKindOfClass:NSDictionary.class])return NSZeroSize;
+    id w=dict[@"Width"],h=dict[@"Height"];
+    if(![w isKindOfClass:NSNumber.class]||![h isKindOfClass:NSNumber.class])return NSZeroSize;
+    return VIMNormalizedAutoFitLogicalSize(NSMakeSize([w doubleValue],[h doubleValue]));
+}
+static inline NSDictionary<NSString *, NSNumber *> *VIMAutoFitLogicalSizeDictionary(NSSize size) {
+    NSSize normalized=VIMNormalizedAutoFitLogicalSize(size);
+    if(normalized.width<=0||normalized.height<=0)return nil;
+    return @{@"Width":@((NSInteger)normalized.width),@"Height":@((NSInteger)normalized.height)};
+}
+// Preserve the latest user-chosen Auto-Fit logical size across refresh-rate
+// or Retina/display-mode transitions so transient layout jitter does not snap
+// back the guest resolution.
+static inline NSSize VIMEffectiveAutoFitLogicalSize(NSSize currentViewSize, NSSize persistedTargetSize,
+    BOOL preservingPersistedTarget) {
+    NSSize current=VIMNormalizedAutoFitLogicalSize(currentViewSize);
+    NSSize persisted=VIMNormalizedAutoFitLogicalSize(persistedTargetSize);
+    if(preservingPersistedTarget&&persisted.width>0&&persisted.height>0)return persisted;
+    if(current.width>0&&current.height>0)return current;
+    return persisted;
+}
+static inline NSSize VIMAutoFitWindowsGuestPixelSize(NSSize currentViewSize, NSSize persistedTargetSize,
+    BOOL preservingPersistedTarget, CGFloat factor) {
+    NSSize logical=VIMEffectiveAutoFitLogicalSize(currentViewSize,persistedTargetSize,preservingPersistedTarget);
+    return VIMRequestedWindowsGuestPixelSizeWithin(logical,factor,3840.0,2160.0);
 }
 
 static inline uint64_t VIMScreenRefreshPeriodNs(NSScreen *screen, uint32_t *outMHz) {
@@ -133,7 +237,7 @@ static inline uint64_t VIMScreenRefreshPeriodNs(NSScreen *screen, uint32_t *outM
             CVDisplayLinkRef link=NULL;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            if(CVDisplayLinkCreateWithCGDisplay(displayID,&link)==kCVReturnSuccess&&link) {
+            if(displayID!=0&&CVDisplayLinkCreateWithCGDisplay(displayID,&link)==kCVReturnSuccess&&link) {
                 CVTime nominal=CVDisplayLinkGetNominalOutputVideoRefreshPeriod(link);
                 CVDisplayLinkRelease(link);
                 if(!(nominal.flags&kCVTimeIsIndefinite)&&nominal.timeScale>0&&nominal.timeValue>0) {
@@ -156,9 +260,22 @@ static inline uint64_t VIMScreenRefreshPeriodNs(NSScreen *screen, uint32_t *outM
     return periodNs;
 }
 
+static inline NSString *VIMDefaultDisplayRefreshRate(NSDictionary *configuration) {
+    if([configuration isKindOfClass:NSDictionary.class]&&VIMIsWindowsGuest(configuration[@"Guest"])) {
+        return VIMWindowsDefaultDisplayRefreshRate(configuration[@"Guest"],configuration);
+    }
+    return @"auto";
+}
+static inline NSString *VIMDisplayRefreshRatePreference(NSDictionary *configuration) {
+    if([configuration isKindOfClass:NSDictionary.class]) {
+        NSString *pref=configuration[@"DisplayRefreshRate"];
+        if([pref isKindOfClass:NSString.class]&&pref.length)return pref;
+    }
+    return VIMDefaultDisplayRefreshRate(configuration);
+}
 static inline uint32_t VIMConfiguredRefreshRateMHz(NSDictionary *configuration, NSScreen *screen) {
-    NSString *pref=configuration[@"DisplayRefreshRate"];
-    if([pref isKindOfClass:NSString.class]&&![pref isEqual:@"auto"]) {
+    NSString *pref=VIMDisplayRefreshRatePreference(configuration);
+    if(![pref isEqual:@"auto"]) {
         NSInteger hz=pref.integerValue;
         if(hz>=24&&hz<=240)return (uint32_t)hz*1000u;
     }

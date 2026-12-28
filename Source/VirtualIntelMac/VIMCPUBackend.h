@@ -13,13 +13,18 @@ static inline NSString *VIMX87Mode(NSDictionary *configuration) {
     if([mode isEqual:@"accurate"]||[mode isEqual:@"balanced"]||[mode isEqual:@"fast"])return mode;
     return @"balanced";
 }
+// Set VIM_HYBRID_LARGE_GPA when packaging the 2.3 engine with 64 slots
+// and the large IPA layout. Earlier engines stop at a 32 GiB RAM top.
+#if defined(VIM_HYBRID_LARGE_GPA) && VIM_HYBRID_LARGE_GPA
+static const NSUInteger VIMHybridMaximumVCPUs=64;
+static const NSUInteger VIMHybridMaximumMemoryMiB=512*1024;
+#else
 // 2.2.1 Hybrid Hypervisor enforces MAX_VCPUS = 16 and GPA ramTop <= 32 GiB
 // (with Q35 placing 2 GiB below 4 GiB, ramBytes <= 30 GiB = 30720 MiB).
 static const NSUInteger VIMHybridMaximumVCPUs=16;
 static const NSUInteger VIMHybridMaximumMemoryMiB=30*1024;
-// XP x64 (and PAE-patched 32-bit XP) share the HybridHypervisor <= 30 GiB guest
-// memory cap (with max-ram-below-4g=3G placing 27 GiB at 4..31 GiB, ramTop <= 32 GiB).
-static const NSUInteger VIMXPMaximumMemoryMiB=VIMHybridMaximumMemoryMiB;
+#endif
+static const NSUInteger VIMXPMaximumMemoryMiB=30*1024;
 static inline NSUInteger VIMMaximumProcessorCount(NSDictionary *configuration,BOOL appleSilicon) {
     NSUInteger host=MAX((NSUInteger)1,NSProcessInfo.processInfo.processorCount);
     NSUInteger cap=(appleSilicon&&!VIMCPUUsesEmulation(configuration,appleSilicon))?VIMHybridMaximumVCPUs:64;
@@ -68,12 +73,13 @@ static inline BOOL VIMApplyTCGReferenceEnvironment(NSMutableDictionary *environm
     return YES;
 }
 
-// Exclude unqualified research presets from ordinary launches. Qualified engine
-// optimizations are defaults, not another set of user-facing switches.
+// Keep qualified engine optimizations enabled while keeping diagnostic/profiling
+// modes and opt-in experiments disabled in ordinary launches.
 static inline NSDictionary<NSString *,NSString *> *VIMHybridBaselineEnvironment(void) {
-    return @{@"LC_HVDBT_KEEP_KPTI":@"0",@"LC_HVDBT_INLINE_SHR8":@"0",
-        @"LC_HVDBT_PTE_SAME64":@"0",@"LC_HVDBT_RETAIN_SHARED_DEAD":@"0",
-        @"LC_HVDBT_KEEPER_INACTIVE_GUARD":@"0",
+    return @{@"LC_HVDBT_FAST_FLAGS":@"1",
+        @"LC_HVDBT_KEEP_KPTI":@"0",@"LC_HVDBT_INLINE_SHR8":@"1",
+        @"LC_HVDBT_PTE_SAME64":@"1",@"LC_HVDBT_RETAIN_SHARED_DEAD":@"1",
+        @"LC_HVDBT_KEEPER_INACTIVE_GUARD":@"1",
         @"LC_HVDBT_PAGE_REP":@"0",@"LC_HVDBT_PROFILE_SHIFT_HELPERS":@"0",
         @"LC_HVDBT_PROFILE_INVALIDATION":@"0",@"LC_HVDBT_PROFILE_COMPILE_INPUTS":@"0",
         @"LC_HVDBT_MMU_OBSERVATIONS":@"0",@"ENGINE_TRACE":@"0"};

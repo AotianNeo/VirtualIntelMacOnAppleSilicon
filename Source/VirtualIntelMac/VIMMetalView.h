@@ -2,13 +2,20 @@
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 NS_ASSUME_NONNULL_BEGIN
+typedef NS_ENUM(NSInteger, VIMWindowsKeyboardMapping) {
+    VIMWindowsKeyboardMappingDefault = 0,
+    VIMWindowsKeyboardMappingSwapCommandControl = 1,
+    VIMWindowsKeyboardMappingCommandToControl = 2,
+};
 typedef NS_ENUM(NSInteger, VIMMetalScalingFilter) {
     VIMMetalScalingFilterLinear = 0,
     VIMMetalScalingFilterNearest = 1,
     VIMMetalScalingFilterFSR1 = 2,
+    VIMMetalScalingFilterMetalFX = 3,
 };
 static inline VIMMetalScalingFilter VIMScalingFilterFromString(NSString * _Nullable name) {
     if ([name isEqual:@"nearest"]) return VIMMetalScalingFilterNearest;
+    if ([name isEqual:@"metalfx"]) return VIMMetalScalingFilterMetalFX;
     if ([name isEqual:@"fsr1"]) return VIMMetalScalingFilterFSR1;
     return VIMMetalScalingFilterLinear;
 }
@@ -57,14 +64,21 @@ static inline VIMMetalScalingFilter VIMScalingFilterFromString(NSString * _Nulla
 /// (Windows and pre-Metal macOS guests). Prevents Cmd+Shift+M from decoupling
 /// the host cursor on guests without a relative mouse device.
 @property(nonatomic) BOOL supportsRelativeMouseMode;
+@property(nonatomic) BOOL relativeMouseSupported;
 @property(nonatomic) BOOL relativeMouseMode;
 @property(nonatomic, copy, nullable) void (^relativeMouseModeObserver)(void);
-/// Compositor sampling only; no guest mode, pixel copy or extra render pass.
-@property(nonatomic) BOOL nearestNeighborScaling;
-/// Active presentation scaling filter (Linear, Nearest Neighbor, or AMD FSR 1.0).
+/// Compositor / GPU presentation scaling filter (Linear, Nearest Neighbor, MetalFX Spatial, or FSR 1.0).
 @property(nonatomic) VIMMetalScalingFilter scalingFilter;
+/// MetalFX spatial sharpening strength in [0.0, 1.0] (default 0.40).
+/// 0.0 blends to smooth linear; higher values apply anti-ringed MetalFX detail.
+@property(nonatomic) float metalFXSharpness;
 /// AMD FSR 1.0 RCAS sharpening strength in [0.0, 1.0] (default 0.50).
+/// 0.0 runs EASU upsampling only; higher values increase RCAS contrast-adaptive sharpening.
 @property(nonatomic) float fsrSharpness;
+/// Backward-compatible convenience accessor mirroring scalingFilter == VIMMetalScalingFilterNearest.
+@property(nonatomic) BOOL nearestNeighborScaling;
+/// YES when the system default Metal device supports MetalFX Spatial Upscaling (macOS 13+ Apple Silicon).
++ (BOOL)supportsMetalFXScaling;
 /// When YES, allows ProMotion/VRR display link to ramp down to 24 Hz while idle.
 @property(nonatomic) BOOL adaptiveRefresh;
 /// When YES (default), Relative Mouse mode reads raw unaccelerated mouse deltas via GCMouse.
@@ -73,13 +87,45 @@ static inline VIMMetalScalingFilter VIMScalingFilterFromString(NSString * _Nulla
 @property(nonatomic) BOOL releaseWithControlOption;
 /// The boot's virtual ISO identity uses Apple's USB-to-ADB position swap.
 @property(nonatomic) BOOL appleISOKeyboard;
+/// Windows modifier remapping strategy (Default, Swap Command <-> Control, or Command -> Control).
+@property(nonatomic) VIMWindowsKeyboardMapping windowsKeyboardMapping;
+/// Last known guest Caps Lock latch state used to keep host and guest Caps Lock aligned.
+@property(nonatomic) BOOL guestCapsLockState;
+/// Reconcile guest Caps Lock latch state with host NSEventModifierFlags when input is captured.
+- (void)syncCapsLockIfNeededWithFlags:(NSEventModifierFlags)flags;
 /// Lion (10.7) and newer default to Natural Scrolling inside the guest OS;
 /// Tiger/Leopard/Snow Leopard and Windows do not apply Natural Scrolling in the guest.
 @property(nonatomic) BOOL guestHasNaturalScrolling;
+/// Invoked when the user drops host files onto the VM display.
+@property(nonatomic, copy, nullable) void (^fileDropHandler)(NSArray<NSURL *> *urls, CGPoint normalizedPoint);
+/// Count of GPU-completed frames presented by this view.
+@property(nonatomic, readonly) NSUInteger completedFrames;
+/// Invoked on the main thread when a new frame completes presentation.
+@property(nonatomic, copy, nullable) void (^framePresentedObserver)(NSUInteger completedFrames);
+/// When YES, all guest keyboard/mouse/scroll/drag input is blocked and host shortcuts stay active.
+@property(nonatomic) BOOL inputLocked;
+/// Optional sub-rect (in view bounds coordinates) used to render a live scaled preview while
+/// keeping this view full-bleed so auto-resize geometry stays untouched. NSZeroRect = full bounds.
+@property(nonatomic) NSRect customPresentationRect;
+/// Corner radius applied to the presentation layer when customPresentationRect is non-empty.
+@property(nonatomic) CGFloat customPresentationCornerRadius;
+/// Smoothly transitions customPresentationRect and corner radius (holding native Linear scaling
+/// until completion to avoid scaler swapchain churn).
+- (void)animateCustomPresentationRect:(NSRect)targetRect
+                         cornerRadius:(CGFloat)cornerRadius
+                             duration:(NSTimeInterval)duration
+                           completion:(nullable void (^)(void))completion;
+/// Computes a lightweight 64x36 downsampled luma hash of the latest visible guest frame for
+/// stall detection. Returns valid=NO when occluded, sleeping, or no frame is available.
+- (void)sampleVisualHashWithCompletion:(void (^)(uint64_t hash, BOOL valid))completion;
 - (void)captureInput;
 - (void)releaseInputCapture;
 - (void)refreshNativeCursor;
+/// Returns YES if a visible sibling view ordered above this view covers pointInWindow.
+- (BOOL)isPointOccludedBySibling:(NSPoint)pointInWindow;
 - (void)capturePNG:(void (^)(NSData *_Nullable png))completion;
+/// Captures the final presented drawable texture (including GPU upscaling such as MetalFX).
+- (void)capturePresentedPNG:(void (^)(NSData *_Nullable png))completion;
 /// Explicit diagnostic helper: capture the next incoming guest frame offscreen
 /// even while occluded, minimized, or hidden.
 - (void)captureNextOccludedFramePNG:(void (^)(NSData *_Nullable png))completion;

@@ -27,6 +27,7 @@ static NSError *VIMQMPTransportError(NSString *message) {
 @property uint64_t sequence;
 @property BOOL guestAgent;
 @property BOOL awaitingSentinel;
+@property BOOL streamBroken;
 @property double responseDeadline;
 @end
 @implementation VIMQMPConnection
@@ -46,56 +47,79 @@ static NSError *VIMQMPTransportError(NSString *message) {
 - (instancetype)initWithGuestAgentSocketPath:(NSString *)path {
     return [self initWithSocketPath:path guestAgent:YES];
 }
-- (void)connectWithCompletion:(void (^)(NSError *))completion {
-    dispatch_async(self.queue, ^{
-        NSError *error=nil;
-        if (!self.ready) {
-            struct sockaddr_un address={.sun_family=AF_UNIX};
-            if (strlen(self.path.fileSystemRepresentation)>=sizeof(address.sun_path)) {
-                error=VIMQMPError(VIMLocalized(@"qmpconnection.the-control-connection-path-is-too-long", @"The control connection path is too long."));
-            } else {
-                strlcpy(address.sun_path,self.path.fileSystemRepresentation,sizeof(address.sun_path));
-                // QEMU creates this socket shortly after process launch. Bounded retry,
-                // off the UI thread; close cancels the retry without starting another VM.
-                for (unsigned attempt=0;attempt<100;attempt++) {
-                    [self.lock lock]; BOOL stopped=self.stopped; [self.lock unlock];
-                    if(stopped) break;
-                    int fd=socket(AF_UNIX,SOCK_STREAM,0);
-                    if(fd<0) break;
-                    if(!connect(fd,(struct sockaddr *)&address,sizeof(address))) {
-                        uid_t uid;gid_t gid;
-                        if(getpeereid(fd,&uid,&gid)||uid!=getuid()) { close(fd);break; }
-                        fcntl(fd,F_SETFD,FD_CLOEXEC);
-                        struct timeval timeout={.tv_sec=5};int one=1;
-                        setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
-                        setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
-                        setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));
-                        [self.lock lock];
-                        if(self.stopped) close(fd); else self.descriptor=fd;
-                        [self.lock unlock]; break;
-                    }
-                    close(fd); usleep(100000);
+- (BOOL)isReady {
+    [self.lock lock];
+    BOOL ready=self.ready&&!self.stopped&&self.descriptor>=0;
+    [self.lock unlock];
+    return ready;
+}
+- (NSError *)connectOnQueue {
+    NSError *error=nil;
+    [self.lock lock];
+    BOOL ready=self.ready,stopped=self.stopped;
+    [self.lock unlock];
+    if (!ready) {
+        if (stopped) return VIMQMPError(VIMLocalized(@"qmpconnection.the-virtual-machine-is-not-ready-for-commands", @"The virtual machine is not ready for commands."));
+        struct sockaddr_un address={.sun_family=AF_UNIX};
+        if (strlen(self.path.fileSystemRepresentation)>=sizeof(address.sun_path)) {
+            error=VIMQMPError(VIMLocalized(@"qmpconnection.the-control-connection-path-is-too-long", @"The control connection path is too long."));
+        } else {
+            strlcpy(address.sun_path,self.path.fileSystemRepresentation,sizeof(address.sun_path));
+            // QEMU creates this socket shortly after process launch. Bounded retry,
+            // off the UI thread; close cancels the retry without starting another VM.
+            for (unsigned attempt=0;attempt<100;attempt++) {
+                [self.lock lock]; stopped=self.stopped; [self.lock unlock];
+                if(stopped) break;
+                int fd=socket(AF_UNIX,SOCK_STREAM,0);
+                if(fd<0) break;
+                if(!connect(fd,(struct sockaddr *)&address,sizeof(address))) {
+                    uid_t uid;gid_t gid;
+                    if(getpeereid(fd,&uid,&gid)||uid!=getuid()) { close(fd);break; }
+                    fcntl(fd,F_SETFD,FD_CLOEXEC);
+                    struct timeval timeout={.tv_sec=5};int one=1;
+                    setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+                    setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
+                    setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));
+                    [self.lock lock];
+                    if(self.stopped) close(fd); else self.descriptor=fd;
+                    [self.lock unlock]; break;
                 }
-                if(self.descriptor<0) error=VIMQMPError(VIMLocalized(@"qmpconnection.the-virtual-machine-s-control-connection-did-not-become-available", @"The virtual machine’s control connection did not become available."));
-                else {
-                    if(self.guestAgent) {
-                        uint64_t nonce=0;arc4random_buf(&nonce,sizeof(nonce));
-                        NSNumber *token=@(nonce & INT64_MAX);
-                        self.awaitingSentinel=YES;
-                        id reply=[self request:@"guest-sync-delimited" arguments:@{@"id":token} error:&error];
-                        if(!error && ![reply isEqual:token])error=VIMQMPError(VIMLocalized(@"qmpconnection.guest-agent-synchronization-failed", @"Guest-agent synchronization failed."));
-                    } else {
-                        self.responseDeadline=NSProcessInfo.processInfo.systemUptime+5;
-                        NSDictionary *greeting=[self readObject:&error];
-                        if(greeting && ![greeting[@"QMP"] isKindOfClass:NSDictionary.class])
-                            error=VIMQMPError(VIMLocalized(@"qmpconnection.the-virtual-machine-sent-an-invalid-control-greeting", @"The virtual machine sent an invalid control greeting."));
-                        if(!error)[self request:@"qmp_capabilities" arguments:@{} error:&error];
-                    }
-                    self.ready=error==nil;
+                close(fd); usleep(100000);
+            }
+            if(self.descriptor<0) error=VIMQMPError(VIMLocalized(@"qmpconnection.the-virtual-machine-s-control-connection-did-not-become-available", @"The virtual machine’s control connection did not become available."));
+            else {
+                if(self.guestAgent) {
+                    uint64_t nonce=0;arc4random_buf(&nonce,sizeof(nonce));
+                    NSNumber *token=@(nonce & INT64_MAX);
+                    self.awaitingSentinel=YES;
+                    id reply=[self request:@"guest-sync-delimited" arguments:@{@"id":token} error:&error];
+                    if(!error && ![reply isEqual:token])error=VIMQMPError(VIMLocalized(@"qmpconnection.guest-agent-synchronization-failed", @"Guest-agent synchronization failed."));
+                } else {
+                    self.responseDeadline=NSProcessInfo.processInfo.systemUptime+5;
+                    NSDictionary *greeting=[self readObject:&error];
+                    if(greeting && ![greeting[@"QMP"] isKindOfClass:NSDictionary.class])
+                        error=VIMQMPError(VIMLocalized(@"qmpconnection.the-virtual-machine-sent-an-invalid-control-greeting", @"The virtual machine sent an invalid control greeting."));
+                    if(!error)[self request:@"qmp_capabilities" arguments:@{} error:&error];
                 }
+                [self.lock lock];
+                self.ready=(error==nil&&!self.stopped&&self.descriptor>=0);
+                [self.lock unlock];
             }
         }
-        if(error) [self discardDescriptor];
+    }
+    if(error) [self discardDescriptor];
+    return error;
+}
+- (void)connectWithCompletion:(void (^)(NSError *))completion {
+    dispatch_async(self.queue, ^{
+        NSError *error=[self connectOnQueue];
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+    });
+}
+- (void)reconnectWithCompletion:(void (^)(NSError *))completion {
+    dispatch_async(self.queue, ^{
+        [self discardDescriptor];
+        NSError *error=[self connectOnQueue];
         dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
     });
 }
@@ -120,15 +144,20 @@ static NSError *VIMQMPTransportError(NSString *message) {
             NSUInteger length=newline-bytes+1;
             NSData *line=[self.buffer subdataWithRange:NSMakeRange(0,length)];
             [self.buffer replaceBytesInRange:NSMakeRange(0,length) withBytes:NULL length:0];
-            id object=[NSJSONSerialization JSONObjectWithData:line options:0 error:error];
+            NSError *parseError=nil;
+            id object=[NSJSONSerialization JSONObjectWithData:line options:0 error:&parseError];
             if(![object isKindOfClass:NSDictionary.class]) {
-                if(error) *error=VIMQMPError(VIMLocalized(@"qmpconnection.invalid-control-response", @"Invalid control response."));return nil;
+                // Malformed or non-object JSON leaves the transmitted command's
+                // execution outcome uncertain (code 3), distinct from a valid
+                // QMP {"error": ...} command rejection (code 1).
+                if(error) *error=VIMQMPTransportError(VIMLocalized(@"qmpconnection.invalid-control-response", @"Invalid control response."));return nil;
             }
             return object;
         }
         // guest-exec-status carries up to two base64-encoded captured streams.
         if(self.buffer.length>=(self.guestAgent?32:1)*1024*1024) {
-            if(error)*error=VIMQMPError(VIMLocalized(@"qmpconnection.the-control-response-exceeded-its-size-limit", @"The control response exceeded its size limit."));return nil;
+            self.streamBroken=YES;
+            if(error)*error=VIMQMPTransportError(VIMLocalized(@"qmpconnection.the-control-response-exceeded-its-size-limit", @"The control response exceeded its size limit."));return nil;
         }
         uint8_t chunk[4096];ssize_t n;
         double left=self.responseDeadline-NSProcessInfo.processInfo.systemUptime;
@@ -137,7 +166,11 @@ static NSError *VIMQMPTransportError(NSString *message) {
         if(!timeout.tv_sec&&!timeout.tv_usec)timeout.tv_usec=1;
         setsockopt(self.descriptor,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
         do { n=read(self.descriptor,chunk,sizeof(chunk)); } while(n<0&&errno==EINTR);
-        if(n<=0) { if(error)*error=VIMQMPTransportError(VIMLocalized(@"qmpconnection.the-control-connection-ended-or-timed-out", @"The control connection ended or timed out."));return nil; }
+        if(n<=0) {
+            if(n==0||(errno!=EAGAIN&&errno!=EWOULDBLOCK))self.streamBroken=YES;
+            if(error)*error=VIMQMPTransportError(VIMLocalized(@"qmpconnection.the-control-connection-ended-or-timed-out", @"The control connection ended or timed out."));
+            return nil;
+        }
         [self.buffer appendBytes:chunk length:n];
         // The agent deadline bounds silence, not transfer time: a legacy guest
         // answers over a 115200-baud UART, so a large capture takes minutes.
@@ -162,13 +195,17 @@ static NSError *VIMQMPTransportError(NSString *message) {
     while(remaining) {
         ssize_t n=write(self.descriptor,bytes,remaining);
         if(n<0&&errno==EINTR)continue;
-        if(n<=0) { if(error)*error=VIMQMPError(VIMLocalized(@"qmpconnection.could-not-send-a-virtual-machine-command", @"Could not send a virtual machine command."));return nil; }
+        if(n<=0) {
+            if(n==0||(errno!=EAGAIN&&errno!=EWOULDBLOCK))self.streamBroken=YES;
+            if(error)*error=VIMQMPTransportError(VIMLocalized(@"qmpconnection.could-not-send-a-virtual-machine-command", @"Could not send a virtual machine command."));
+            return nil;
+        }
         bytes+=n;remaining-=n;
     }
     for(unsigned events=0;events<1024;events++) {
         NSDictionary *response=[self readObject:error];if(!response)return nil;
         if(response[@"event"]) {
-            if(!self.guestAgent&&[@[@"RESET",@"SHUTDOWN",@"SUSPEND",@"WAKEUP",@"STOP",@"RESUME",@"GUEST_PANICKED",@"WATCHDOG",@"DEVICE_TRAY_MOVED"] containsObject:response[@"event"]]) {
+            if(!self.guestAgent&&[@[@"RESET",@"SHUTDOWN",@"SUSPEND",@"WAKEUP",@"STOP",@"RESUME",@"GUEST_PANICKED",@"WATCHDOG",@"DEVICE_TRAY_MOVED",@"DEVICE_DELETED"] containsObject:response[@"event"]]) {
                 void (^handler)(NSDictionary *)=self.lifecycleEventHandler;
                 if(handler)dispatch_async(dispatch_get_main_queue(),^{handler(response);});
             }
@@ -188,32 +225,67 @@ static NSError *VIMQMPTransportError(NSString *message) {
         if(self.guestAgent&&[command isEqual:@"guest-sync-delimited"]&&
            ![response[@"return"] isEqual:arguments[@"id"]])continue;
         if(![response[@"id"] isEqual:identifier]&&!(self.guestAgent&&!response[@"id"])) {
-            if(error)*error=VIMQMPError(VIMLocalized(@"qmpconnection.an-unexpected-control-response-was-received", @"An unexpected control response was received."));return nil;
+            if(error)*error=VIMQMPTransportError(VIMLocalized(@"qmpconnection.an-unexpected-control-response-was-received", @"An unexpected control response was received."));return nil;
+        }
+        if(response[@"error"]&&response[@"return"]) {
+            if(error)*error=VIMQMPTransportError(VIMLocalized(@"qmpconnection.invalid-control-response", @"Invalid control response."));
+            return nil;
         }
         if(response[@"error"]) {
-            id detail=[response[@"error"] isKindOfClass:NSDictionary.class]?response[@"error"][@"desc"]:nil;
+            if(![response[@"error"] isKindOfClass:NSDictionary.class]) {
+                if(error)*error=VIMQMPTransportError(VIMLocalized(@"qmpconnection.invalid-control-response", @"Invalid control response."));
+                return nil;
+            }
+            NSDictionary *errDict=response[@"error"];
+            id errClass=errDict[@"class"];
+            id detail=errDict[@"desc"];
+            if(![errClass isKindOfClass:NSString.class]&&![detail isKindOfClass:NSString.class]) {
+                if(error)*error=VIMQMPTransportError(VIMLocalized(@"qmpconnection.invalid-control-response", @"Invalid control response."));
+                return nil;
+            }
             if(error)*error=[detail isEqual:@"VIMInputQueueFull"]?
                 [NSError errorWithDomain:@"VirtualIntelMac.Control" code:2
                     userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"qmpconnection.the-guest-keyboard-is-busy", @"The guest keyboard is busy.")}]:
                 VIMQMPError([detail isKindOfClass:NSString.class]?detail:VIMLocalized(@"qmpconnection.the-virtual-machine-rejected-this-command", @"The virtual machine rejected this command."));
             return nil;
         }
-        if(!response[@"return"]) { if(error)*error=VIMQMPError(VIMLocalized(@"qmpconnection.the-control-response-was-incomplete", @"The control response was incomplete."));return nil; }
+        if(!response[@"return"]) { if(error)*error=VIMQMPTransportError(VIMLocalized(@"qmpconnection.the-control-response-was-incomplete", @"The control response was incomplete."));return nil; }
         return response[@"return"];
     }
-    if(error)*error=VIMQMPError(VIMLocalized(@"qmpconnection.too-many-unsolicited-control-events", @"Too many unsolicited control events."));return nil;
+    if(error)*error=VIMQMPTransportError(VIMLocalized(@"qmpconnection.too-many-unsolicited-control-events", @"Too many unsolicited control events."));return nil;
+}
+- (void)drainPendingLifecycleEventsOnQueueWithTimeout:(double)timeoutSeconds {
+    if(self.guestAgent||self.descriptor<0)return;
+    double savedDeadline=self.responseDeadline;
+    BOOL savedBroken=self.streamBroken;
+    self.responseDeadline=NSProcessInfo.processInfo.systemUptime+timeoutSeconds;
+    for(NSUInteger i=0;i<4096;i++) {
+        NSDictionary *event=[self readObject:NULL];if(!event)break;
+        void (^handler)(NSDictionary *)=self.lifecycleEventHandler;
+        if([event[@"event"] isKindOfClass:NSString.class]&&handler)
+            dispatch_async(dispatch_get_main_queue(),^{handler(event);});
+    }
+    self.responseDeadline=savedDeadline;
+    self.streamBroken=savedBroken;
 }
 - (void)execute:(NSString *)command arguments:(NSDictionary *)arguments
     completion:(void (^)(id,NSError *))completion {
     dispatch_async(self.queue, ^{
         NSError *error=nil;id result=nil;
-        if(!self.ready)error=VIMQMPError(VIMLocalized(@"qmpconnection.the-virtual-machine-is-not-ready-for-commands", @"The virtual machine is not ready for commands."));
-        else {
+        [self.lock lock];
+        BOOL ready=self.ready,stopped=self.stopped;
+        [self.lock unlock];
+        if(!ready) {
+            error=stopped?
+                VIMQMPError(VIMLocalized(@"qmpconnection.the-virtual-machine-is-not-ready-for-commands", @"The virtual machine is not ready for commands.")):
+                VIMQMPTransportError(VIMLocalized(@"qmpconnection.the-virtual-machine-is-not-ready-for-commands", @"The virtual machine is not ready for commands."));
+        } else {
             // The emulator rejects a full keyboard batch before dispatching any
             // of it. Keep ordering on this serial queue and never block AppKit.
             double deadline=NSProcessInfo.processInfo.systemUptime+5.0;
             do {
                 error=nil;
+                self.streamBroken=NO;
                 result=[self request:command arguments:arguments error:&error];
                 if(![command isEqual:@"input-send-event"]||error.code!=2||
                    ![error.domain isEqual:@"VirtualIntelMac.Control"])break;
@@ -227,22 +299,22 @@ static NSError *VIMQMPTransportError(NSString *message) {
             // it recovers after the port hang-up. A legacy UART agent
             // sees no hang-up and may still owe the abandoned reply; the
             // silence-based deadline above lets the next sync drain it.
-            if(error&&self.guestAgent)[self discardDescriptor];
+            // For QMP, keep the stream open on plain response timeouts so
+            // subsequent commands can drain obsolete replies by ID. When the
+            // stream breaks (e.g. EPIPE on guest-reset exit), drain any already
+            // queued lifecycle events (such as SHUTDOWN) before discarding the
+            // descriptor so the exit handler never loses a reboot reason.
+            if(error&&(self.guestAgent||self.streamBroken)) {
+                if(!self.guestAgent&&self.descriptor>=0)[self drainPendingLifecycleEventsOnQueueWithTimeout:0.15];
+                [self discardDescriptor];
+            }
         }
         dispatch_async(dispatch_get_main_queue(), ^{ completion(result,error); });
     });
 }
 - (void)drainLifecycleEventsAfterExitWithCompletion:(void (^)(void))completion {
     dispatch_async(self.queue,^{
-        if(!self.guestAgent&&self.descriptor>=0) {
-            self.responseDeadline=NSProcessInfo.processInfo.systemUptime+.5;
-            for(NSUInteger i=0;i<4096;i++) {
-                NSDictionary *event=[self readObject:NULL];if(!event)break;
-                void (^handler)(NSDictionary *)=self.lifecycleEventHandler;
-                if([event[@"event"] isKindOfClass:NSString.class]&&handler)
-                    dispatch_async(dispatch_get_main_queue(),^{handler(event);});
-            }
-        }
+        [self drainPendingLifecycleEventsOnQueueWithTimeout:0.5];
         // Same serial/main queues as regular request dispatch: every observed
         // SHUTDOWN reason reaches the owner before its termination decision.
         dispatch_async(dispatch_get_main_queue(),completion);

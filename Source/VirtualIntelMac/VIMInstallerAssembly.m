@@ -375,9 +375,9 @@ static bool HFSExtractionProgress(uint64_t completed,uint64_t total,void *contex
        ![info[@"Size"] isKindOfClass:NSNumber.class]||[info[@"Size"] longLongValue]!=image.st_size||
        ([@[@"tiger",@"leopard",@"snowleopard"] containsObject:guest]&&![info[@"PartitionedInstaller"] isEqual:@YES])||
        ([guest isEqual:@"tiger"]&&(![info[@"TigerRestorePolicyVersion"] isEqual:@1]||![info[@"TigerControlBootstrapVersion"] isEqual:@8]||![info[@"DiscTwoExcluded"] isEqual:@YES]||![info[@"RestoreModelRestrictionRemoved"] isEqual:@YES])))
-        return AssemblyError(error,VIMLocalized(@"installerassembly.the-prepared-installer-is-incomplete-or-has-changed-prepare-it", @"The prepared installer is incomplete or has changed. Prepare it again from the original installer. Your virtual Mac and downloaded installer haven’t been changed."));
+        return AssemblyError(error,VIMLocalized(@"installerassembly.the-prepared-installer-is-incomplete-or-has-changed-prepare-it", @"The prepared installer is incomplete or has changed. Prepare it again from the original installer. Your virtual machine and downloaded installer haven’t been changed."));
     if(!PreparedImageHasBootBlocks(URL))
-        return AssemblyError(error,VIMLocalized(@"installerassembly.the-prepared-installer-s-disk-header-is-unreadable-prepare-it", @"The prepared installer’s disk header is unreadable. Prepare it again from the original installer. Your virtual Mac and original installer haven’t been changed."));
+        return AssemblyError(error,VIMLocalized(@"installerassembly.the-prepared-installer-s-disk-header-is-unreadable-prepare-it", @"The prepared installer’s disk header is unreadable. Prepare it again from the original installer. Your virtual machine and original installer haven’t been changed."));
     return YES;
 }
 + (void)retireCompletedDownloads:(NSDictionary<NSString *,NSURL *> *)files {
@@ -901,7 +901,7 @@ static bool HFSExtractionProgress(uint64_t completed,uint64_t total,void *contex
             VIMHostInstallTimingRecordDuration(defaults,key,[stage[@"Seconds"] doubleValue]);
         }
         if(measureTimings)[defaults setObject:observedStages forKey:[timingKey stringByAppendingString:@"-stages"]];
-        [self report:VIMLocalized(@"viminstallerassembly.finishing-your-virtual-mac", @"Finishing your virtual Mac…")];
+        [self report:VIMLocalized(@"viminstallerassembly.finishing-your-virtual-mac", @"Finishing your virtual machine…")];
         [self completedWork:.99];
         return YES;
     }
@@ -910,7 +910,7 @@ static bool HFSExtractionProgress(uint64_t completed,uint64_t total,void *contex
     NSString *finalStage=[NSDictionary dictionaryWithContentsOfURL:progressURL][@"Stage"];
     if([finalStage isKindOfClass:NSString.class]&&finalStage.length)stageID=finalStage;
     BOOL noSpace=task.terminationReason==NSTaskTerminationReasonExit&&task.terminationStatus==ENOSPC;
-    NSString *detail=noSpace?VIMLocalized(@"viminstallerassembly.there-isn-t-enough-free-space-to-finish-preparing", @"There isn’t enough free space to finish preparing this virtual Mac. Check the free space on your library drive and the storage size you chose for this Mac, then try again. Your download was kept."):
+    NSString *detail=noSpace?VIMLocalized(@"viminstallerassembly.there-isn-t-enough-free-space-to-finish-preparing", @"There isn’t enough free space to finish preparing this virtual machine. Check the free space on your library drive and the storage size you chose for this Mac, then try again. Your download was kept."):
         [stageID isEqual:@"apfs"]?VIMLocalized(@"viminstallerassembly.this-mac-couldn-t-finish-preparing-the-apfs-volumes", @"This Mac couldn’t finish preparing the APFS volumes. Your download was kept. Choose Try Again to retry."):
         [@[@"prelink",@"dyld"] containsObject:stageID?:@""]?VIMLocalized(@"viminstallerassembly.this-mac-couldn-t-finish-building-the-startup-files", @"This Mac couldn’t finish building the startup files. Your download was kept. Choose Try Again to retry."):
         VIMLocalized(@"viminstallerassembly.this-mac-couldn-t-finish-preparing-the-installed-system", @"This Mac couldn’t finish preparing the installed system. Your download was kept. Choose Try Again to retry.");

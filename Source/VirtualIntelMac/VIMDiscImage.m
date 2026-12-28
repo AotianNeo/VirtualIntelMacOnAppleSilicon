@@ -53,9 +53,9 @@ NSError *VIMFriendlyDiscImageError(NSString *path,NSError *underlying) {
             [detail containsString:@" lock"]||[detail containsString:@"locked"])
         advice=VIMLocalized(@"discimage.close-other-apps-using-this-image", @"Close other apps using this image. If the image is mounted on this Mac, eject it, then try again.");
     else if([detail containsString:@"encrypt"]||[detail containsString:@"password"])
-        advice=VIMLocalized(@"discimage.password-protected-disk-images-can-t-be-connected-to-a", @"Password-protected disk images can’t be connected to a virtual Mac. Choose an unencrypted image instead.");
+        advice=VIMLocalized(@"discimage.password-protected-disk-images-can-t-be-connected-to-a", @"Password-protected disk images can’t be connected to a virtual machine. Choose an unencrypted image instead.");
     else if([detail containsString:@"no free ports"]||[detail containsString:@"not found (in use?)"])
-        advice=VIMLocalized(@"discimage.this-virtual-mac-s-usb-ports-are-in-use-disconnect", @"This virtual Mac’s USB ports are in use. Disconnect another image or USB device, then try again.");
+        advice=VIMLocalized(@"discimage.this-virtual-mac-s-usb-ports-are-in-use-disconnect", @"This virtual machine’s USB ports are in use. Disconnect another image or USB device, then try again.");
     else if([detail containsString:@"xz"]||[detail containsString:@"lzma"]||[detail containsString:@"not supported"]||[detail containsString:@"unsupported"])
         advice=VIMLocalized(@"discimage.this-image-uses-a-disk-format-or-compression-method-that", @"This image uses a disk format or compression method that ChimeraVM can’t read. Choose an ISO, CDR or Toast image, or a DMG that is uncompressed or uses zlib, bzip2 or LZFSE compression. No conversion was attempted, and your original image hasn’t been changed.");
     return [NSError errorWithDomain:@"VirtualIntelMac.DiscImage" code:2 userInfo:@{

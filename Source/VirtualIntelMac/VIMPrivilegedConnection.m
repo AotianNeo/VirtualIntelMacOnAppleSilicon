@@ -1,4 +1,5 @@
 #import "VIMPrivilegedConnection.h"
+#import "VIMLocalization.h"
 #include <fcntl.h>
 #import "../compat/VIMHelperXPC.h"
 #import "../USBHelper/VIMUSBProtocol.h"
@@ -15,12 +16,18 @@
 @property(copy) void (^failure)(NSError *);
 @end
 
+static NSError *VIMHelperVerificationError(void) {
+    return [NSError errorWithDomain:@"VirtualIntelMac.Helper" code:1
+        userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"helper.connection-verify-failed", @"The helper connection could not be verified. Try again.")}];
+}
+
 @implementation VIMPrivilegedConnection
 - (instancetype)initWithMachServiceName:(NSString *)name requirement:(NSString *)requirement {
     if((self=[super init])) {
-        if(!requirement.length)return nil;
+        if(![requirement isKindOfClass:NSString.class]||!requirement.length)return nil;
         _requirement=[requirement copy];
         _peer=xpc_connection_create_mach_service(name.UTF8String,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
+        if(!_peer)return nil;
         __weak typeof(self) weakSelf=self;
         xpc_connection_set_event_handler(_peer,^(xpc_object_t event){
             if(xpc_get_type(event)==XPC_TYPE_ERROR) {
@@ -43,7 +50,7 @@
     NSString *requirement=self.requirement;
     xpc_connection_send_message_with_reply(self.peer,message,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^(xpc_object_t response){
         if(!VIMHelperMessageMatches(response,requirement)) {
-            reply(NULL,[NSError errorWithDomain:@"VirtualIntelMac.Helper" code:1 userInfo:@{NSLocalizedDescriptionKey:@"The helper connection could not be verified. Try again."}]);return;
+            reply(NULL,VIMHelperVerificationError());return;
         }
         reply(response,VIMHelperReplyError(response));
     });
@@ -60,13 +67,19 @@
 }
 - (void)beginDevice:(NSDictionary *)identity listener:(NSFileHandle *)listener processID:(NSNumber *)processID reply:(void (^)(NSString *,NSError *))reply {
     [self.connection send:@"begin-device" payload:@{@"Identity":identity,@"ProcessID":processID} handle:listener
-        reply:^(xpc_object_t response,NSError *error){reply(response?VIMHelperPayload(response)[@"Session"]:nil,error);}];
+        reply:^(xpc_object_t response,NSError *error){
+            id session=response?VIMHelperPayload(response)[@"Session"]:nil;
+            if(![session isKindOfClass:NSString.class]||![session length]){
+                reply(nil,error?:VIMHelperVerificationError());return;
+            }
+            reply(session,error);
+        }];
 }
 - (void)waitForCapture:(NSString *)sessionID reply:(void (^)(NSError *))reply {
-    [self.connection send:@"wait-capture" payload:@{@"Session":sessionID} handle:nil reply:^(xpc_object_t response,NSError *error){reply(error);}];
+    [self.connection send:@"wait-capture" payload:@{@"Session":sessionID} handle:nil reply:^(__unused xpc_object_t response,NSError *error){reply(error);}];
 }
 - (void)endSession:(NSString *)sessionID reply:(void (^)(void))reply {
-    [self.connection send:@"end-session" payload:@{@"Session":sessionID} handle:nil reply:^(xpc_object_t response,NSError *error){if(error)self.failure(error);else reply();}];
+    [self.connection send:@"end-session" payload:@{@"Session":sessionID} handle:nil reply:^(__unused xpc_object_t response,NSError *error){if(error)self.failure(error);else reply();}];
 }
 - (void)startMode:(NSString *)mode bridge:(NSString *)bridge reply:(void (^)(NSFileHandle *,NSDictionary *,NSError *))reply {
     [self.connection send:@"start-network" payload:@{@"Mode":mode,@"Bridge":bridge} handle:nil reply:^(xpc_object_t response,NSError *error){
@@ -74,6 +87,6 @@
     }];
 }
 - (void)stopWithReply:(void (^)(void))reply {
-    [self.connection send:@"stop-network" payload:nil handle:nil reply:^(xpc_object_t response,NSError *error){if(error)self.failure(error);else reply();}];
+    [self.connection send:@"stop-network" payload:nil handle:nil reply:^(__unused xpc_object_t response,NSError *error){if(error)self.failure(error);else reply();}];
 }
 @end

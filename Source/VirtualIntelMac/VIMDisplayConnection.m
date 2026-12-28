@@ -90,15 +90,17 @@ static NSError *VIMDisplayError(NSString *message) {
     if(self.stopped)return nil;
     if(self.surfaceListener)return self.surfaceServiceName;
     mach_port_t port=MACH_PORT_NULL;
-    kern_return_t kr=mach_port_allocate(mach_task_self(),MACH_PORT_RIGHT_RECEIVE,&port);
-    if(!kr)kr=mach_port_insert_right(mach_task_self(),port,port,MACH_MSG_TYPE_MAKE_SEND);
+    // Own one send reference and the receive right together, even on setup
+    // failure. mach_port_destruct drops exactly those two rights.
+    mach_port_options_t options = { .flags = MPO_INSERT_SEND_RIGHT };
+    kern_return_t kr=mach_port_construct(mach_task_self(),&options,0,&port);
     NSString *name=[@"com.aotianneo.chimeravm.surface." stringByAppendingString:NSUUID.UUID.UUIDString];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     if(!kr)kr=bootstrap_register(bootstrap_port,(char *)name.UTF8String,port);
 #pragma clang diagnostic pop
     if(kr){
-        if(port)mach_port_destroy(mach_task_self(),port);
+        if(port)mach_port_destruct(mach_task_self(),port,-1,0);
         if(error)*error=VIMDisplayError(VIMLocalized(@"displayconnection.the-gpu-display-connection-could-not-be-created", @"The GPU display connection could not be created."));
         return nil;
     }
@@ -106,11 +108,11 @@ static NSError *VIMDisplayError(NSString *message) {
     self.surfaceListener=dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV,port,0,dispatch_get_main_queue());
     if(!self.surfaceListener){
         self.surfaceServiceName=nil;
-        mach_port_destroy(mach_task_self(),port);return nil;
+        mach_port_destruct(mach_task_self(),port,-1,0);return nil;
     }
     __weak VIMDisplayConnection *weakSelf=self;
     dispatch_source_set_event_handler(self.surfaceListener,^{[weakSelf receiveSurface:port];});
-    dispatch_source_set_cancel_handler(self.surfaceListener,^{mach_port_destroy(mach_task_self(),port);});
+    dispatch_source_set_cancel_handler(self.surfaceListener,^{mach_port_destruct(mach_task_self(),port,-1,0);});
     [self.surfaceCacheLock lock];
     self.surfaceReceivePort=port;
     [self.surfaceCacheLock unlock];
@@ -399,8 +401,10 @@ static NSError *VIMDisplayError(NSString *message) {
     });
     if (!installed) return installationError ?: VIMDisplayError(VIMLocalized(@"displayconnection.the-guest-display-was-closed", @"The guest display was closed."));
     dispatch_async(dispatch_get_main_queue(), ^{
-        if(self.requestedWidth)[self requestWidth:self.requestedWidth height:self.requestedHeight density:self.requestedDensity];
+        // Reapply refresh before the mode so the first post-connect modeset
+        // already uses the target rate on VirtIO scanout.
         if(self.requestedRefreshMHz>=24000)[self requestRefreshRateMHz:self.requestedRefreshMHz];
+        if(self.requestedWidth)[self requestWidth:self.requestedWidth height:self.requestedHeight density:self.requestedDensity];
         if(self.hasRequestedWindowVisible || self.requestedHostHz)
             [self sendWindowVisible:self.requestedWindowVisible focused:self.requestedWindowFocused
                              hostHz:self.requestedHostHz inputPulse:NO];
@@ -517,7 +521,7 @@ static NSError *VIMDisplayError(NSString *message) {
                 if (!self.surfaceAllowsSoftwareFallback) { dispatch_semaphore_signal(completed); return; }
                 self.surfaceActive = NO;
             }
-            [view presentWidth:frame.width height:frame.height stride:frame.stride completion:^(BOOL presented) {
+            [view presentWidth:frame.width height:frame.height stride:frame.stride completion:^(__unused BOOL presented) {
                 dispatch_semaphore_signal(completed);
             }];
         });
@@ -543,7 +547,7 @@ static NSError *VIMDisplayError(NSString *message) {
         if(!connected)return;
         // The SVGA reader uses the otherwise unused mode-request stride for
         // logical density. PVG still receives zero and owns only pixel size.
-        VIMDisplayMessage message={.magic=VIMDisplayMagic,.operation=6,.width=(uint32_t)width,.height=(uint32_t)height,.stride=(uint32_t)density};
+        VIMDisplayMessage message={.magic=VIMDisplayMagic,.operation=APPLE_GFX_APP_SET_MODE,.width=(uint32_t)width,.height=(uint32_t)height,.stride=(uint32_t)density};
         [self sendMessage:message];
     });
 }
@@ -575,12 +579,7 @@ static NSError *VIMDisplayError(NSString *message) {
         dispatch_async(self.writer,^{
             [self.lock lock];BOOL connected=self.peer>=0;[self.lock unlock];
             if(!connected)return;
-#ifdef APPLE_GFX_APP_SET_REFRESH
-            uint32_t op=APPLE_GFX_APP_SET_REFRESH;
-#else
-            uint32_t op=10;
-#endif
-            VIMDisplayMessage message={.magic=VIMDisplayMagic,.operation=op,.width=(uint32_t)refreshMHz};
+            VIMDisplayMessage message={.magic=VIMDisplayMagic,.operation=APPLE_GFX_APP_SET_REFRESH,.width=(uint32_t)refreshMHz};
             [self sendMessage:message];
         });
     }

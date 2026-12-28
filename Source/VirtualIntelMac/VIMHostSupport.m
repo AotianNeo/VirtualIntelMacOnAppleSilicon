@@ -1,3 +1,9 @@
+@import IOKit;
+#import <IOKit/IOKitLib.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <IOKit/ps/IOPSKeys.h>
+#include <stdlib.h>
+#include <string.h>
 #import "VIMLocalization.h"
 #import "VIMHostSupport.h"
 #import "VIMAlerts.h"
@@ -139,4 +145,48 @@ void VIMPresentRosettaRequiredAlert(NSWindow *window,BOOL creating) {
 void VIMPresentHostInstallerRosettaAlert(NSWindow *window) {
     PresentRosettaRequiredAlert(window,VIMLocalized(@"vimhostsupport.install-rosetta-to-prepare-this-virtual-mac", @"Install Rosetta to prepare this virtual Mac"),
         VIMLocalized(@"vimhostsupport.preparing-this-virtual-mac-uses-an-intel-tool-from", @"Preparing this virtual Mac uses an Intel tool from Apple. Install Rosetta, then try again."));
+}
+
+BOOL VIMHostHasInternalBattery(void) {
+    const char *override=getenv("VAG_FORCE_HOST_BATTERY");
+    if(override) {
+        if(strcmp(override,"1")==0)return YES;
+        if(strcmp(override,"0")==0)return NO;
+    }
+    static BOOL hasBattery=NO;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        BOOL foundPowerSource=NO;
+        CFTypeRef blob=IOPSCopyPowerSourcesInfo();
+        if(blob) {
+            CFArrayRef list=IOPSCopyPowerSourcesList(blob);
+            if(list) {
+                CFIndex count=CFArrayGetCount(list);
+                if(count>0)foundPowerSource=YES;
+                for(CFIndex i=0;i<count;i++) {
+                    CFTypeRef source=CFArrayGetValueAtIndex(list,i);
+                    CFDictionaryRef desc=IOPSGetPowerSourceDescription(blob,source);
+                    if(!desc)continue;
+                    CFTypeRef type=CFDictionaryGetValue(desc,CFSTR(kIOPSTypeKey));
+                    if(type&&CFGetTypeID(type)==CFStringGetTypeID()&&
+                       CFEqual(type,CFSTR(kIOPSInternalBatteryType))) {
+                        hasBattery=YES;
+                        break;
+                    }
+                }
+                CFRelease(list);
+            }
+            CFRelease(blob);
+        }
+        if(!hasBattery&&!foundPowerSource) {
+            mach_port_t mainPort=MACH_PORT_NULL;
+            if(@available(macOS 12.0,*))mainPort=kIOMainPortDefault;
+            io_service_t battery=IOServiceGetMatchingService(mainPort,IOServiceMatching("AppleSmartBattery"));
+            if(battery!=IO_OBJECT_NULL) {
+                hasBattery=YES;
+                IOObjectRelease(battery);
+            }
+        }
+    });
+    return hasBattery;
 }

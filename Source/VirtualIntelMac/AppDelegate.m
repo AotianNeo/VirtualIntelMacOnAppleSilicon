@@ -1,3 +1,4 @@
+#import "VIMUpdateChecker.h"
 #import "VIMLocalization.h"
 #import "AppDelegate.h"
 #import "VIMLibraryLocation.h"
@@ -13,9 +14,12 @@
 #import "VIMDiagnostics.h"
 #import "VIMDebugServer.h"
 #import "VIMDiskMaintenance.h"
+#import "VIMSnapshotManager.h"
+#import "VIMFeatureFlags.h"
 #import "VIMUSBClient.h"
 #import "VIMNetworkClient.h"
 #import "VIMD3DMetalSetupWindow.h"
+#import "VIMWindowsUpdateCatalog.h"
 #include <sys/sysctl.h>
 #include <errno.h>
 #include <stdint.h>
@@ -50,14 +54,49 @@
 }
 @end
 
-@interface AppDelegate ()
+@interface VIMLibraryFolderTableView : NSTableView
+@property (copy, nullable) void (^deleteKeyHandler)(void);
+@end
+@implementation VIMLibraryFolderTableView
+- (void)keyDown:(NSEvent *)event {
+    NSString *chars = event.charactersIgnoringModifiers;
+    if (chars.length == 1) {
+        unichar ch = [chars characterAtIndex:0];
+        NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+        BOOL allowedMods = (mods == 0 || mods == NSEventModifierFlagCommand || mods == NSEventModifierFlagFunction);
+        if (allowedMods && (ch == NSDeleteCharacter || ch == NSBackspaceCharacter || ch == NSDeleteFunctionKey)) {
+            if (self.selectedRow >= 0 && self.deleteKeyHandler) {
+                self.deleteKeyHandler();
+                return;
+            }
+        }
+    }
+    [super keyDown:event];
+}
+@end
+
+@interface AppDelegate () <NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate>
 
 @property (strong) IBOutlet NSWindow *window;
 @property (strong) VIMLibraryViewController *libraryController;
 @property (strong) NSWindow *settingsWindow;
 @property (strong) NSPopUpButton *libraryLocationPopup;
+@property (strong) VIMLibraryFolderTableView *libraryTable;
+@property (strong) NSMenu *libraryTableContextMenu;
+@property (strong) NSArray<NSURL *> *libraryURLs;
+@property (strong) NSButton *removeLibraryButton;
+@property (strong) NSButton *defaultLibraryButton;
+@property (strong) NSButton *hideMenuBarInFullScreenCheckbox;
+@property (strong) NSTextField *windowsUpdatesCacheLabel;
+@property (strong) NSButton *clearWindowsUpdatesCacheButton;
+@property (strong) VIMUpdateChecker *updateChecker;
+@property (strong) NSTimer *updateTimer;
 @property NSTimeInterval activatedAt;
 @property (strong) NSTimer *quitTimer;
+@property (strong) NSButton *updatesCheckbox;
+@property (strong) NSButton *autoDownloadUpdatesCheckbox;
+@property (strong) NSButton *prereleaseUpdatesCheckbox;
+@property (strong) NSTextField *updateResult;
 @property BOOL quitConfirmationPending;
 @property BOOL quitApproved;
 @property VIMMenuController *menuController;
@@ -116,12 +155,20 @@
         [usb prepareWithCompletion:^(NSError *error){[usb stop];record(@"USB",error);}];
         [network startMode:@"host" bridge:@"" completion:^(NSError *error){[network stop];record(@"Network",error);}];
     }
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"VIMDockClickShowsLibrary": @YES}];
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"VIMAutomaticUpdateChecks": @YES, @"VIMAutomaticUpdateDownloads": @YES, @"VIMDockClickShowsLibrary": @YES}];
     NSError *layoutError=nil;
     if(![VIMLibraryLocation prepareLayout:&layoutError]&&layoutError.code!=EBUSY)
         dispatch_async(dispatch_get_main_queue(),^{VIMPresentError(layoutError,self.window);});
     [VIMNewMachineWindow prewarmLibraryCapacity];
     [VIMDebugServer.sharedServer start];
+    self.updateChecker = [VIMUpdateChecker new];
+    self.updateChecker.hasRunningMachines = ^BOOL { return VIMSession.hasRunningMachines; };
+    self.updateChecker.runningMachineNames = ^NSArray<NSString *> * { return VIMSession.runningMachineNames; };
+    self.updateChecker.requestShutdownAll = ^{ [VIMSession requestShutdownAll]; };
+    self.updateChecker.hasActiveMaintenance = ^BOOL {
+        return [VIMDiskMaintenance hasActiveOperation] || [VIMSnapshotManager hasActiveOperation] || [VIMLibraryViewController hasActiveMoveOperation] || VIMNewMachineWindow.isCreating;
+    };
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateResultChanged:) name:@"VIMUpdateResultChanged" object:nil];
     if (!self.window) self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 920, 560)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
             NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
@@ -146,9 +193,11 @@
     settings.target=self;[appMenu insertItem:settings atIndex:MIN(2,appMenu.numberOfItems)];
     NSMenuItem *d3dmetalSetup=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"menu.d3dmetal-setup", @"D3DMetal Setup…") action:@selector(showD3DMetalSetup:) keyEquivalent:@""];
     d3dmetalSetup.target=self;[appMenu insertItem:d3dmetalSetup atIndex:MIN(3,appMenu.numberOfItems)];
+    NSMenuItem *check = [[NSMenuItem alloc] initWithTitle:VIMLocalized(@"app.check-for-updates-2", @"Check for Updates…")
+        action:@selector(checkForUpdates:) keyEquivalent:@""];
+    check.target = self; [appMenu insertItem:check atIndex:MIN(2, appMenu.numberOfItems)];
     NSMenu *help = [[NSMenu alloc] initWithTitle:VIMLocalized(@"app.help", @"Help")];
-    [help addItemWithTitle:VIMLocalized(@"app.virtual-intel-mac-project", @"ChimeraVM Project") action:@selector(visitProject:) keyEquivalent:@""].target = self;
-    [help addItemWithTitle:VIMLocalized(@"app.get-help-from-community", @"Get Help from Community") action:@selector(reportIssue:) keyEquivalent:@""].target = self;
+    [help addItemWithTitle:VIMLocalized(@"app.project-menu", @"ChimeraVM Project") action:@selector(visitProject:) keyEquivalent:@""].target = self;
     [help addItemWithTitle:VIMLocalized(@"app.report-an-issue", @"Report an Issue…") action:@selector(reportIssue:) keyEquivalent:@""].target = self;
     NSMenuItem *helpItem = nil;
     for (NSMenuItem *item in NSApp.mainMenu.itemArray) if (item.submenu == NSApp.helpMenu) helpItem = item;
@@ -183,6 +232,12 @@
     NSUInteger installerDownload=[arguments indexOfObject:@"--download-installer"];
     if(installerDownload!=NSNotFound&&installerDownload+1<arguments.count)
         [VIMNewMachineWindow downloadInstallerForGuest:arguments[installerDownload+1]];
+    if(![arguments containsObject:@"--background"]) {
+        self.updateTimer = [NSTimer scheduledTimerWithTimeInterval:3600 repeats:YES block:^(NSTimer *timer) {
+            [self.updateChecker checkManually:NO];
+        }];
+        [self.updateChecker checkManually:NO];
+    }
     if([arguments containsObject:@"--show-settings"]) {
         [self showSettings:nil];
         NSUInteger tab=[arguments indexOfObject:@"--settings-tab"];
@@ -201,6 +256,16 @@
     }
     if([arguments containsObject:@"--about"])[self showAbout:nil];
     if([arguments containsObject:@"--d3dmetal-setup"])[self showD3DMetalSetup:nil];
+    NSUInteger backendOption=[arguments indexOfObject:@"--neptune-backend"];
+    if(backendOption!=NSNotFound) {
+        NSString *backendValue=backendOption+1<arguments.count?[arguments[backendOption+1] lowercaseString]:@"";
+        if(![@[@"dxmt",@"d3dmetal"] containsObject:backendValue]) {
+            NSString *message=@"--neptune-backend requires dxmt or d3dmetal.";
+            fprintf(stderr,"%s\n",message.UTF8String);
+            VIMPresentError([NSError errorWithDomain:@"VirtualIntelMac.Arguments" code:64 userInfo:@{NSLocalizedDescriptionKey:message}],nil);
+            return;
+        }
+    }
     for(NSUInteger openIndex=1;openIndex<arguments.count;openIndex++) {
         BOOL prepare=[arguments[openIndex] isEqual:@"--prepare-vm"];
         BOOL install=[arguments[openIndex] isEqual:@"--install-vm"];
@@ -289,17 +354,19 @@
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
-    if([VIMDiskMaintenance hasActiveOperation])return NSTerminateCancel;
+    if([VIMDiskMaintenance hasActiveOperation]||[VIMSnapshotManager hasActiveOperation]||[VIMLibraryViewController hasActiveMoveOperation])return NSTerminateCancel;
     if(self.quitConfirmationPending)return NSTerminateCancel;
     if(VIMNewMachineWindow.isCreating) {
         self.quitApproved=NO;
-        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.a-mac-is-being-created", @"A Mac is being created");
-        alert.informativeText=VIMLocalized(@"app.wait-for-the-new-disk-to-finish-being-created-before", @"Wait for the new disk to finish being created before quitting. Your existing Macs are unchanged.");
+        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.a-mac-is-being-created", @"A virtual machine is being created");
+        alert.informativeText=VIMLocalized(@"app.wait-for-the-new-disk-to-finish-being-created-before", @"Wait for the new disk to finish being created before quitting. Your existing virtual machines are unchanged.");
         [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];VIMPresentAlert(alert,nil,nil);return NSTerminateCancel;
     }
-    if(VIMSession.hasRunningMachines&&!self.quitApproved) {
-        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.shut-down-your-macs-and-quit", @"Shut down your Macs and quit?");
-        alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"app.running-save-your-work-in-each-virtual-mac-before-shutting", @"Running: %@\n\nSave your work in each virtual Mac before shutting down. Force Stop stops immediately without letting macOS finish."),[[VIMSession runningMachineNames] componentsJoinedByString:@", "]];
+    BOOL skipPowerConfirmation=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMSkipPowerConfirmation"]||
+        [NSProcessInfo.processInfo.arguments containsObject:@"--development-no-power-confirmation"];
+    if(VIMSession.hasRunningMachines&&!self.quitApproved&&!skipPowerConfirmation) {
+        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.shut-down-your-macs-and-quit", @"Shut down your virtual machines and quit?");
+        alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"app.running-save-your-work-in-each-virtual-mac-before-shutting", @"Running: %@\n\nSave your work in each virtual machine before shutting down. Force Stop stops immediately without letting the guest operating system finish."),[[VIMSession runningMachineNames] componentsJoinedByString:@", "]];
         [alert addButtonWithTitle:VIMLocalized(@"app.shut-down-and-quit", @"Shut Down and Quit")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"app.force-stop-and-quit", @"Force Stop and Quit")];
         self.quitConfirmationPending=YES;
         VIMPresentAlert(alert,nil,^(NSModalResponse response){
@@ -324,8 +391,8 @@
         if(!VIMSession.hasRunningMachines){[timer invalidate];weakSelf.quitTimer=nil;[NSApp terminate:nil];return;}
         if(deadline.timeIntervalSinceNow>0)return;
         [timer invalidate];weakSelf.quitTimer=nil;
-        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.your-virtual-mac-is-still-shutting-down", @"Your virtual Mac is still shutting down");
-        alert.informativeText=VIMLocalized(@"app.the-app-will-stay-open-so-you-can-check-the", @"The app will stay open so you can check the virtual Mac’s window. If guest tools are unavailable, choose Shut Down from its Apple menu. Use Force Stop only if it is unresponsive.");
+        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.your-virtual-mac-is-still-shutting-down", @"Your virtual machine is still shutting down");
+        alert.informativeText=VIMLocalized(@"app.the-app-will-stay-open-so-you-can-check-the", @"The app will stay open so you can check the virtual machine’s window. If guest tools are unavailable, choose Shut Down inside the virtual machine. Use Force Stop only if it is unresponsive.");
         [alert addButtonWithTitle:VIMLocalized(@"app.keep-app-open", @"Keep App Open")];VIMPresentAlert(alert,nil,nil);
     }];
     [NSRunLoop.mainRunLoop addTimer:self.quitTimer forMode:NSRunLoopCommonModes];
@@ -334,6 +401,7 @@
 - (void)showInstallers:(id)sender { [VIMNewMachineWindow showWithInstaller:nil guest:nil]; }
 - (void)newMac:(id)sender { [VIMNewMachineWindow showWithInstaller:nil guest:nil]; }
 - (void)showLibrary:(id)sender { [self.libraryController showLibrary]; }
+- (void)checkForUpdates:(id)sender { [self.updateChecker checkManually:YES]; }
 - (IBAction)showD3DMetalSetup:(id)sender { (void)sender; [VIMD3DMetalSetupWindow showFromWindow:NSApp.keyWindow?:self.window]; }
 - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)URLs {
     for(NSURL *URL in URLs) {
@@ -384,8 +452,37 @@
             self.window.representedURL = VIMLibraryLocation.currentURL;
             [self.libraryController reloadLibrary];
         }
-        [self refreshLibraryLocationPopup];
+        [self refreshLibraryLocations];
     }];
+}
+- (void)addLibraryFolder:(id)sender {
+    [VIMLibraryLocation addFromWindow:self.settingsWindow?:self.window completion:^(BOOL changed) {
+        if(changed)[self.libraryController reloadLibrary];
+        [self refreshLibraryLocations];
+    }];
+}
+- (NSURL *)selectedSettingsLibraryURL {
+    NSInteger row=self.libraryTable?self.libraryTable.selectedRow:-1;
+    if(row>=0&&row<(NSInteger)self.libraryURLs.count)return self.libraryURLs[row];
+    return VIMLibraryLocation.currentURL;
+}
+- (void)removeLibraryFolder:(id)sender {
+    NSURL *target=[self selectedSettingsLibraryURL];
+    if(!target||self.libraryURLs.count<=1)return;
+    NSError *error=nil;
+    if(![VIMLibraryLocation removeURL:target error:&error]){VIMPresentError(error,self.settingsWindow?:self.window);return;}
+    self.window.representedURL=VIMLibraryLocation.currentURL;
+    [self.libraryController reloadLibrary];
+    [self refreshLibraryLocations];
+}
+- (void)setDefaultLibraryFolder:(id)sender {
+    NSURL *target=[self selectedSettingsLibraryURL];
+    if(!target||[target.path isEqual:VIMLibraryLocation.currentURL.path])return;
+    NSError *error=nil;
+    if(![VIMLibraryLocation setURL:target error:&error]){VIMPresentError(error,self.settingsWindow?:self.window);return;}
+    self.window.representedURL=VIMLibraryLocation.currentURL;
+    [self.libraryController reloadLibrary];
+    [self refreshLibraryLocations];
 }
 - (void)refreshLibraryLocationPopup {
     NSPopUpButton *popup=self.libraryLocationPopup;[popup removeAllItems];
@@ -408,31 +505,176 @@
         if([NSFileManager.defaultManager createDirectoryAtURL:URL withIntermediateDirectories:YES attributes:nil error:&error]&&[VIMLibraryLocation setURL:URL error:&error]) {
             self.window.representedURL=URL;[self.libraryController reloadLibrary];
         }else VIMPresentError(error,self.settingsWindow);
-        [self refreshLibraryLocationPopup];return;
+        [self refreshLibraryLocations];return;
     }
     BOOL choose=sender.selectedItem.tag==1;[sender selectItemAtIndex:1];
     if(choose)[self chooseLibraryFolder:sender];
 }
+- (void)refreshLibraryLocations {
+    if(self.libraryLocationPopup)[self refreshLibraryLocationPopup];
+    self.libraryURLs=VIMLibraryLocation.allURLs;
+    if(!self.libraryTable)return;
+    NSString *selectedPath=[self selectedSettingsLibraryURL].path;
+    [self.libraryTable reloadData];
+    NSUInteger idx=[self.libraryURLs indexOfObjectPassingTest:^BOOL(NSURL *u,NSUInteger i,BOOL *s){return [u.path isEqual:selectedPath];}];
+    if(idx==NSNotFound&&self.libraryURLs.count>0)idx=0;
+    if(idx!=NSNotFound)[self.libraryTable selectRowIndexes:[NSIndexSet indexSetWithIndex:idx] byExtendingSelection:NO];
+    [self updateLibraryLocationButtons];
+}
+- (void)updateLibraryLocationButtons {
+    NSURL *selected=[self selectedSettingsLibraryURL];
+    BOOL isDefault=[selected.path isEqual:VIMLibraryLocation.currentURL.path];
+    BOOL connected=[NSFileManager.defaultManager fileExistsAtPath:selected.path];
+    self.removeLibraryButton.enabled=self.libraryURLs.count>1&&self.libraryTable.selectedRow>=0;
+    self.defaultLibraryButton.enabled=!isDefault&&connected&&self.libraryTable.selectedRow>=0;
+}
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
+    return tableView==self.libraryTable?(NSInteger)self.libraryURLs.count:0;
+}
+- (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)tableColumn row:(NSInteger)row {
+    if(tableView!=self.libraryTable||row<0||row>=(NSInteger)self.libraryURLs.count)return nil;
+    NSURL *url=self.libraryURLs[row];
+    BOOL isDefault=[url.path isEqual:VIMLibraryLocation.currentURL.path];
+    BOOL connected=[NSFileManager.defaultManager fileExistsAtPath:url.path];
+    NSTableCellView *cell=[NSTableCellView new];
+    NSImage *icon=connected?[NSWorkspace.sharedWorkspace iconForFile:url.path].copy:[NSImage imageWithSystemSymbolName:@"externaldrive.badge.xmark" accessibilityDescription:nil];
+    icon.size=NSMakeSize(16,16);
+    NSImageView *iconView=[NSImageView imageViewWithImage:icon];
+    [iconView.widthAnchor constraintEqualToConstant:16].active=YES;[iconView.heightAnchor constraintEqualToConstant:16].active=YES;
+    NSTextField *pathLabel=[NSTextField labelWithString:url.path.stringByAbbreviatingWithTildeInPath];
+    pathLabel.font=[NSFont systemFontOfSize:12];pathLabel.lineBreakMode=NSLineBreakByTruncatingMiddle;
+    pathLabel.textColor=connected?NSColor.labelColor:NSColor.secondaryLabelColor;
+    [pathLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSString *badgeText=!connected?VIMLocalized(@"app.library-disconnected", @"Disconnected"):(isDefault?VIMLocalized(@"app.default", @"Default"):@"");
+    NSTextField *badge=[NSTextField labelWithString:badgeText];
+    badge.font=[NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+    badge.textColor=!connected?NSColor.systemOrangeColor:NSColor.secondaryLabelColor;
+    [badge setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [badge setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView *stack=[NSStackView stackViewWithViews:badgeText.length?@[iconView,pathLabel,badge]:@[iconView,pathLabel]];
+    stack.spacing=6;stack.alignment=NSLayoutAttributeCenterY;stack.translatesAutoresizingMaskIntoConstraints=NO;
+    [cell addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:4],
+        [stack.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor constant:-6],
+        [stack.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor]]];
+    cell.textField=pathLabel;cell.toolTip=url.path;
+    return cell;
+}
+- (void)tableViewSelectionDidChange:(NSNotification *)notification {
+    if(notification.object==self.libraryTable)[self updateLibraryLocationButtons];
+}
+- (void)doubleClickLibraryFolder:(id)sender {
+    (void)sender;
+    NSInteger row=self.libraryTable.clickedRow;
+    if(row<0||row>=(NSInteger)self.libraryURLs.count)return;
+    NSURL *url=self.libraryURLs[(NSUInteger)row];
+    if([NSFileManager.defaultManager fileExistsAtPath:url.path]) {
+        [NSWorkspace.sharedWorkspace openURL:url];
+    }
+}
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if(menu!=self.libraryTableContextMenu)return;
+    [menu removeAllItems];
+    NSInteger clicked=self.libraryTable.clickedRow;
+    if(clicked<0||clicked>=(NSInteger)self.libraryURLs.count)return;
+    if(self.libraryTable.selectedRow!=clicked) {
+        [self.libraryTable selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)clicked] byExtendingSelection:NO];
+    }
+    NSURL *url=self.libraryURLs[(NSUInteger)clicked];
+    BOOL isDefault=[url.path isEqual:VIMLibraryLocation.currentURL.path];
+    BOOL connected=[NSFileManager.defaultManager fileExistsAtPath:url.path];
+
+    NSMenuItem *revealItem=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder") action:@selector(revealLibrary:) keyEquivalent:@""];
+    revealItem.target=self;revealItem.enabled=connected;
+    [menu addItem:revealItem];
+
+    NSMenuItem *defaultItem=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"app.set-as-default", @"Set as Default") action:@selector(setDefaultLibraryFolder:) keyEquivalent:@""];
+    defaultItem.target=self;defaultItem.enabled=!isDefault&&connected;
+    [menu addItem:defaultItem];
+
+    [menu addItem:NSMenuItem.separatorItem];
+
+    NSMenuItem *removeItem=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"ui.remove", @"Remove") action:@selector(removeLibraryFolder:) keyEquivalent:@""];
+    removeItem.target=self;removeItem.enabled=self.libraryURLs.count>1;
+    [menu addItem:removeItem];
+}
 - (void)showSettings:(id)sender {
     if(!self.settingsWindow) {
-        self.settingsWindow=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,640,330)
+        BOOL multipleLibraries=VIMMultipleLibrariesEnabled();
+        CGFloat generalHeight=multipleLibraries?420:330;
+        self.settingsWindow=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,640,generalHeight)
             styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
         self.settingsWindow.releasedWhenClosed=NO;self.settingsWindow.title=VIMLocalized(@"app.settings-2", @"Settings");
         self.settingsWindow.collectionBehavior=NSWindowCollectionBehaviorFullScreenNone;
         VIMSettingsTabs *tabs=[VIMSettingsTabs new];tabs.tabStyle=NSTabViewControllerTabStyleToolbar;
-        NSViewController *general=[NSViewController new];general.view=[[VIMSettingsPage alloc] initWithFrame:NSMakeRect(0,0,640,330)];
-        self.libraryLocationPopup=[NSPopUpButton new];self.libraryLocationPopup.target=self;
-        self.libraryLocationPopup.action=@selector(libraryLocationChanged:);self.libraryLocationPopup.autoenablesItems=NO;
-        self.libraryLocationPopup.accessibilityLabel=VIMLocalized(@"app.virtual-macs-folder", @"ChimeraVM folder");
-        [self.libraryLocationPopup.widthAnchor constraintEqualToConstant:400].active=YES;
-        self.libraryLocationPopup.cell.lineBreakMode=NSLineBreakByTruncatingMiddle;[self refreshLibraryLocationPopup];
+        NSViewController *general=[NSViewController new];general.view=[[VIMSettingsPage alloc] initWithFrame:NSMakeRect(0,0,640,generalHeight)];
+        NSArray<NSView *> *libraryControls;
+        if(multipleLibraries) {
+            self.libraryTable=[VIMLibraryFolderTableView new];
+            self.libraryTable.headerView=nil;self.libraryTable.rowHeight=24;
+            self.libraryTable.allowsEmptySelection=NO;self.libraryTable.allowsMultipleSelection=NO;
+            self.libraryTable.usesAlternatingRowBackgroundColors=YES;
+            self.libraryTable.dataSource=self;self.libraryTable.delegate=self;
+            self.libraryTable.target=self;self.libraryTable.doubleAction=@selector(doubleClickLibraryFolder:);
+            __weak AppDelegate *weakSelf=self;
+            self.libraryTable.deleteKeyHandler=^{
+                AppDelegate *s=weakSelf;
+                if(s&&s.removeLibraryButton.enabled)[s removeLibraryFolder:nil];
+            };
+            self.libraryTableContextMenu=[NSMenu new];
+            self.libraryTableContextMenu.autoenablesItems=NO;
+            self.libraryTableContextMenu.delegate=self;
+            self.libraryTable.menu=self.libraryTableContextMenu;
+            self.libraryTable.accessibilityLabel=VIMLocalized(@"app.virtual-macs-folders", @"Virtual Machines folders");
+            NSTableColumn *col=[[NSTableColumn alloc] initWithIdentifier:@"Library"];col.width=384;
+            [self.libraryTable addTableColumn:col];
+            NSScrollView *libraryScroll=[NSScrollView new];libraryScroll.borderType=NSBezelBorder;
+            libraryScroll.hasVerticalScroller=YES;libraryScroll.autohidesScrollers=YES;
+            libraryScroll.documentView=self.libraryTable;
+            [libraryScroll.widthAnchor constraintEqualToConstant:400].active=YES;
+            [libraryScroll.heightAnchor constraintEqualToConstant:104].active=YES;
+            NSButton *addLibrary=[NSButton buttonWithTitle:VIMLocalized(@"app.add-folder", @"Add…") target:self action:@selector(addLibraryFolder:)];
+            self.removeLibraryButton=[NSButton buttonWithTitle:VIMLocalized(@"ui.remove", @"Remove") target:self action:@selector(removeLibraryFolder:)];
+            self.defaultLibraryButton=[NSButton buttonWithTitle:VIMLocalized(@"app.set-as-default", @"Set as Default") target:self action:@selector(setDefaultLibraryFolder:)];
+            NSStackView *listButtons=[NSStackView stackViewWithViews:@[addLibrary,self.removeLibraryButton,self.defaultLibraryButton]];listButtons.spacing=8;
+            libraryControls=@[libraryScroll,listButtons];
+        } else {
+            self.libraryLocationPopup=[NSPopUpButton new];self.libraryLocationPopup.target=self;
+            self.libraryLocationPopup.action=@selector(libraryLocationChanged:);self.libraryLocationPopup.autoenablesItems=NO;
+            self.libraryLocationPopup.accessibilityLabel=VIMLocalized(@"app.virtual-machines-folder", @"Virtual Machines folder");
+            [self.libraryLocationPopup.widthAnchor constraintEqualToConstant:400].active=YES;
+            self.libraryLocationPopup.cell.lineBreakMode=NSLineBreakByTruncatingMiddle;
+            libraryControls=@[self.libraryLocationPopup];
+        }
+        [self refreshLibraryLocations];
+        NSButton *updates=[NSButton checkboxWithTitle:VIMLocalized(@"app.automatically-check-for-updates", @"Automatically check for updates") target:self action:@selector(toggleAutomaticUpdates:)];
+        self.updatesCheckbox=updates;
+        updates.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMAutomaticUpdateChecks"];
+        NSButton *autoDownload=[NSButton checkboxWithTitle:VIMLocalized(@"app.automatically-download-updates", @"Automatically download updates in background") target:self action:@selector(toggleAutomaticUpdateDownloads:)];
+        self.autoDownloadUpdatesCheckbox=autoDownload;
+        autoDownload.state=[VIMUpdateChecker automaticDownloadEnabled]?NSControlStateValueOn:NSControlStateValueOff;
+        autoDownload.enabled=(updates.state==NSControlStateValueOn);
+        NSButton *prereleases=[NSButton checkboxWithTitle:VIMLocalized(@"app.include-prerelease-updates", @"Include pre-release (Beta) versions") target:self action:@selector(togglePrereleaseUpdates:)];
+        self.prereleaseUpdatesCheckbox=prereleases;
+        prereleases.state=[VIMUpdateChecker effectiveIncludePrerelease]?NSControlStateValueOn:NSControlStateValueOff;
+        NSString *curVer=[VIMUpdateChecker currentInstalledVersion];
+        NSString *curBuild=[VIMUpdateChecker currentBuildNumber];
+        NSString *verStr=curBuild.length?[NSString stringWithFormat:VIMLocalized(@"app.current-version-with-build", @"Current version: %@ (build %@)"),curVer.length?curVer:@"-",curBuild]:[NSString stringWithFormat:VIMLocalized(@"app.current-version", @"Current version: %@"),curVer.length?curVer:@"-"];
+        NSTextField *versionLabel=[NSTextField wrappingLabelWithString:verStr];versionLabel.textColor=NSColor.secondaryLabelColor;
         NSButton *showLibrary=[NSButton buttonWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder") target:self action:@selector(revealLibrary:)];
-        NSTextField *explanation=[NSTextField wrappingLabelWithString:VIMLocalized(@"app.changing-libraries-does-not-move-existing-macs-setups-already-in", @"Changing libraries does not move existing Macs. Setups already in progress keep their original location.")];explanation.textColor=NSColor.secondaryLabelColor;
+        NSTextField *explanation=[NSTextField wrappingLabelWithString:VIMLocalized(@"app.changing-libraries-does-not-move-existing-macs-setups-already-in", @"Changing libraries does not move existing virtual machines.")];explanation.textColor=NSColor.secondaryLabelColor;
         NSButton *downloads=[NSButton buttonWithTitle:VIMLocalized(@"app.show-downloads-in-finder", @"Show Downloads in Finder") target:self action:@selector(revealDownloads:)];
         NSStackView *libraryActions=[NSStackView stackViewWithViews:@[showLibrary,downloads]];libraryActions.spacing=12;
+        NSButton *check=[NSButton buttonWithTitle:VIMLocalized(@"app.check-now", @"Check Now") target:self action:@selector(checkForUpdates:)];
+        self.updateResult=[NSTextField wrappingLabelWithString:[NSUserDefaults.standardUserDefaults stringForKey:@"VIMLastUpdateResult"]?:@""];
+        self.updateResult.textColor=NSColor.secondaryLabelColor;
+        self.updateResult.preferredMaxLayoutWidth=280;
+        NSStackView *checkRow=[NSStackView stackViewWithViews:@[check,self.updateResult]];checkRow.spacing=10;checkRow.alignment=NSLayoutAttributeCenterY;
         NSButton *diagnostics=[NSButton buttonWithTitle:VIMLocalized(@"app.export-diagnostics", @"Export Diagnostics…") target:self action:@selector(exportDiagnostics:)];
-        NSStackView *library=[NSStackView stackViewWithViews:@[self.libraryLocationPopup,libraryActions,explanation]];library.orientation=NSUserInterfaceLayoutOrientationVertical;library.alignment=NSLayoutAttributeLeading;library.spacing=8;
-        NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:VIMLocalized(@"app.virtual-macs-folder-2", @"ChimeraVM folder:")],library],@[[NSTextField labelWithString:VIMLocalized(@"app.support", @"Support:")],diagnostics]]];
+        NSStackView *library=[NSStackView stackViewWithViews:[libraryControls arrayByAddingObjectsFromArray:@[libraryActions,explanation]]];library.orientation=NSUserInterfaceLayoutOrientationVertical;library.alignment=NSLayoutAttributeLeading;library.spacing=8;
+        NSStackView *updateGroup=[NSStackView stackViewWithViews:@[updates,autoDownload,prereleases,versionLabel,checkRow]];updateGroup.orientation=NSUserInterfaceLayoutOrientationVertical;updateGroup.alignment=NSLayoutAttributeLeading;updateGroup.spacing=8;
+        NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:VIMLocalized(@"app.virtual-machines-folder-label", @"Virtual Machines folder:")],library],@[[NSTextField labelWithString:VIMLocalized(@"app.updates", @"Updates:")],updateGroup],@[[NSTextField labelWithString:VIMLocalized(@"app.support", @"Support:")],diagnostics]]];
         grid.columnSpacing=14;grid.rowSpacing=24;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:0].width=150;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
         for(NSInteger row=0;row<2;row++)[grid rowAtIndex:row].yPlacement=NSGridCellPlacementTop;
         [grid rowAtIndex:1].yPlacement=NSGridCellPlacementCenter;
@@ -443,31 +685,107 @@
         NSTabViewItem *item=[NSTabViewItem tabViewItemWithViewController:general];item.label=VIMLocalized(@"app.general", @"General");
         item.image=[NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:VIMLocalized(@"app.general", @"General")];
         [tabs addTabViewItem:item];
-        NSViewController *advanced=[NSViewController new];advanced.view=[[VIMSettingsPage alloc] initWithFrame:NSMakeRect(0,0,640,330)];
+        NSViewController *advanced=[NSViewController new];advanced.view=[[VIMSettingsPage alloc] initWithFrame:NSMakeRect(0,0,640,400)];
         NSButton *keep=[NSButton checkboxWithTitle:VIMLocalized(@"app.keep-downloaded-files-and-installers", @"Keep downloaded files and installers") target:self action:@selector(changeInstallerRetention:)];
         keep.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMKeepInstallers"]?NSControlStateValueOn:NSControlStateValueOff;
-        NSButton *dockClick=[NSButton checkboxWithTitle:VIMLocalized(@"app.dock-click-shows-library", @"Click the Dock icon to show Library") target:self action:@selector(changeDockClickShowsLibrary:)];
-        dockClick.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMDockClickShowsLibrary"]?NSControlStateValueOn:NSControlStateValueOff;
         NSButton *guestInstaller=[NSButton checkboxWithTitle:VIMLocalized(@"appdelegate.use-slower-guest-side-installation-for-troubleshooting", @"Use slower guest-side installation for troubleshooting") target:self action:@selector(changeGuestInstaller:)];
         guestInstaller.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMUseGuestInstaller"]?NSControlStateValueOn:NSControlStateValueOff;
-        NSStackView *options=[NSStackView stackViewWithViews:@[keep,dockClick,guestInstaller]];options.orientation=NSUserInterfaceLayoutOrientationVertical;options.alignment=NSLayoutAttributeLeading;options.spacing=16;options.translatesAutoresizingMaskIntoConstraints=NO;[advanced.view addSubview:options];
+        NSButton *hideMenuBar=[NSButton checkboxWithTitle:VIMLocalized(@"app.hide-menu-bar-in-full-screen", @"Hide macOS menu bar in Full Screen") target:self action:@selector(changeHideMenuBarInFullScreen:)];
+        self.hideMenuBarInFullScreenCheckbox=hideMenuBar;
+        hideMenuBar.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]?NSControlStateValueOn:NSControlStateValueOff;
+        NSButton *dockClick=[NSButton checkboxWithTitle:VIMLocalized(@"app.dock-click-shows-library", @"Click the Dock icon to show Library") target:self action:@selector(changeDockClickShowsLibrary:)];
+        dockClick.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMDockClickShowsLibrary"]?NSControlStateValueOn:NSControlStateValueOff;
+        NSBox *cacheDivider=[NSBox new];cacheDivider.boxType=NSBoxSeparator;
+        NSTextField *cacheHeading=[NSTextField labelWithString:VIMLocalized(@"app.windows-updates-cache.title", @"Windows Updates Cache")];
+        cacheHeading.font=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        self.windowsUpdatesCacheLabel=[NSTextField wrappingLabelWithString:@""];
+        self.windowsUpdatesCacheLabel.textColor=NSColor.secondaryLabelColor;
+        self.windowsUpdatesCacheLabel.font=[NSFont systemFontOfSize:12];
+        NSButton *showCacheBtn=[NSButton buttonWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder") target:self action:@selector(revealWindowsUpdatesCache:)];
+        self.clearWindowsUpdatesCacheButton=[NSButton buttonWithTitle:VIMLocalized(@"app.windows-updates-cache.clear", @"Clear Cache…") target:self action:@selector(clearWindowsUpdatesCache:)];
+        NSStackView *cacheActions=[NSStackView stackViewWithViews:@[showCacheBtn,self.clearWindowsUpdatesCacheButton]];
+        cacheActions.spacing=10;
+        NSStackView *options=[NSStackView stackViewWithViews:@[keep,guestInstaller,hideMenuBar,dockClick,cacheDivider,cacheHeading,self.windowsUpdatesCacheLabel,cacheActions]];
+        options.orientation=NSUserInterfaceLayoutOrientationVertical;options.alignment=NSLayoutAttributeLeading;options.spacing=14;options.translatesAutoresizingMaskIntoConstraints=NO;[advanced.view addSubview:options];
+        [cacheDivider.widthAnchor constraintEqualToAnchor:options.widthAnchor].active=YES;
+        [self.windowsUpdatesCacheLabel.widthAnchor constraintEqualToAnchor:options.widthAnchor].active=YES;
         [NSLayoutConstraint activateConstraints:@[[options.leadingAnchor constraintEqualToAnchor:advanced.view.leadingAnchor constant:32],[options.trailingAnchor constraintEqualToAnchor:advanced.view.trailingAnchor constant:-32],[options.topAnchor constraintEqualToAnchor:advanced.view.topAnchor constant:28],[options.bottomAnchor constraintEqualToAnchor:advanced.view.bottomAnchor constant:-24],[advanced.view.widthAnchor constraintEqualToConstant:640]]];
+        [self refreshWindowsUpdatesCacheSummary];
         NSTabViewItem *advancedItem=[NSTabViewItem tabViewItemWithViewController:advanced];advancedItem.label=VIMLocalized(@"app.advanced", @"Advanced");advancedItem.image=[NSImage imageWithSystemSymbolName:@"gearshape.2" accessibilityDescription:VIMLocalized(@"app.advanced", @"Advanced")];[tabs addTabViewItem:advancedItem];
         self.settingsWindow.contentViewController=tabs;
         [general.view layoutSubtreeIfNeeded];
+        [advanced.view layoutSubtreeIfNeeded];
         NSSize fitting=NSMakeSize(640,ceil(general.view.fittingSize.height));
         general.preferredContentSize=fitting;tabs.preferredContentSize=fitting;
-        advanced.preferredContentSize=NSMakeSize(640,ceil(options.fittingSize.height)+52);
+        advanced.preferredContentSize=NSMakeSize(640,ceil(options.fittingSize.height)+56);
         [self.settingsWindow setContentSize:fitting];[self.settingsWindow center];
     }
-    [self refreshLibraryLocationPopup];
+    [self refreshLibraryLocations];
+    [self refreshWindowsUpdatesCacheSummary];
+    self.hideMenuBarInFullScreenCheckbox.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]?NSControlStateValueOn:NSControlStateValueOff;
     [self.settingsWindow makeKeyAndOrderFront:nil];
 }
-- (void)changeInstallerRetention:(NSButton *)sender {
-    [NSUserDefaults.standardUserDefaults setBool:sender.state==NSControlStateValueOn forKey:@"VIMKeepInstallers"];
+- (void)refreshWindowsUpdatesCacheSummary {
+    if(!self.windowsUpdatesCacheLabel)return;
+    __weak AppDelegate *weakSelf=self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+        NSUInteger fileCount=0;
+        uint64_t bytes=[VIMWindowsUpdateCatalog totalCacheSizeBytesAtDirectory:nil fileCount:&fileCount];
+        dispatch_async(dispatch_get_main_queue(),^{
+            AppDelegate *s=weakSelf;
+            if(!s||!s.windowsUpdatesCacheLabel)return;
+            if(fileCount==0) {
+                s.windowsUpdatesCacheLabel.stringValue=VIMLocalized(@"app.windows-updates-cache.empty", @"No cached Windows updates.");
+            } else {
+                NSString *sizeStr=[NSByteCountFormatter stringFromByteCount:(long long)bytes countStyle:NSByteCountFormatterCountStyleFile];
+                s.windowsUpdatesCacheLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"app.windows-updates-cache.summary", @"%lu cached update files (%@)"), (unsigned long)fileCount, sizeStr];
+            }
+            s.clearWindowsUpdatesCacheButton.enabled=(fileCount>0);
+        });
+    });
+}
+- (void)revealWindowsUpdatesCache:(id)sender {
+    (void)sender;
+    NSURL *dir=[VIMWindowsUpdateCatalog cacheDirectoryURL];
+    [NSWorkspace.sharedWorkspace openURL:dir];
+}
+- (void)clearWindowsUpdatesCache:(id)sender {
+    (void)sender;
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=VIMLocalized(@"app.windows-updates-cache.clear-title", @"Clear Windows Updates Cache?");
+    alert.informativeText=VIMLocalized(@"app.windows-updates-cache.clear-detail", @"Removes cached Windows update files from this Mac. They can be downloaded again if needed.");
+    [alert addButtonWithTitle:VIMLocalized(@"app.windows-updates-cache.clear-confirm", @"Clear Cache")];
+    [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+    __weak AppDelegate *weakSelf=self;
+    VIMPresentAlert(alert,self.settingsWindow,^(NSModalResponse resp){
+        if(resp!=NSAlertFirstButtonReturn)return;
+        AppDelegate *s=weakSelf;
+        if(!s)return;
+        s.clearWindowsUpdatesCacheButton.enabled=NO;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+            NSError *err=nil;
+            BOOL ok=[VIMWindowsUpdateCatalog clearCacheAtDirectory:nil error:&err];
+            dispatch_async(dispatch_get_main_queue(),^{
+                AppDelegate *live=weakSelf;
+                if(!live)return;
+                if(!ok&&err) {
+                    VIMPresentError(err,live.settingsWindow);
+                }
+                [live refreshWindowsUpdatesCacheSummary];
+            });
+        });
+    });
+}
+- (void)changeHideMenuBarInFullScreen:(NSButton *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:sender.state==NSControlStateValueOn forKey:@"VIMHideMenuBarInFullScreen"];
+    [VIMSession fullScreenMenuBarPreferenceChanged];
+    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
 }
 - (void)changeDockClickShowsLibrary:(NSButton *)sender {
     [NSUserDefaults.standardUserDefaults setBool:sender.state==NSControlStateValueOn forKey:@"VIMDockClickShowsLibrary"];
+}
+- (void)changeInstallerRetention:(NSButton *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:sender.state==NSControlStateValueOn forKey:@"VIMKeepInstallers"];
 }
 - (void)changeGuestInstaller:(NSButton *)sender {
     [NSUserDefaults.standardUserDefaults setBool:sender.state==NSControlStateValueOn forKey:@"VIMUseGuestInstaller"];
@@ -475,30 +793,74 @@
 - (void)exportDiagnostics:(id)sender {[VIMDiagnostics exportFromWindow:self.settingsWindow];}
 - (void)showAbout:(id)sender {
     NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];paragraph.alignment=NSTextAlignmentCenter;paragraph.paragraphSpacing=5;
-    NSArray *developers=@[@[@"Damon Lu",@"https://github.com/WhatDamon"],
+    NSArray *developers=@[@[@"AotianNeo",@"https://github.com/AotianNeo"],
+        @[@"Damon Lu",@"https://github.com/WhatDamon"],
         @[@"Ely Wright",@"https://github.com/KiwiOnGit"],
         @[@"Nihaal Sharma",@"https://github.com/neon443"],
         @[@"UrkiMimi",@"https://github.com/UrkiMimi"],
         @[@"Zach Bennoui",@"https://github.com/ZachB100"],
         @[@"いえなが",@"https://github.com/ienaga045"]];
-    NSString *developerLine=[NSString stringWithFormat:VIMLocalized(@"appdelegate.developers", @"Developers: %@, %@, %@, %@, %@, and %@"),
-        developers[0][0],developers[1][0],developers[2][0],developers[3][0],developers[4][0],developers[5][0]];
-    NSString *project=[developerLine stringByAppendingFormat:@"\n%@",VIMLocalized(@"app.project-on-github", @"Project on GitHub")];
-    NSMutableAttributedString *credits=[[NSMutableAttributedString alloc] initWithString:[NSString stringWithFormat:VIMLocalized(@"appdelegate.gpu-acceleration-and-app-ui-by-nfzerox-hybrid-hypervisor", @"GPU Acceleration and App UI by nfzerox\nHybrid Hypervisor by Sam Henri Gold\n%@"),project]
+    NSString *contributorLine=[NSString stringWithFormat:VIMLocalized(@"appdelegate.contributors", @"Contributors: %@, %@, %@, %@, %@, %@, and %@"),
+        developers[0][0],developers[1][0],developers[2][0],developers[3][0],developers[4][0],developers[5][0],developers[6][0]];
+    NSString *projectLink=VIMLocalized(@"app.project-on-github", @"Project on GitHub");
+    NSString *winfspNotice=@"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos";
+    NSString *creditText=[NSString stringWithFormat:VIMLocalized(@"appdelegate.about-credits-winfsp", @"ChimeraVM by AotianNeo\nIncludes contributions from HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, KosmicKrisp, virglrenderer, viogpu-wddm, swtpm, and WinFsp\n%@\n%@"),contributorLine,winfspNotice,projectLink];
+    NSMutableAttributedString *credits=[[NSMutableAttributedString alloc] initWithString:creditText
         attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12],NSForegroundColorAttributeName:NSColor.labelColor,NSParagraphStyleAttributeName:paragraph,NSUnderlineStyleAttributeName:@0}];
-    [credits addAttribute:NSLinkAttributeName value:[NSURL URLWithString:@"https://github.com/nfzerox"] range:[credits.string rangeOfString:@"nfzerox"]];
-    [credits addAttribute:NSLinkAttributeName value:[NSURL URLWithString:@"https://github.com/samhenrigold"] range:[credits.string rangeOfString:@"Sam Henri Gold"]];
-    for(NSArray *developer in developers)[credits addAttribute:NSLinkAttributeName value:[NSURL URLWithString:developer[1]] range:[credits.string rangeOfString:developer[0]]];
-    [credits addAttribute:NSLinkAttributeName value:[NSURL URLWithString:@"https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon"] range:[credits.string rangeOfString:VIMLocalized(@"app.project-on-github", @"Project on GitHub")]];
-    [NSApp orderFrontStandardAboutPanelWithOptions:@{NSAboutPanelOptionApplicationName:VIMLocalized(@"app.name", @"ChimeraVM"),NSAboutPanelOptionCredits:credits}];
-}
-- (void)revealLibrary:(id)sender {[NSWorkspace.sharedWorkspace openURL:VIMLibraryLocation.rootURL];}
-- (void)revealDownloads:(id)sender {
-    NSURL *URL=VIMLibraryLocation.downloadsURL;
-    if(![NSFileManager.defaultManager fileExistsAtPath:URL.path]) {
-        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.no-downloads-yet", @"No downloads yet");alert.informativeText=VIMLocalized(@"app.downloads-will-appear-here-when-you-create-a-mac", @"Downloads will appear here when you create a Mac.");VIMPresentAlert(alert,self.settingsWindow,nil);return;
+    NSArray *links=@[@[@"AotianNeo",@"https://github.com/AotianNeo"],@[@"HongyuS",@"https://github.com/HongyuS"],
+        @[@"nfzerox",@"https://github.com/nfzerox"],
+        @[@"Sam Henri Gold",@"https://github.com/samhenrigold"],
+        @[@"DXMT",@"https://github.com/HongyuS/dxmt"],
+        @[@"KosmicKrisp",@"https://github.com/LunarG/KosmicKrisp"],
+        @[@"virglrenderer",@"https://gitlab.freedesktop.org/virgl/virglrenderer"],
+        @[@"viogpu-wddm",@"https://github.com/virtio-win/kvm-guest-drivers-windows"],
+        @[@"swtpm",@"https://github.com/stefanberger/swtpm"],
+        @[winfspNotice,@"https://github.com/winfsp/winfsp"],
+        @[projectLink,@"https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon"]];
+    for(NSArray *entry in [links arrayByAddingObjectsFromArray:developers]) {
+        NSRange range=[credits.string rangeOfString:entry[0]];
+        if(range.location!=NSNotFound)[credits addAttribute:NSLinkAttributeName value:[NSURL URLWithString:entry[1]] range:range];
     }
-    [NSWorkspace.sharedWorkspace openURL:URL];
+    [NSApp orderFrontStandardAboutPanelWithOptions:@{NSAboutPanelOptionApplicationName:@"ChimeraVM",NSAboutPanelOptionCredits:credits}];
+}
+- (void)updateResultChanged:(NSNotification *)notification {
+    self.updateResult.stringValue=[NSUserDefaults.standardUserDefaults stringForKey:@"VIMLastUpdateResult"]?:@"";
+}
+- (void)revealLibrary:(id)sender {
+    NSURL *target=self.settingsWindow.visible?[self selectedSettingsLibraryURL]:VIMLibraryLocation.rootURL;
+    [NSWorkspace.sharedWorkspace openURL:target];
+}
+- (void)revealDownloads:(id)sender {
+    NSURL *downloads=[VIMLibraryLocation downloadsURLForMachines:[self selectedSettingsLibraryURL]];
+    if(![NSWorkspace.sharedWorkspace openURL:downloads]) {
+        NSAlert *alert=[NSAlert new];
+        alert.messageText=VIMLocalized(@"app.no-downloads-yet", @"No downloads yet");
+        alert.informativeText=VIMLocalized(@"app.downloads-will-appear-here-when-you-create-a-mac", @"Downloads will appear here when you create a virtual machine.");
+        VIMPresentAlert(alert,self.settingsWindow,nil);
+    }
+}
+- (void)toggleAutomaticUpdates:(NSMenuItem *)sender {
+    BOOL enabled = ![NSUserDefaults.standardUserDefaults boolForKey:@"VIMAutomaticUpdateChecks"];
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"VIMAutomaticUpdateChecks"];
+    sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+    self.updatesCheckbox.state=enabled;
+    self.autoDownloadUpdatesCheckbox.enabled=enabled;
+    for(NSMenuItem *item in NSApp.mainMenu.itemArray.firstObject.submenu.itemArray)
+        if(item.action==@selector(toggleAutomaticUpdates:))item.state=enabled;
+    if (enabled) [self.updateChecker checkManually:NO];
+}
+- (void)toggleAutomaticUpdateDownloads:(NSButton *)sender {
+    BOOL enabled = sender.state == NSControlStateValueOn;
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"VIMAutomaticUpdateDownloads"];
+}
+- (void)togglePrereleaseUpdates:(NSButton *)sender {
+    BOOL enabled = sender.state == NSControlStateValueOn;
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"VIMIncludePrereleaseUpdates"];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMUpdateLatestETag"];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMUpdateLatestCachedURL"];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMUpdateLatestCachedJSON"];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMAnnouncedRelease"];
+    [self.updateChecker refreshStatusForChannelChange];
 }
 - (void)visitProject:(id)sender {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon"]];
@@ -510,6 +872,7 @@
 
 - (void)applicationWillTerminate:(NSNotification *)aNotification {
     [VIMDebugServer.sharedServer stop];
+    [self.updateTimer invalidate];
     [self.quitTimer invalidate];[NSNotificationCenter.defaultCenter removeObserver:self];
 }
 

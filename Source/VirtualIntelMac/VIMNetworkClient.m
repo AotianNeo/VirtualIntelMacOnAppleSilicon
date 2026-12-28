@@ -24,7 +24,7 @@ static void InstallNetworkHelper(BOOL terminal,void (^completion)(NSError *)) {
         if(!status)blessed=SMJobBless(kSMDomainSystemLaunchd,(__bridge CFStringRef)VIM_NETWORK_SERVICE,authorization,&error);
         if(authorization)AuthorizationFree(authorization,kAuthorizationFlagDestroyRights);
         NSError *failure=CFBridgingRelease(error);
-        if(status||!blessed)failure=failure?:VIMNetworkError(status==errAuthorizationCanceled?VIMLocalized(@"networkclient.network-setup-was-cancelled", @"Network setup was cancelled."):VIMLocalized(@"networkclient.approve-administrator-access-to-enable-host-only-and-bridged-networking", @"Approve administrator access to enable host-only and bridged networking. Your virtual Macs do not run as administrator."));
+        if(status||!blessed)failure=failure?:VIMNetworkError(status==errAuthorizationCanceled?VIMLocalized(@"networkclient.network-setup-was-cancelled", @"Network setup was cancelled."):VIMLocalized(@"networkclient.approve-administrator-access-to-enable-host-only-and-bridged-networking", @"Approve administrator access to enable host-only and bridged networking. Your virtual machines do not run as administrator."));
         dispatch_async(dispatch_get_main_queue(),^{completion(failure);});
     });
 }

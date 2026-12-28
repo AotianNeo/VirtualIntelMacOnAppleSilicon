@@ -38,9 +38,30 @@ FOUNDATION_EXPORT NSNotificationName const VIMSharingStateInvalidated;
 @property(nonatomic, readonly) BOOL supportsSeaBIOSBootMenu;
 @property(nonatomic, readonly) BOOL supportsFirmwareBootMenu;
 @property(nonatomic, readonly) NSString *displayScalingFilter;
+@property(nonatomic, readonly) NSString *effectiveDisplayScalingFilter;
+@property(nonatomic, readonly) NSString *automaticDisplayScalingFilter;
+@property(nonatomic, readonly) BOOL windowsGuest;
 @property(nonatomic, readonly) NSInteger displayFSRSharpness;
 @property(nonatomic, readonly) BOOL displayAdaptiveRefresh;
+@property(nonatomic, readonly) NSString *displayRefreshRate;
+@property(nonatomic, readonly) NSUInteger activeRefreshRateHz;
+@property(nonatomic, readonly) NSUInteger detectedHostRefreshRateHz;
+@property(nonatomic, readonly) BOOL guestToolsUpdateAvailable;
 @property(nonatomic, readonly, getter=isPaused) BOOL paused;
+/// Live or cached (from State/GuestToolsStatus.plist) Guest Tools & Modern HTTPS status dictionary.
+/// Keys: @"Running" (NSNumber BOOL), @"Connected" (NSNumber BOOL), @"Installed" (NSNumber BOOL),
+/// @"UpdateAvailable" (NSNumber BOOL), @"DriverVersion" (NSString), @"AgentVersion" (NSString),
+/// @"BundledDriverVersion" (NSString), @"BundledAgentVersion" (NSString),
+/// @"BundledRootCertVersion" (NSString), @"GuestOSVersion" (NSString),
+/// @"TLS12Enabled" (NSNumber BOOL), @"TLSRebootRequired" (NSNumber BOOL),
+/// @"KB3140245Present" (NSNumber BOOL), @"KB4019276Present" (NSNumber BOOL),
+/// @"RootCertBundleVersion" (NSString), @"RootCertsOutdated" (NSNumber BOOL),
+/// @"InstallerRunning" (NSNumber BOOL).
++ (NSDictionary<NSString *, id> *)guestToolsStatusForMachine:(VIMMachine *)machine;
++ (void)applyModernHTTPSForMachine:(VIMMachine *)machine window:(NSWindow *)window completion:(void (^_Nullable)(BOOL ok, NSString *_Nullable message))completion;
++ (void)restartGuestForMachine:(VIMMachine *)machine;
++ (void)installGuestToolsForMachine:(VIMMachine *)machine window:(NSWindow *)window;
++ (nullable NSString *)guestToolsISOPath;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)windowsDisplayPreferencesChangedForMachine:(VIMMachine *)machine;
@@ -106,16 +127,28 @@ FOUNDATION_EXPORT NSNotificationName const VIMSharingStateInvalidated;
 + (BOOL)windowsGuestUsesUSB2Storage:(nullable NSString *)guest;
 + (BOOL)windowsGuestUsesUSB2Only:(nullable NSString *)guest;
 + (void)requestShutdownAll;
++ (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)fullScreenMenuBarPreferenceChanged;
++ (void)startMachineToBootMenu:(VIMMachine *)machine;
++ (void)clipboardPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)sharedFoldersChangedForMachine:(VIMMachine *)machine;
 - (IBAction)configureMachine:(id)sender;
 - (IBAction)startAgain:(id)sender;
 - (IBAction)shutdown:(id)sender;
-- (IBAction)forceStop:(id)sender;
+- (IBAction)forceStop:(nullable id)sender;
 - (IBAction)togglePause:(nullable id)sender;
 - (IBAction)pauseMachine:(nullable id)sender;
 - (IBAction)resumeMachine:(nullable id)sender;
 - (void)syncWindowsRefreshRate;
 - (IBAction)showInstallationGuide:(id)sender;
 - (IBAction)showSessionDetails:(id)sender;
+- (IBAction)showSnapshots:(id)sender;
+- (IBAction)togglePerformanceHUD:(nullable id)sender;
+- (IBAction)restartToBIOSBootMenu:(nullable id)sender;
+- (IBAction)changeDisplayRefreshRate:(NSMenuItem *)sender;
+- (IBAction)toggleDynamicResolution:(id)sender;
+- (IBAction)resetToRecommendedWindowSize:(id)sender;
+- (IBAction)installGuestTools:(id)sender;
 - (IBAction)showPerformanceMonitor:(nullable id)sender;
 - (IBAction)finishGraphicsSetup:(id)sender;
 - (IBAction)checkGraphicsSetup:(id)sender;
@@ -125,6 +158,9 @@ FOUNDATION_EXPORT NSNotificationName const VIMSharingStateInvalidated;
 - (IBAction)sendMenuShortcut:(NSMenuItem *)sender;
 - (IBAction)resetMachine:(id)sender;
 - (IBAction)bootToUEFIFirmware:(id)sender;
+- (IBAction)toggleWindowsAutoFit:(id)sender;
+- (IBAction)toggleWindowsRetinaMode:(id)sender;
+- (IBAction)toggleWindowsAutoDisplayScaling:(id)sender;
 - (IBAction)changeRetinaMode:(NSMenuItem *)sender;
 - (IBAction)changeDisplayScalingFilter:(NSMenuItem *)sender;
 - (IBAction)takeScreenshot:(id)sender;
@@ -153,5 +189,7 @@ FOUNDATION_EXPORT NSNotificationName const VIMSharingStateInvalidated;
 + (void)insertImage:(NSString *)path slot:(NSUInteger)slot machine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 /// Same media operation used by the picker/eject UI. Empty path ejects.
 + (void)insertOpticalMedia:(NSString *)path machine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
++ (void)previewMetalFXSharpness:(NSInteger)percent forMachine:(VIMMachine *)machine;
++ (void)previewFSRSharpness:(NSInteger)percent forMachine:(VIMMachine *)machine;
 @end
 NS_ASSUME_NONNULL_END

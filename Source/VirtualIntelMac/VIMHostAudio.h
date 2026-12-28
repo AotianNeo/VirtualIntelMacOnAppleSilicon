@@ -1,4 +1,6 @@
 #import <Foundation/Foundation.h>
+#import "VIMGuestFamilies.h"
+#import "VIMWindowGeometry.h"
 @import CoreAudio;
 #include <stddef.h>
 #include <math.h>
@@ -60,7 +62,9 @@ static inline NSString *VIMAudioSelection(NSDictionary *configuration,BOOL input
     return configuration[input?@"AudioInputDevice":@"AudioOutputDevice"]?:@"default";
 }
 static inline BOOL VIMGuestSupportsRetinaDisplay(NSDictionary *configuration) {
-    return ![@[@"tiger",@"leopard",@"snowleopard"] containsObject:configuration[@"Guest"]?:@""];
+    NSString *guest=configuration[@"Guest"]?:@"";
+    if(VIMIsWindowsGuest(guest))return NO;
+    return ![@[@"tiger",@"leopard",@"snowleopard"] containsObject:guest];
 }
 static inline NSString *VIMDisplayMode(NSDictionary *configuration) {
     NSString *mode=configuration[@"DisplayMode"];
@@ -69,10 +73,41 @@ static inline NSString *VIMDisplayMode(NSDictionary *configuration) {
     if(!VIMGuestSupportsRetinaDisplay(configuration))return [mode isEqual:@"space"]?@"space":@"scaled";
     return mode?:(configuration[@"RetinaEnabled"]&&![configuration[@"RetinaEnabled"] boolValue]?@"scaled":@"retina");
 }
-static inline NSString *VIMDisplayScalingFilter(NSDictionary *configuration) {
-    NSString *filter=configuration[@"DisplayScalingFilter"];
-    if([filter isKindOfClass:NSString.class]&&[@[@"nearest",@"linear",@"fsr1"] containsObject:filter])return filter;
+static inline NSString *VIMDisplayScalingFilterPreference(NSDictionary *configuration) {
+    NSString *explicitFilter=configuration[@"DisplayScalingFilter"];
+    if([explicitFilter isKindOfClass:NSString.class]&&
+       [@[@"auto",@"nearest",@"linear",@"metalfx",@"fsr1"] containsObject:explicitFilter]) {
+        return explicitFilter;
+    }
+    return @"auto";
+}
+static inline NSString *VIMAutomaticDisplayScalingFilter(NSDictionary *configuration, BOOL supportsMetalFX) {
+    if(supportsMetalFX)return @"metalfx";
+    NSString *guest=[configuration isKindOfClass:NSDictionary.class]?(configuration[@"Guest"]?:@""):@"";
+    if(VIMIsWindowsGuest(guest)) {
+        BOOL retina=VIMWindowsRetinaEnabled(configuration);
+        return VIMWindowsAutomaticScalingFilter(guest,configuration,retina,supportsMetalFX);
+    }
     return VIMGuestSupportsRetinaDisplay(configuration)?@"linear":@"nearest";
+}
+static inline NSString *VIMDisplayScalingFilter(NSDictionary *configuration) {
+    NSString *pref=VIMDisplayScalingFilterPreference(configuration);
+    if(![pref isEqual:@"auto"])return pref;
+    return VIMAutomaticDisplayScalingFilter(configuration, YES);
+}
+static inline NSString *VIMEffectiveDisplayScalingFilter(NSDictionary *configuration, BOOL supportsMetalFX) {
+    NSString *pref=VIMDisplayScalingFilterPreference(configuration);
+    if([pref isEqual:@"auto"])return VIMAutomaticDisplayScalingFilter(configuration, supportsMetalFX);
+    if([pref isEqual:@"metalfx"]&&!supportsMetalFX)return @"linear";
+    return pref;
+}
+static inline NSInteger VIMDisplayMetalFXSharpness(NSDictionary *configuration) {
+    id value=configuration[@"DisplayMetalFXSharpness"];
+    if([value isKindOfClass:NSNumber.class]) {
+        NSInteger pct=[value integerValue];
+        return MAX(0,MIN(100,pct));
+    }
+    return 40;
 }
 static inline NSInteger VIMDisplayFSRSharpness(NSDictionary *configuration) {
     id value=configuration[@"DisplayFSRSharpness"];

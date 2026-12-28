@@ -70,11 +70,360 @@
 #import "VIMLegacyTabletPolicy.h"
 #import "VIMFirmwareBoot.h"
 #import "VIMKeyboardLayout.h"
+#import "VIMGuestArtwork.h"
+#import "VIMFeatureFlags.h"
+#import "VIMSnapshotWindow.h"
+#import "VIMSnapshotManager.h"
+#import "VIMLibraryViewController.h"
+#import <libproc.h>
+#import "VIMWindowsUpdateCatalog.h"
+#import "VIMSharedFolderServer.h"
+#import "VIMWindowsGuestAgent.h"
+#import "VIMWindowsArchProbe.h"
+#import "VIMExpressInstallState.h"
+#import "VIMExpressOverlayView.h"
+#import "VIMUpdateChecker.h"
+#import "VIMD3DMetalSetupWindow.h"
+#import <ImageIO/ImageIO.h>
+#include <mach/mach_time.h>
+#import "VIMWindowsProfiles.h"
 
 static NSMutableDictionary<NSString *,VIMSession *> *sessions;
 NSNotificationName const VIMSharingStateInvalidated = @"VIMSharingStateInvalidated";
 static NSMutableDictionary<NSString *,NSUUID *> *pendingRosettaStarts;
 static NSMutableDictionary<NSString *,VIMPerformanceMonitorController *> *performanceMonitors;
+
+static NSString *const VIMSessionApplyModernHTTPSNotification=@"VIMSessionApplyModernHTTPS";
+
+static VIMWindowsKeyboardMapping VIMWindowsKeyboardMappingFromConfig(NSDictionary *config) {
+    NSString *value=[config[@"WindowsKeyboardMapping"] isKindOfClass:NSString.class]?config[@"WindowsKeyboardMapping"]:nil;
+    if([value isEqual:@"swap"])return VIMWindowsKeyboardMappingSwapCommandControl;
+    if([value isEqual:@"command-to-control"])return VIMWindowsKeyboardMappingCommandToControl;
+    return VIMWindowsKeyboardMappingDefault;
+}
+
+static NSString *VIMFormatByteCount(uint64_t bytes) {
+    return [NSByteCountFormatter stringFromByteCount:(long long)bytes countStyle:NSByteCountFormatterCountStyleFile];
+}
+
+static BOOL VIMGuestOSRequiresLegacyModernHTTPS(NSString *_Nullable guestOSVersion,
+                                                NSString *_Nullable guestOSName,
+                                                NSString *_Nullable machineGuest,
+                                                NSDictionary *_Nullable machineConfig) {
+    if(guestOSVersion.length>0) {
+        VIMWindowsNTVersion parsed={0,0,0,0};
+        BOOL hasBuild=NO;
+        if(VIMWindowsParseNTVersionString(guestOSVersion,machineGuest,nil,&parsed,&hasBuild)) {
+            if(hasBuild) {
+                return parsed.major==6&&parsed.build>=VIMWindowsBuildVistaRTM&&parsed.build<=VIMWindowsBuildWin7SP1;
+            }
+            return parsed.major==6&&(parsed.minor==0||parsed.minor==1)&&![machineGuest isEqual:@"longhorn"];
+        }
+    }
+    if(guestOSName.length>0) {
+        if([guestOSName localizedCaseInsensitiveContainsString:@"Windows 10"]||
+           [guestOSName localizedCaseInsensitiveContainsString:@"Windows 11"]) return NO;
+    }
+    return VIMWindowsCapabilitiesForConfiguration(machineGuest,machineConfig).requiresLegacyModernHTTPS;
+}
+
+static NSString *VIMLocalizedScalerDisplayName(NSString *_Nullable scalerKey) {
+    if([scalerKey isEqualToString:@"metalfx"]) return VIMLocalized(@"session.perf.scaler.metalfx", @"MetalFX");
+    if([scalerKey isEqualToString:@"fsr1"]) return VIMLocalized(@"session.perf.scaler.fsr1", @"FSR 1.0");
+    if([scalerKey isEqualToString:@"nearest"]) return VIMLocalized(@"session.perf.scaler.nearest", @"Nearest");
+    return VIMLocalized(@"session.perf.scaler.linear", @"Linear");
+}
+
+static BOOL VIMSampleProcessTreeCPUAndFootprint(pid_t rootPid, uint64_t *outCPUNanos, uint64_t *outFootprintBytes) {
+    if(rootPid<=0)return NO;
+    static mach_timebase_info_data_t tb;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        mach_timebase_info(&tb);
+        if(tb.denom==0){tb.numer=1;tb.denom=1;}
+    });
+    // QEMU starts a virgl_render_server master which forks the render workers.
+    // Use the sample list as a bounded breadth-first queue, root included.
+    enum { maxProcesses=64 };
+    pid_t pids[maxProcesses]={rootPid};
+    int pidCount=1;
+    pid_t children[maxProcesses-1];
+    for(int parent=0;parent<pidCount&&pidCount<maxProcesses;parent++) {
+        // proc_listchildpids takes a byte capacity but returns a PID count.
+        int count=proc_listchildpids(pids[parent],children,(int)sizeof(children));
+        if(count<=0)continue;
+        if(count>maxProcesses-1)count=maxProcesses-1;
+        for(int i=0;i<count&&pidCount<maxProcesses;i++) {
+            pid_t child=children[i];
+            if(child<=0)continue;
+            // Process relationships can change between enumeration calls.
+            int j=0;
+            while(j<pidCount&&pids[j]!=child)j++;
+            if(j==pidCount)pids[pidCount++]=child;
+        }
+    }
+    uint64_t totalNanos=0;
+    uint64_t totalFootprint=0;
+    BOOL anyOK=NO;
+    for(int i=0;i<pidCount;i++) {
+        struct proc_taskinfo info;
+        if(proc_pidinfo(pids[i], PROC_PIDTASKINFO, 0, &info, (int)sizeof(info))==(int)sizeof(info)) {
+            anyOK=YES;
+            uint64_t ticks=info.pti_total_user+info.pti_total_system;
+            uint64_t nanos=(uint64_t)(((unsigned __int128)ticks*(unsigned __int128)tb.numer)/(unsigned __int128)tb.denom);
+            totalNanos+=nanos;
+            struct rusage_info_v4 ru;
+            if(proc_pid_rusage(pids[i], RUSAGE_INFO_V4, (rusage_info_t *)&ru)==0) {
+                totalFootprint+=ru.ri_phys_footprint;
+            } else {
+                totalFootprint+=info.pti_resident_size;
+            }
+        }
+    }
+    if(!anyOK)return NO;
+    if(outCPUNanos)*outCPUNanos=totalNanos;
+    if(outFootprintBytes)*outFootprintBytes=totalFootprint;
+    return YES;
+}
+
+@interface VIMSessionBannerItem : NSObject
+@property(nonatomic,copy) NSString *bannerID;
+@property(nonatomic) NSInteger priority;
+@property(nonatomic,copy) NSString *icon;
+@property(nonatomic,copy) NSString *title;
+@property(nonatomic,copy) NSString *detail;
+@property(nonatomic,copy,nullable) NSString *primaryTitle;
+@property(nonatomic,copy,nullable) dispatch_block_t primaryBlock;
+@property(nonatomic,copy,nullable) NSString *secondaryTitle;
+@property(nonatomic,copy,nullable) dispatch_block_t secondaryBlock;
+@property(nonatomic,copy,nullable) dispatch_block_t dismissBlock;
+@end
+@implementation VIMSessionBannerItem
+@end
+
+@interface VIMSessionBannerAccessoryController : NSTitlebarAccessoryViewController
+@property(nonatomic,strong) VIMSessionBannerItem *item;
+@property(nonatomic,copy,nullable) dispatch_block_t onPrimary;
+@property(nonatomic,copy,nullable) dispatch_block_t onSecondary;
+@property(nonatomic,copy,nullable) dispatch_block_t onDismiss;
+- (instancetype)initWithBannerItem:(VIMSessionBannerItem *)item;
+@end
+@implementation VIMSessionBannerAccessoryController
+- (instancetype)initWithBannerItem:(VIMSessionBannerItem *)item {
+    if((self=[super init])) {
+        _item=item;
+        self.layoutAttribute=NSLayoutAttributeBottom;
+        self.fullScreenMinHeight=0;
+    }
+    return self;
+}
+- (void)loadView {
+    NSView *root=[[NSView alloc] initWithFrame:NSMakeRect(0,0,640,40)];
+    root.autoresizingMask=NSViewWidthSizable;
+
+    NSImage *symbol=[NSImage imageWithSystemSymbolName:self.item.icon?:@"info.circle" accessibilityDescription:nil];
+    NSImageSymbolConfiguration *iconCfg=[NSImageSymbolConfiguration configurationWithPointSize:13.5 weight:NSFontWeightMedium];
+    NSImageView *iconView=[NSImageView imageViewWithImage:[symbol imageWithSymbolConfiguration:iconCfg]?:symbol];
+    iconView.contentTintColor=NSColor.controlAccentColor;
+    iconView.translatesAutoresizingMaskIntoConstraints=NO;
+    [iconView setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [iconView setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NSTextField *titleField=[NSTextField labelWithString:self.item.title?:@""];
+    titleField.font=[NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
+    titleField.textColor=NSColor.labelColor;
+    titleField.lineBreakMode=NSLineBreakByTruncatingTail;
+    titleField.usesSingleLineMode=YES;
+    [titleField setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [titleField setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NSTextField *detailField=[NSTextField labelWithString:self.item.detail?:@""];
+    detailField.font=[NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
+    detailField.textColor=NSColor.secondaryLabelColor;
+    detailField.lineBreakMode=NSLineBreakByTruncatingTail;
+    detailField.usesSingleLineMode=YES;
+    detailField.toolTip=self.item.detail;
+    [detailField setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [detailField setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NSView *spacer=[NSView new];
+    [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [spacer setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NSMutableArray<NSView *> *items=[NSMutableArray arrayWithObjects:iconView,titleField,detailField,spacer,nil];
+
+    if(self.item.secondaryTitle.length) {
+        NSButton *sec=[NSButton buttonWithTitle:self.item.secondaryTitle target:self action:@selector(handleSecondary:)];
+        sec.controlSize=NSControlSizeSmall;
+        sec.bezelStyle=NSBezelStyleRounded;
+        [sec setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [sec setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [items addObject:sec];
+    }
+    if(self.item.primaryTitle.length) {
+        NSButton *pri=[NSButton buttonWithTitle:self.item.primaryTitle target:self action:@selector(handlePrimary:)];
+        pri.controlSize=NSControlSizeSmall;
+        pri.bezelStyle=NSBezelStyleRounded;
+        pri.bezelColor=NSColor.controlAccentColor;
+        [pri setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [pri setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [items addObject:pri];
+    }
+
+    NSImage *closeSym=[NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:VIMLocalized(@"session.banner.dismiss", @"Dismiss")];
+    NSImageSymbolConfiguration *closeCfg=[NSImageSymbolConfiguration configurationWithPointSize:11.0 weight:NSFontWeightMedium];
+    NSButton *closeBtn=[NSButton buttonWithImage:[closeSym imageWithSymbolConfiguration:closeCfg]?:closeSym target:self action:@selector(handleDismiss:)];
+    closeBtn.bordered=NO;
+    closeBtn.contentTintColor=NSColor.secondaryLabelColor;
+    closeBtn.toolTip=VIMLocalized(@"session.banner.dismiss", @"Dismiss");
+    [closeBtn setAccessibilityLabel:VIMLocalized(@"session.banner.dismiss", @"Dismiss")];
+    closeBtn.translatesAutoresizingMaskIntoConstraints=NO;
+    [closeBtn setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [closeBtn setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [items addObject:closeBtn];
+
+    NSStackView *row=[NSStackView stackViewWithViews:items];
+    row.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+    row.alignment=NSLayoutAttributeCenterY;
+    row.spacing=8;
+    row.translatesAutoresizingMaskIntoConstraints=NO;
+    [root addSubview:row];
+
+    NSBox *separator=[NSBox new];
+    separator.boxType=NSBoxSeparator;
+    separator.translatesAutoresizingMaskIntoConstraints=NO;
+    [root addSubview:separator];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [row.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
+        [row.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-12],
+        [row.centerYAnchor constraintEqualToAnchor:root.centerYAnchor constant:-0.5],
+        [iconView.widthAnchor constraintEqualToConstant:16],
+        [iconView.heightAnchor constraintEqualToConstant:16],
+        [closeBtn.widthAnchor constraintEqualToConstant:20],
+        [closeBtn.heightAnchor constraintEqualToConstant:20],
+        [separator.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+        [separator.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+        [separator.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
+        [separator.heightAnchor constraintEqualToConstant:1],
+    ]];
+    self.view=root;
+}
+- (void)handlePrimary:(id)sender {
+    (void)sender;
+    dispatch_block_t h=self.onPrimary;
+    if(h)h();
+}
+- (void)handleSecondary:(id)sender {
+    (void)sender;
+    dispatch_block_t h=self.onSecondary?:self.onDismiss;
+    if(h)h();
+}
+- (void)handleDismiss:(id)sender {
+    (void)sender;
+    dispatch_block_t h=self.onDismiss;
+    if(h)h();
+}
+@end
+
+@interface VIMHUDCardView : NSView
+@end
+@implementation VIMHUDCardView
+- (instancetype)initWithFrame:(NSRect)frame {
+    if((self=[super initWithFrame:frame])) {
+        self.wantsLayer=YES;
+        self.layerContentsRedrawPolicy=NSViewLayerContentsRedrawOnSetNeedsDisplay;
+    }
+    return self;
+}
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {
+    self.layer.cornerRadius=10.0;
+    self.layer.masksToBounds=YES;
+    self.layer.backgroundColor=[NSColor.quaternaryLabelColor colorWithAlphaComponent:0.20].CGColor;
+    self.layer.borderWidth=0.5;
+    self.layer.borderColor=[NSColor.separatorColor colorWithAlphaComponent:0.28].CGColor;
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    self.needsDisplay=YES;
+}
+@end
+
+@interface VIMPerfPillView : NSView
+@property(nonatomic,strong) NSColor *pillTintColor;
+@property(nonatomic) CGFloat pillAlpha;
+@property(nonatomic) CGFloat cornerRadius;
+@end
+@implementation VIMPerfPillView
+- (instancetype)initWithFrame:(NSRect)frame {
+    if((self=[super initWithFrame:frame])) {
+        self.wantsLayer=YES;
+        self.layerContentsRedrawPolicy=NSViewLayerContentsRedrawOnSetNeedsDisplay;
+        _pillTintColor=NSColor.secondaryLabelColor;
+        _pillAlpha=0.14;
+        _cornerRadius=9.0;
+    }
+    return self;
+}
+- (void)setPillTintColor:(NSColor *)pillTintColor {
+    _pillTintColor=pillTintColor?:NSColor.secondaryLabelColor;
+    self.needsDisplay=YES;
+}
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {
+    self.layer.cornerRadius=self.cornerRadius;
+    self.layer.masksToBounds=YES;
+    self.layer.backgroundColor=[self.pillTintColor colorWithAlphaComponent:self.pillAlpha].CGColor;
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    self.needsDisplay=YES;
+}
+@end
+
+@interface VIMTransferHUDView : NSView
+@property(nonatomic,weak) VIMMetalView *displayView;
+@property(nonatomic,strong,nullable) NSTrackingArea *hudTrackingArea;
+@property(nonatomic,strong) NSImageView *iconView;
+@property(nonatomic,strong) NSTextField *titleField;
+@property(nonatomic,strong) NSButton *cancelButton;
+@property(nonatomic,strong) NSProgressIndicator *progressBar;
+@property(nonatomic,strong) NSTextField *bytesField;
+@property(nonatomic,strong) NSTextField *speedField;
+@end
+@implementation VIMTransferHUDView
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (void)mouseDown:(NSEvent *)event { (void)event; }
+- (void)mouseUp:(NSEvent *)event { (void)event; }
+- (void)rightMouseDown:(NSEvent *)event { (void)event; }
+- (void)rightMouseUp:(NSEvent *)event { (void)event; }
+- (void)otherMouseDown:(NSEvent *)event { (void)event; }
+- (void)otherMouseUp:(NSEvent *)event { (void)event; }
+- (void)scrollWheel:(NSEvent *)event { (void)event; }
+- (void)restoreHostCursor {
+    if(self.displayView)[self.displayView refreshNativeCursor];
+    else { [NSCursor unhide]; [NSCursor.arrowCursor set]; }
+}
+- (void)mouseEntered:(NSEvent *)event { (void)event; [self restoreHostCursor]; }
+- (void)mouseMoved:(NSEvent *)event { (void)event; [self restoreHostCursor]; }
+- (void)mouseExited:(NSEvent *)event { (void)event; if(self.displayView)[self.displayView refreshNativeCursor]; }
+- (void)cursorUpdate:(NSEvent *)event { (void)event; [self restoreHostCursor]; }
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if(self.hudTrackingArea)[self removeTrackingArea:self.hudTrackingArea];
+    self.hudTrackingArea=[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited|NSTrackingMouseMoved|NSTrackingCursorUpdate|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect
+        owner:self userInfo:nil];
+    [self addTrackingArea:self.hudTrackingArea];
+}
+- (void)layout {
+    [super layout];
+    CGPathRef shape=CGPathCreateWithRoundedRect(NSRectToCGRect(self.bounds),12,12,NULL);
+    self.layer.shadowPath=shape;
+    CGPathRelease(shape);
+}
+@end
 
 @interface VIMSetupNoticeView : NSView
 @property(nonatomic,weak) NSButton *closeButton;
@@ -101,7 +450,7 @@ static BOOL VIMSkipsDevelopmentPowerConfirmation(void) {
         [NSProcessInfo.processInfo.arguments containsObject:@"--development-no-power-confirmation"];
 }
 static BOOL VIMFileIdentity(NSString *path, uint64_t *outDev, uint64_t *outIno);
-typedef NS_ENUM(NSUInteger,VIMBootOperation) {VIMBootStart,VIMBootStartToFirmware,VIMBootPrepare,VIMBootInstall,VIMBootRepair};
+typedef NS_ENUM(NSUInteger,VIMBootOperation) {VIMBootStart,VIMBootPrepare,VIMBootInstall,VIMBootRepair};
 static BOOL VIMLaunchIdentityChanged(NSError **error) {
     if (error) *error = [NSError errorWithDomain:@"VirtualIntelMac.Machine" code:1 userInfo:@{
         NSLocalizedDescriptionKey:VIMLocalized(@"vimmachine.package-replaced", @"A different virtual machine is now at this location. Reopen the correct machine and try again.")}];
@@ -111,6 +460,136 @@ static NSString *SessionKey(VIMMachine *machine) {return machine.configuration[@
 static NSString *VIMOptionPath(NSString *path) { return [path stringByReplacingOccurrencesOfString:@"," withString:@",,"]; }
 static NSError *VIMSessionError(NSString *message) {
     return [NSError errorWithDomain:@"VirtualIntelMac.Session" code:1 userInfo:@{NSLocalizedDescriptionKey:message}];
+}
+static BOOL VIMSessionCanStartPackage(NSURL *package,NSError **error) {
+    if([VIMDiskMaintenance isMaintainingPackage:package]||[VIMSnapshotManager isBusyForPackage:package]||
+       [VIMLibraryViewController isMovingPackageURL:package]) {
+        if(error)*error=VIMSessionError(VIMLocalized(@"session.package-busy", @"Wait for disk maintenance, snapshot, or move operations to finish before starting this virtual machine."));
+        return NO;
+    }
+    return YES;
+}
+static NSMutableDictionary<NSString *,NSMutableSet<NSString *> *> *VIMOccupiedUSBPortsFromArguments(NSArray<NSString *> *arguments) {
+    NSMutableDictionary<NSString *,NSMutableSet<NSString *> *> *occupied=[NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *implicitBuses=[NSMutableArray array];
+    for(NSUInteger i=0;i+1<arguments.count;i++) {
+        if(![arguments[i] isEqual:@"-device"])continue;
+        NSString *spec=arguments[i+1];
+        NSString *bus=nil,*port=nil;
+        for(NSString *token in [spec componentsSeparatedByString:@","]) {
+            if([token hasPrefix:@"bus="])bus=[token substringFromIndex:4];
+            else if([token hasPrefix:@"port="])port=[token substringFromIndex:5];
+        }
+        if(![bus isEqual:@"xhci.0"]&&![bus isEqual:@"usb.0"])continue;
+        if(port.length) {
+            NSString *rootPort=[port componentsSeparatedByString:@"."].firstObject;
+            if(rootPort.length) {
+                NSMutableSet<NSString *> *set=occupied[bus]?:[NSMutableSet set];
+                [set addObject:rootPort];
+                occupied[bus]=set;
+            }
+        } else {
+            [implicitBuses addObject:bus];
+        }
+    }
+    for(NSString *bus in implicitBuses) {
+        NSUInteger maxPort=[bus isEqual:@"xhci.0"]?8:6;
+        NSMutableSet<NSString *> *set=occupied[bus]?:[NSMutableSet set];
+        for(NSUInteger p=1;p<=maxPort;p++) {
+            NSString *candidate=[NSString stringWithFormat:@"%lu",(unsigned long)p];
+            if(![set containsObject:candidate]){[set addObject:candidate];break;}
+        }
+        occupied[bus]=set;
+    }
+    return occupied;
+}
+// Both preflight and task launch must resolve the same GPU and backend.
+// ChimeraVM's explicit flags take precedence over legacy Neptune aliases.
+static NSString *_Nullable VIMResolveWindowsGPU(NSDictionary *configuration,NSDictionary *environment,NSError **error) {
+    NSArray<NSString *> *arguments=NSProcessInfo.processInfo.arguments;
+    NSUInteger index=[arguments indexOfObject:@"--windows-gpu"];
+    if(index==NSNotFound)return VIMEffectiveWindowsGPU(configuration,environment);
+    NSString *gpu=index+1<arguments.count?arguments[index+1]:@"";
+    if([gpu isEqual:@"neptune"])return @"virtio-gpu";
+    if([@[@"vmware-svga",@"virtio-gpu",@"vga"] containsObject:gpu])return gpu;
+    if(error)*error=VIMSessionError(@"--windows-gpu requires vmware-svga, virtio-gpu, or vga.");
+    return nil;
+}
+static NSString *_Nullable VIMResolveRequestedNeptuneBackend(NSDictionary *configuration,NSDictionary *environment,BOOL *outExplicitOverride,NSError **error) {
+    if(outExplicitOverride)*outExplicitOverride=NO;
+    NSArray<NSString *> *arguments=NSProcessInfo.processInfo.arguments;
+    NSUInteger dxFlag=[arguments indexOfObject:@"--virtio-dx-backend"];
+    if(dxFlag!=NSNotFound) {
+        NSString *value=dxFlag+1<arguments.count?arguments[dxFlag+1].lowercaseString:@"";
+        if(![@[@"auto",@"dxmt",@"d3dmetal"] containsObject:value]) {
+            if(error)*error=VIMSessionError(@"--virtio-dx-backend requires auto, dxmt, or d3dmetal.");
+            return nil;
+        }
+        if(outExplicitOverride)*outExplicitOverride=YES;
+        return value;
+    }
+    NSUInteger cliIndex=[arguments indexOfObject:@"--neptune-backend"];
+    if(cliIndex!=NSNotFound) {
+        NSString *value=cliIndex+1<arguments.count?[arguments[cliIndex+1] lowercaseString]:@"";
+        if(![@[@"dxmt",@"d3dmetal"] containsObject:value]) {
+            if(error)*error=VIMSessionError(@"--neptune-backend requires dxmt or d3dmetal.");
+            return nil;
+        }
+        if(outExplicitOverride)*outExplicitOverride=YES;
+        return value;
+    }
+    NSString *envBackend=environment[@"VIM_NEPTUNE_BACKEND"];
+    if(envBackend.length) {
+        NSString *value=[envBackend stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+        if(![@[@"dxmt",@"d3dmetal"] containsObject:value]) {
+            if(error)*error=VIMSessionError(@"VIM_NEPTUNE_BACKEND must be dxmt or d3dmetal.");
+            return nil;
+        }
+        if(outExplicitOverride)*outExplicitOverride=YES;
+        return value;
+    }
+    if(outExplicitOverride)*outExplicitOverride=([environment[@"VIM_VIRTIO_DX_BACKEND"] length]||[environment[@"VAG_DIRECTX_BACKEND"] length]);
+    return VIMEffectiveVirtIOGPUBackend(configuration,environment);
+}
+static BOOL VIMNeptuneLaunchIsAutomated(BOOL explicitOverride) {
+    if(explicitOverride)return YES;
+    NSArray<NSString *> *arguments=NSProcessInfo.processInfo.arguments;
+    return [arguments containsObject:@"--guest-diagnostics"]||
+           [arguments containsObject:@"--guest-diagnostics-root"]||
+           [arguments containsObject:@"--background"];
+}
+static NSString *_Nullable VIMResolveKosmicKrispLibraryInLibPaths(NSString *colonSeparatedPaths) {
+    if(!colonSeparatedPaths.length)return nil;
+    NSFileManager *fm=NSFileManager.defaultManager;
+    for(NSString *dir in [colonSeparatedPaths componentsSeparatedByString:@":"]) {
+        if(!dir.length)continue;
+        NSString *candidate=[dir stringByAppendingPathComponent:@"libvulkan_kosmickrisp.dylib"];
+        if([fm isReadableFileAtPath:candidate])return candidate;
+    }
+    return nil;
+}
+static NSArray<NSDictionary *> *VIMActiveWindowsShares(NSDictionary *config) {
+    if(!VIMSharedFoldersEnabled()||!VIMWindowsPreferenceEnabled(config,@"SharedFoldersEnabled"))return @[];
+    return [config[@"SharedFolders"] isKindOfClass:NSArray.class]?config[@"SharedFolders"]:@[];
+}
+static BOOL VIMApplyAudioDeviceEnvironment(NSMutableDictionary *environment,NSDictionary *config,NSString *audioInput,NSError **error) {
+    // Never inherit a developer's routing override into an unrelated VM.
+    [environment removeObjectForKey:@"VIM_AUDIO_OUTPUT_DEVICE"];
+    [environment removeObjectForKey:@"VIM_AUDIO_INPUT_DEVICE"];
+    if(config[@"AudioEnabled"]&&![config[@"AudioEnabled"] boolValue])return YES;
+    for(NSNumber *input in @[@NO,@YES]) {
+        NSString *uid=input.boolValue?audioInput:VIMAudioSelection(config,NO);
+        if([@[@"default",@"disabled"] containsObject:uid])continue;
+        NSArray *devices=VIMHostAudioDevices(input.boolValue);NSDictionary *choice=nil;
+        for(NSDictionary *device in devices)if([device[@"UID"] isEqual:uid])choice=device;
+        NSUInteger matches=0;for(NSDictionary *device in devices)if([device[@"Name"] isEqual:choice[@"Name"]])matches++;
+        if(!choice||matches!=1) {
+            if(error)*error=VIMSessionError(VIMLocalized(@"session.the-selected-sound-device-is-unavailable-or-has-a-duplicate", @"The selected sound device is unavailable or has a duplicate name. Choose Default or another device in Sound settings."));
+            return NO;
+        }
+        environment[input.boolValue?@"VIM_AUDIO_INPUT_DEVICE":@"VIM_AUDIO_OUTPUT_DEVICE"]=choice[@"Name"];
+    }
+    return YES;
 }
 static BOOL VIMPrepareOpenGLSurfaceEndpoint(VIMDisplayConnection *connection,pid_t pid,
     NSString *runtimeDirectory,NSError **error) {
@@ -153,16 +632,19 @@ static NSString *VIMMultiMachineDiagnosticDirectory(NSArray<NSString *> *argumen
 @interface VIMStoppedMacView : NSView
 @property NSImageView *wallpaper;
 @property NSString *guest;
+@property NSURL *machineURL;
 @property VIMPlayButton *playButton;
 @property NSImageView *mark;
 @property NSTextField *nameField;
-- (instancetype)initWithGuest:(NSString *)guest name:(NSString *)name target:(id)target action:(SEL)action;
+- (instancetype)initWithMachine:(VIMMachine *)machine target:(id)target action:(SEL)action;
 @end
 @implementation VIMStoppedMacView
-- (instancetype)initWithGuest:(NSString *)guest name:(NSString *)name target:(id)target action:(SEL)action {
+- (instancetype)initWithMachine:(VIMMachine *)machine target:(id)target action:(SEL)action {
     if((self=[super initWithFrame:NSZeroRect])) {
-        self.guest=guest;self.wantsLayer=YES;self.layer.masksToBounds=YES;
-        NSImage *image=[NSImage imageNamed:[guest stringByAppendingString:@"Wallpaper"]]?:[NSImage imageNamed:@"tigerWallpaper"];
+        NSString *guest=machine.guest;
+        NSString *name=machine.name;
+        self.guest=guest;self.machineURL=machine.URL;self.wantsLayer=YES;self.layer.masksToBounds=YES;
+        NSImage *image=VIMLibraryThumbnailForMachine(machine);
         self.wallpaper=[NSImageView new];
         self.wallpaper.image=image;
         self.wallpaper.imageScaling=NSImageScaleProportionallyUpOrDown;
@@ -178,10 +660,12 @@ static NSString *VIMMultiMachineDiagnosticDirectory(NSArray<NSString *> *argumen
         self.playButton=[VIMPlayButton new];self.playButton.target=target;self.playButton.action=action;
         self.playButton.bordered=NO;self.playButton.contentTintColor=NSColor.controlAccentColor;
         self.playButton.imageScaling=NSImageScaleProportionallyDown;
-        self.playButton.toolTip=VIMLocalized(@"session.start-this-mac", @"Start this Mac");self.playButton.accessibilityLabel=[NSString stringWithFormat:VIMLocalized(@"ui.start", @"Start %@"),name];self.playButton.keyEquivalent=@"\r";
+        self.playButton.toolTip=VIMLocalized(@"session.start-this-mac", @"Start this virtual machine");self.playButton.accessibilityLabel=[NSString stringWithFormat:VIMLocalized(@"ui.start", @"Start %@"),name];self.playButton.keyEquivalent=@"\r";
         [self addSubview:self.playButton];
         NSImage *product=VIMGuestProductImage(guest);
-        if(!product&&![@[@"tiger",@"leopard",@"snowleopard"] containsObject:guest])
+        if(!product&&VIMIsAnyWindowsGuestIdentifier(guest))
+            product=VIMGuestIconImage(guest);
+        else if(!product&&![@[@"tiger",@"leopard",@"snowleopard"] containsObject:guest])
             product=[NSImage imageNamed:[guest stringByAppendingString:@"Roundel"]];
         self.mark=[NSImageView new];
         self.mark.image=product?:NSApp.applicationIconImage;
@@ -212,7 +696,9 @@ static NSString *VIMMultiMachineDiagnosticDirectory(NSArray<NSString *> *argumen
 }
 - (void)viewDidChangeEffectiveAppearance {
     [super viewDidChangeEffectiveAppearance];
-    self.wallpaper.image=[NSImage imageNamed:[self.guest stringByAppendingString:@"Wallpaper"]];
+    NSURL *thumbURL=VIMMachineThumbnailURL(self.machineURL);
+    NSImage *thumb=thumbURL?[[NSImage alloc] initWithContentsOfURL:thumbURL]:nil;
+    self.wallpaper.image=(thumb&&thumb.size.width>0&&thumb.size.height>0)?thumb:VIMGuestWallpaperImage(self.guest);
     self.needsLayout=YES;
 }
 @end
@@ -244,7 +730,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     copy.deviceKind=self.deviceKind;copy.delegate=self.delegate;return copy;
 }
 @end
-@interface VIMSession () <NSWindowDelegate,NSMenuItemValidation,NSMenuDelegate,NSToolbarDelegate,NSToolbarItemValidation,VIMPerformanceMonitorDataSource>
+@interface VIMSession () <NSWindowDelegate,NSMenuItemValidation,NSMenuDelegate,NSToolbarDelegate,NSToolbarItemValidation,VIMPerformanceMonitorDataSource,NSPopoverDelegate>
 @property VIMMachine *machine;
 @property VIMPerformanceMonitorController *performanceMonitor;
 @property(copy) NSString *launchedPriorityExecutables;
@@ -420,6 +906,128 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property(weak) NSToolbarItem *performanceMonitorToolbarItem;
 @property(weak) NSToolbarItem *pauseToolbarItem;
 - (void)refreshSharingToolbarMenu;
+@property BOOL forceDXMTFallback;
+@property NSPopover *performancePopover;
+@property BOOL performancePopoverPinned;
+@property NSTimer *performanceTimer;
+@property NSButton *perfPinButton;
+@property VIMPerfPillView *perfStatusPill;
+@property VIMPerfPillView *perfStatusDot;
+@property NSTextField *perfStatusLabel;
+@property NSTextField *perfFPSValueLabel;
+@property NSTextField *perfFPSSubLabel;
+@property NSTextField *perfCPUValueLabel;
+@property NSTextField *perfCPUSubLabel;
+@property NSTextField *perfMemValueLabel;
+@property NSTextField *perfMemSubLabel;
+@property NSTextField *perfDisplayLabel;
+@property NSTextField *perfGPULabel;
+@property NSTextField *perfCPULabel;
+@property VIMPerfPillView *perfToolsDot;
+@property NSTextField *perfToolsLabel;
+@property uint64_t perfLastCPUNanos;
+@property CFTimeInterval perfLastSampleTime;
+@property double perfLastCPUPct;
+@property BOOL restoreToolbarAfterFullScreen;
+@property VIMSharedFolderServer *sharedFolderServer;
+@property VIMWindowsGuestAgent *windowsAgent;
+@property BOOL windowsSharesSyncPending;
+@property BOOL windowsSharesSyncInFlight;
+@property(strong,nullable) NSMutableArray<void (^)(BOOL, NSString *_Nullable)> *pendingSharesSyncCompletions;
+@property BOOL windowsToolsUpdateChecked;
+@property(copy,nullable) NSString *windowsToolsCheckedVersion;
+@property(copy,nullable) NSString *windowsToolsUpdateAlertedSignature;
+@property BOOL windowsDiagnosticClipboardBypass;
+@property(nonatomic, strong, nullable) VIMExpressInstallState *expressState;
+@property(nonatomic, strong, nullable) NSVisualEffectView *expressBackdropView;
+@property(nonatomic, strong, nullable) VIMExpressOverlayView *expressOverlayView;
+@property(nonatomic, strong, nullable) NSTimer *expressTickTimer;
+@property(nonatomic, strong, nullable) NSTimer *expressOVMFCDKeyTimer;
+@property(nonatomic) NSUInteger expressOVMFCDKeyTicks;
+@property(nonatomic, copy, nullable) NSString *launchedWindowsFirmware;
+@property(nonatomic, strong, nullable) NSTimer *expressLogonCompleteGraceTimer;
+@property(nonatomic) BOOL expressReadyTransitionStarted;
+@property(nonatomic) BOOL expressEarlyMediaPurgeInFlight;
+@property(nonatomic) BOOL expressPendingRebootScrim;
+@property(nonatomic) NSTimeInterval expressLastTickUptime;
+@property(nonatomic) NSTimeInterval expressLastSaveUptime;
+@property(nonatomic) NSTimeInterval expressLastStallCheckUptime;
+@property(nonatomic) NSTimeInterval expressBootStartedUptime;
+@property(nonatomic) NSTimeInterval expressAeroPhaseStartedUptime;
+@property(nonatomic) BOOL expressArchDetectedThisBoot;
+@property(nonatomic) BOOL expressArchProbeInFlight;
+@property(nonatomic) BOOL expressBlockStatsInFlight;
+@property(nonatomic) BOOL expressVisualHashValid;
+@property(nonatomic) uint64_t expressLastVisualHash;
+@property(nonatomic) NSTimeInterval expressLastVisualChangeUptime;
+@property(nonatomic) BOOL expressVisualFreezePaused;
+@property(nonatomic) uint64_t expressLastSystemWriteBytes;
+@property(nonatomic) uint64_t expressLastSystemReadBytes;
+@property(nonatomic) uint64_t expressLastCDReadBytes;
+@property(nonatomic) uint64_t expressLastTotalIOBytes;
+@property(nonatomic) BOOL expressHasBlockBaseline;
+@property(nonatomic) NSTimeInterval expressLastDiskActivityUptime;
+@property(nonatomic) NSTimeInterval expressLastCDActivityUptime;
+@property(nonatomic) NSTimeInterval expressLastCDOrDiskActivityUptime;
+@property(nonatomic) uint64_t expressLastCPUNanos;
+@property(nonatomic) NSTimeInterval expressLastCPUSampleUptime;
+@property(nonatomic) double expressLastCPUCoreFrac;
+@property(nonatomic) NSTimeInterval expressLastCPUActiveUptime;
+@property(nonatomic) NSTimeInterval expressLastCPULowActiveUptime;
+@property NSMutableDictionary<NSString *,NSDictionary *> *usbAttachedDevices;
+@property NSArray<NSDictionary *> *preservedUSBDevices;
+@property NSMutableArray<NSDictionary *> *pendingBootUSBAttachments;
+@property NSTimer *diagnosticTimer;
+@property NSTimeInterval lastThumbnailCaptureUptime;
+@property NSTimer *thumbnailTimer;
+@property BOOL thumbnailCaptureInFlight;
+@property(copy,nullable) NSString *launchedNeptuneBackend;
+@property(copy,nullable) NSString *launchedCPUBackend;
+@property NSUInteger launchedWindowsVRAMMiB;
+@property BOOL virtioFsDeviceAttached;
+@property uint64_t virtioFsSharesGeneration;
+@property NSTimer *virtioFsFallbackTimer;
+@property BOOL virtioFsFallbackActive;
+- (void)stopSwtpmTask;
+@property BOOL windowsKB4474419BannerDismissed;
+@property BOOL windowsUpdatesInstallInFlight;
+@property NSUInteger ephemeralUpdatesSlot;
+@property(copy,nullable) NSString *ephemeralUpdatesISOPath;
+@property(strong,nullable) VIMWindowsUpdateDownloadHandle *windowsUpdatesDownloadHandle;
+@property BOOL pendingGuestToolsVirtioFsAutoMountTriggered;
+@property NSTimer *clockSyncTimer;
+@property BOOL windowsAgentWasConnected;
+@property BOOL hadKeyFocusForClipboard;
+@property NSTimeInterval lastFocusLostUptime;
+@property NSUInteger windowsSharesRetryCount;
+@property NSTimer *windowsSharesRetryTimer;
+@property(copy,nullable) NSString *windowsSharesLastError;
+@property NSMutableDictionary<NSString *,NSMutableDictionary *> *activeFileDrops;
+@property VIMTransferHUDView *agentTransferHUD;
+@property NSTimer *agentTransferHUDHideTimer;
+@property NSUInteger agentTransferHUDGeneration;
+@property(nullable) VIMSessionBannerAccessoryController *windowsBannerController;
+@property(nullable) VIMSessionBannerItem *activeBannerItem;
+@property NSMutableArray<VIMSessionBannerItem *> *bannerQueue;
+@property BOOL suppressBannerResize;
+@property BOOL windowsInstallerEjectPrompted;
+@property NSTimer *windowsGuestToolsPromptTimer;
+@property BOOL windowsGuestToolsBannerDismissed;
+@property BOOL guestToolsISOMountedThisBoot;
+@property BOOL windowsInstallerWasRunning;
+@property(copy,nullable) NSDictionary *lastPersistedGuestToolsSnapshot;
+@property NSSize persistedAutoFitLogicalSize;
+@property BOOL preservingPersistedAutoFitTarget;
+@property BOOL windowsDPISyncInFlight;
+@property NSInteger lastRequestedWindowsDPI;
+@property BOOL windowsTLSFixInFlight;
+@property BOOL windowsTLSFixAttempted;
+@property BOOL expressSetupISOAttached;
+@property BOOL expressFloppyAttached;
+@property BOOL expressInstallCleanupInFlight;
+@property BOOL expressInstallCleanupDone;
+@property NSTimer *expressInstallCleanupTimer;
+@property BOOL startupCoordinationPending;
 @end
 
 @interface VIMVMwareToolsDownloader : NSObject <NSURLSessionDownloadDelegate>
@@ -669,15 +1277,33 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         VIMSession *session=sessions[note.userInfo[@"Identifier"]];
         if(session&&!session.task.running){VIMMachine *fresh=[VIMMachine loadURL:note.userInfo[@"URL"] error:nil];if(fresh){session.machine=fresh;[session showStoppedScreen];[self syncPerformanceMonitorForSession:session];}}
     }];
+    [NSNotificationCenter.defaultCenter addObserverForName:VIMMachineStartToBootMenuNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
+        VIMMachine *machine=[note.object isKindOfClass:VIMMachine.class]?(VIMMachine *)note.object:nil;
+        if(!machine)return;
+        NSWindow *window=[note.userInfo[@"Window"] isKindOfClass:NSWindow.class]?note.userInfo[@"Window"]:nil;
+        NSError *error=nil;
+        if(![VIMSession openMachine:machine bootToFirmware:YES error:&error]&&error)
+            VIMPresentError(error,window?:sessions[SessionKey(machine)].window?:NSApp.mainWindow);
+    }];
+}
+- (BOOL)expressInputLocked {
+    return self.expressState!=nil&&self.expressState.shouldShowOverlay;
 }
 - (void)updateInstallationActivity {
     BOOL setup=self.machine.configuration[@"InstallerMedia"]!=nil||
         [self.machine.configuration[@"InstallState"] isEqual:@"patching"]||
-        [self.machine.configuration[@"InstallState"] isEqual:@"host-populated"];
+        [self.machine.configuration[@"InstallState"] isEqual:@"host-populated"]||
+        [self.machine.configuration[@"InstallState"] isEqual:@"express-installing"]||
+        self.expressState.isActive;
     BOOL halted=[@[@"paused",@"suspended",@"shutdown",@"io-error",@"guest-panicked",@"internal-error",@"watchdog"] containsObject:self.lastRunState?:@""];
     BOOL active=self.task.running&&!halted&&(self.preparing||self.preparationRequested||self.installationRequested||
         (setup&&!self.completionGuestReport)||self.machine.hasPendingHostAssemblyVerification||self.machine.hasPendingGuestUpdate);
-    if(active&&!self.sleepActivity)self.sleepActivity=[VIMInstallationActivity beginWithReason:VIMLocalized(@"session.installing-macos-in-a-virtual-mac", @"Installing macOS in a virtual Mac")];
+    if(active&&!self.sleepActivity) {
+        NSString *reason=self.machine.windowsGuest
+            ?VIMLocalized(@"session.installing-windows-in-a-virtual-machine", @"Installing Windows in a virtual machine")
+            :VIMLocalized(@"session.installing-macos-in-a-virtual-mac", @"Installing macOS in a virtual machine");
+        self.sleepActivity=[VIMInstallationActivity beginWithReason:reason];
+    }
     else if(!active)self.sleepActivity=nil;
     [self updateVMActivity];
 }
@@ -719,10 +1345,22 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if((self=[super initWithWindow:window])) {
         _machineLock=-1;
         _vmActivityLock=[NSLock new];
+        _activeFileDrops=[NSMutableDictionary new];
+        _bannerQueue=[NSMutableArray new];
+        _perfLastCPUPct=-1.0;
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshUSBToolbar:) name:@"VIMHostUSBChanged" object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(machineSettingsChanged:) name:VIMMachineSettingsChanged object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(applyModernHTTPSNotification:) name:VIMSessionApplyModernHTTPSNotification object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(applicationDidBecomeActive:) name:NSApplicationDidBecomeActiveNotification object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(applicationDidResignActive:) name:NSApplicationDidResignActiveNotification object:nil];
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(hostWorkspaceDidWake:) name:NSWorkspaceDidWakeNotification object:nil];
         VIMStartHostUSBNotifications();
     }
     return self;
+}
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
 }
 + (void)syncPerformanceMonitorForSession:(VIMSession *)session {
     if(!session||!session.machine)return;
@@ -825,10 +1463,18 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
 }
 - (void)installWindowControls:(BOOL)running {
+    VIMSessionBannerAccessoryController *activeBanner=running?self.windowsBannerController:nil;
+    if(!running)[self dismissAllWindowsBanners];
     while(self.window.titlebarAccessoryViewControllers.count)[self.window removeTitlebarAccessoryViewControllerAtIndex:0];
     NSToolbar *toolbar=[[NSToolbar alloc] initWithIdentifier:running?@"GuestRunning":@"GuestStopped"];
     toolbar.delegate=self;toolbar.displayMode=NSToolbarDisplayModeIconOnly;toolbar.allowsUserCustomization=NO;
     self.window.toolbar=toolbar;VIMApplyToolbarAppearance(self.window);
+    if(activeBanner&&self.windowsBannerController==activeBanner) {
+        [self.window addTitlebarAccessoryViewController:activeBanner];
+    }
+    if((self.window.styleMask&NSWindowStyleMaskFullScreen)&&[NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]) {
+        self.restoreToolbarAfterFullScreen=YES;self.window.toolbar.visible=NO;
+    }
 }
 - (BOOL)deviceToolbarExpanded {
     NSString *key=[@"VIMExpandedToolbar-" stringByAppendingString:SessionKey(self.machine)];
@@ -863,20 +1509,28 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(!item)return;
     BOOL paused=self.isPaused;
     NSString *title=paused?VIMLocalized(@"session.resume", @"Resume"):VIMLocalized(@"session.pause", @"Pause");
-    NSString *tip=paused?VIMLocalized(@"session.resume-this-mac", @"Resume this Mac"):VIMLocalized(@"session.pause-this-mac", @"Pause this Mac");
-    NSImage *image=[NSImage imageWithSystemSymbolName:paused?@"play.fill":@"pause.fill" accessibilityDescription:title];
-    BOOL enabled=self.task.running&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
-    item.label=title;
-    item.paletteLabel=title;
-    item.toolTip=tip;
-    item.image=image;
-    item.enabled=enabled;
+    NSString *tip=paused
+        ?(self.machine.windowsGuest?VIMLocalized(@"session.resume-this-vm", @"Resume this virtual machine"):VIMLocalized(@"session.resume-this-mac", @"Resume this virtual machine"))
+        :(self.machine.windowsGuest?VIMLocalized(@"session.pause-this-vm", @"Pause this virtual machine"):VIMLocalized(@"session.pause-this-mac", @"Pause this virtual machine"));
+    BOOL enabled=self.task.running&&!self.preparing&&!self.startupCoordinationPending&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+    BOOL appearanceChanged=!item.image||![item.label isEqualToString:title]||![item.toolTip isEqualToString:tip];
+    if(appearanceChanged) {
+        NSImage *image=[NSImage imageWithSystemSymbolName:paused?@"play.fill":@"pause.fill" accessibilityDescription:title];
+        item.label=title;
+        item.paletteLabel=title;
+        item.toolTip=tip;
+        item.image=image;
+        if([item.view isKindOfClass:NSButton.class]) {
+            NSButton *button=(NSButton *)item.view;
+            button.image=VIMToolbarSymbolImage(image);
+            button.toolTip=tip;
+            button.accessibilityLabel=title;
+        }
+    }
+    if(item.enabled!=enabled)item.enabled=enabled;
     if([item.view isKindOfClass:NSButton.class]) {
         NSButton *button=(NSButton *)item.view;
-        button.image=VIMToolbarSymbolImage(image);
-        button.toolTip=tip;
-        button.accessibilityLabel=title;
-        button.enabled=enabled;
+        if(button.enabled!=enabled)button.enabled=enabled;
     }
 }
 - (void)updatePauseToolbarItem {
@@ -891,7 +1545,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (BOOL)validateToolbarItem:(NSToolbarItem *)item {
     if([item.itemIdentifier isEqual:@"GuestPause"]||item.action==@selector(togglePause:)) {
         [self configurePauseToolbarItem:item];
-        return self.task.running&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+        return self.task.running&&!self.preparing&&!self.startupCoordinationPending&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+    }
+    if([item.itemIdentifier isEqual:@"GuestMouse"]||item.action==@selector(toggleRelativeMouse:)) {
+        return !self.expressInputLocked&&self.task.running&&!self.isPaused&&!self.startupCoordinationPending&&!self.pauseTransitionPending&&!self.preparing&&[self supportsRelativeMouse];
     }
     return YES;
 }
@@ -903,10 +1560,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSMutableArray *items=[NSMutableArray new];
         // SDL device selection is currently next-start only. Keep it in Sound
         // settings, not among controls that imply a live device change.
-        NSArray *children=self.machine.windowsGuest?
-            @[@"GuestCPU",@"GuestPerformance",@"GuestMouse",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"]:
-            @[@"GuestApps",@"GuestCPU",@"GuestPerformance",@"GuestMouse",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"];
-        for(NSString *child in children) {
+        NSArray *deviceItems=self.machine.windowsGuest?
+            @[@"GuestCPU",@"GuestPerformance",@"GuestMouse",@"GuestStats",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"]:
+            @[@"GuestApps",@"GuestCPU",@"GuestPerformance",@"GuestMouse",@"GuestStats",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"];
+        for(NSString *child in deviceItems) {
+            if([child isEqual:@"GuestStats"]&&!VIMPerformanceHUDEnabled())continue;
             if([child isEqual:@"GuestMouse"]&&![self supportsRelativeMouse])continue;
             [items addObject:[self toolbar:toolbar itemForItemIdentifier:child willBeInsertedIntoToolbar:NO]];
         }
@@ -962,7 +1620,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [NSImage imageWithSystemSymbolName:@"waveform.path.ecg" accessibilityDescription:label];
         item.target=self;item.action=@selector(showPerformanceMonitor:);return item;
     }
-    NSDictionary *devices=@{@"GuestApps":@[VIMLocalized(@"menu.download-apps", @"Download Apps…"),@"appstore",@"downloadApps:"],@"GuestCPU":@[VIMLocalizedLabel(@"CPU & Memory"),@"cpu",@"showCPUSettings:"],@"GuestSharing":@[VIMLocalized(@"session.shared-folders", @"Shared Folders"),@"folder",@"showSharingSettings:"]};
+    NSDictionary *devices=@{@"GuestApps":@[VIMLocalized(@"menu.download-apps", @"Download Apps…"),@"appstore",@"downloadApps:"],@"GuestStats":@[VIMLocalized(@"menu.performance-hud", @"Performance HUD"),@"speedometer",@"togglePerformanceHUD:"],@"GuestCPU":@[VIMLocalizedLabel(@"CPU & Memory"),@"cpu",@"showCPUSettings:"],@"GuestSharing":@[VIMLocalized(@"session.shared-folders", @"Shared Folders"),@"folder",@"showSharingSettings:"]};
     NSArray *device=devices[identifier];if(device){NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];item.label=device[0];item.toolTip=device[0];item.image=[identifier isEqual:@"GuestApps"]?VIMAppsSymbolImage():[NSImage imageWithSystemSymbolName:device[1] accessibilityDescription:device[0]];item.target=self;item.action=NSSelectorFromString(device[2]);return item;}
     if([identifier isEqual:@"GuestOptical"]) {
         NSMenuToolbarItem *item=[[NSMenuToolbarItem alloc] initWithItemIdentifier:identifier];item.label=@"CD/DVD";item.toolTip=@"CD/DVD";item.image=[NSImage imageWithSystemSymbolName:@"opticaldisc" accessibilityDescription:nil];
@@ -1005,8 +1663,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 - (void)showStoppedScreen {
     [self ensureWindow];[self installWindowControls:NO];self.window.subtitle=@"";
-    self.displayMode=VIMDisplayMode(self.machine.editableConfiguration);self.retinaEnabled=![self.displayMode isEqual:@"scaled"];
-    VIMStoppedMacView *content=[[VIMStoppedMacView alloc] initWithGuest:self.machine.guest name:self.machine.name target:self action:@selector(startAgain:)];
+    NSDictionary *editable=self.machine.editableConfiguration;
+    if(self.machine.windowsGuest) {
+        self.retinaEnabled=VIMWindowsRetinaEnabled(editable);
+        self.displayMode=VIMWindowsDisplayMode(editable);
+    } else {
+        self.displayMode=VIMDisplayMode(editable);self.retinaEnabled=![self.displayMode isEqual:@"scaled"];
+    }
+    VIMStoppedMacView *content=[[VIMStoppedMacView alloc] initWithMachine:self.machine target:self action:@selector(startAgain:)];
     self.window.contentView=content;
     self.window.minSize=NSMakeSize(440,320);self.window.maxSize=NSMakeSize(100000,100000);
     [self.window makeFirstResponder:content.playButton];
@@ -1050,52 +1714,116 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     return [self.class machineSupportsFirmwareBootMenu:self.machine];
 }
 + (BOOL)openMachine:(VIMMachine *)machine error:(NSError **)error {
-    return [self openMachine:machine bootToFirmware:NO extraEnvironment:nil error:error];
+    return [self openMachine:machine bootToFirmware:NO error:error];
 }
 + (BOOL)openMachine:(VIMMachine *)machine bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error {
-    return [self openMachine:machine bootToFirmware:bootToFirmware extraEnvironment:nil error:error];
+    return [self openMachine:machine bootToFirmware:bootToFirmware preservedUSBDevices:nil error:error];
+}
++ (BOOL)openMachine:(VIMMachine *)machine bootToFirmware:(BOOL)bootToFirmware preservedUSBDevices:(NSArray<NSDictionary *> *)preservedUSBDevices error:(NSError **)error {
+    return [self requestMachine:machine operation:VIMBootStart bootToFirmware:bootToFirmware preservedUSBDevices:preservedUSBDevices error:error];
 }
 + (BOOL)openMachine:(VIMMachine *)machine
      bootToFirmware:(BOOL)bootToFirmware
    extraEnvironment:(nullable NSDictionary<NSString *, NSString *> *)extraEnvironment
               error:(NSError **)error {
     if(extraEnvironment.count&&!VIMGuestRequiresPVGHostSupport(machine.guest)) {
-        if([VIMDiskMaintenance isMaintainingPackage:machine.URL]) {
-            if(error)*error=VIMSessionError(VIMLocalized(@"diskmaintenance.wait-for-this-mac-s-disk-maintenance-to-finish-before-starting-it", @"Wait for this Mac’s disk maintenance to finish before starting it."));
-            return NO;
-        }
-        return [self openMachineAfterHostCheck:machine bootToFirmware:bootToFirmware extraEnvironment:extraEnvironment error:error];
+        if(!VIMSessionCanStartPackage(machine.URL,error))return NO;
+        return [self openMachineAfterHostCheck:machine bootToFirmware:bootToFirmware extraEnvironment:extraEnvironment forceDXMT:NO preservedUSBDevices:nil error:error];
     }
-    return [self requestMachine:machine operation:(bootToFirmware?VIMBootStartToFirmware:VIMBootStart) error:error];
+    return [self openMachine:machine bootToFirmware:bootToFirmware error:error];
+}
++ (void)startMachineToBootMenu:(VIMMachine *)machine {
+    NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
+    if(!machine)return;
+    NSError *error=nil;
+    if(![self openMachine:machine bootToFirmware:YES error:&error]&&error)
+        VIMPresentError(error,sessions[SessionKey(machine)].window?:NSApp.mainWindow);
 }
 + (BOOL)prepareMachine:(VIMMachine *)machine error:(NSError **)error {
-    return [self requestMachine:machine operation:VIMBootPrepare error:error];
+    return [self requestMachine:machine operation:VIMBootPrepare bootToFirmware:NO error:error];
 }
 + (BOOL)installMachine:(VIMMachine *)machine error:(NSError **)error {
-    return [self requestMachine:machine operation:VIMBootInstall error:error];
+    return [self requestMachine:machine operation:VIMBootInstall bootToFirmware:NO error:error];
 }
 + (BOOL)repairMachine:(VIMMachine *)machine error:(NSError **)error {
-    return [self requestMachine:machine operation:VIMBootRepair error:error];
+    return [self requestMachine:machine operation:VIMBootRepair bootToFirmware:NO error:error];
 }
 + (BOOL)performBootOperation:(VIMBootOperation)operation machine:(VIMMachine *)machine error:(NSError **)error {
-    if([VIMDiskMaintenance isMaintainingPackage:machine.URL]) {
-        if(error)*error=VIMSessionError(VIMLocalized(@"diskmaintenance.wait-for-this-mac-s-disk-maintenance-to-finish-before-starting-it", @"Wait for this Mac’s disk maintenance to finish before starting it."));return NO;
-    }
+    return [self performBootOperation:operation machine:machine forceDXMT:NO bootToFirmware:NO error:error];
+}
++ (BOOL)performBootOperation:(VIMBootOperation)operation machine:(VIMMachine *)machine forceDXMT:(BOOL)forceDXMT bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error {
+    return [self performBootOperation:operation machine:machine forceDXMT:forceDXMT bootToFirmware:bootToFirmware preservedUSBDevices:nil error:error];
+}
++ (BOOL)performBootOperation:(VIMBootOperation)operation machine:(VIMMachine *)machine forceDXMT:(BOOL)forceDXMT bootToFirmware:(BOOL)bootToFirmware preservedUSBDevices:(NSArray<NSDictionary *> *)preservedUSBDevices error:(NSError **)error {
+    if(!VIMSessionCanStartPackage(machine.URL,error))return NO;
     switch(operation) {
-        case VIMBootStart:return [self openMachineAfterHostCheck:machine bootToFirmware:NO error:error];
-        case VIMBootStartToFirmware:return [self openMachineAfterHostCheck:machine bootToFirmware:YES error:error];
+        case VIMBootStart:return [self openMachineAfterHostCheck:machine bootToFirmware:bootToFirmware extraEnvironment:nil forceDXMT:forceDXMT preservedUSBDevices:preservedUSBDevices error:error];
         case VIMBootPrepare:return [self prepareMachineAfterHostCheck:machine error:error];
         case VIMBootInstall:return [self installMachineAfterHostCheck:machine error:error];
         case VIMBootRepair:return [self repairMachineAfterHostCheck:machine error:error];
     }
     return NO;
 }
-+ (BOOL)requestMachine:(VIMMachine *)machine operation:(VIMBootOperation)operation error:(NSError **)error {
++ (BOOL)requestMachine:(VIMMachine *)machine operation:(VIMBootOperation)operation bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error {
+    return [self requestMachine:machine operation:operation bootToFirmware:bootToFirmware preservedUSBDevices:nil error:error];
+}
++ (BOOL)requestMachine:(VIMMachine *)machine operation:(VIMBootOperation)operation bootToFirmware:(BOOL)bootToFirmware preservedUSBDevices:(NSArray<NSDictionary *> *)preservedUSBDevices error:(NSError **)error {
     NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
-    // These guests use the native host PassthroughOpenGL executor, not the
-    // Intel PVG helper. Their TCG CPU does not require Rosetta to be installed.
+    if(machine.windowsGuest) {
+        VIMSession *existing=sessions[SessionKey(machine)];
+        if(!existing.task.running&&!existing.networkStarting) {
+            NSDictionary *environment=NSProcessInfo.processInfo.environment;
+            NSString *gpuPref=VIMResolveWindowsGPU(machine.configuration,environment,error);
+            if(!gpuPref)return NO;
+            if([gpuPref isEqual:@"virtio-gpu"]) {
+                BOOL explicitOverride=NO;
+                NSError *backendError=nil;
+                NSString *requestedBackend=VIMResolveRequestedNeptuneBackend(machine.configuration,environment,&explicitOverride,&backendError);
+                if(!requestedBackend) {
+                    NSString *msg=backendError.localizedDescription?:@"Invalid Neptune backend.";
+                    fprintf(stderr,"[ChimeraVM] %s\n",msg.UTF8String);
+                    if(error)*error=backendError?:VIMSessionError(msg);
+                    return NO;
+                }
+                if([requestedBackend isEqual:@"d3dmetal"]) {
+                    NSString *frameworkPath=[VIMD3DMetalManager resolvedFrameworkPathForEnvironment:NSProcessInfo.processInfo.environment];
+                    VIMD3DMetalValidationResult *validation=[VIMD3DMetalManager validateFrameworkAtPath:frameworkPath];
+                    NSString *bridgeLib=[VIMD3DMetalManager bundledD3DMetalNativeLibraryPath];
+                    NSString *selfTestFailure=[VIMD3DMetalManager lastSelfTestFailureForFrameworkAtPath:frameworkPath];
+                    if(!validation.valid||!bridgeLib.length||selfTestFailure.length) {
+                        NSString *reason=!validation.valid
+                            ?(validation.failureReason?:VIMLocalized(@"d3dmetal.error.invalid-framework", @"The selected D3DMetal.framework is not compatible."))
+                            :selfTestFailure?:VIMLocalized(@"d3dmetal.selftest.missing-bridge", @"Built-in libd3dmetal-native.dylib bridge library was not found in this app build.");
+                        if(VIMNeptuneLaunchIsAutomated(explicitOverride)) {
+                            fprintf(stderr,"[ChimeraVM] D3DMetal launch failed: %s\n",reason.UTF8String);
+                            if(error)*error=VIMSessionError(reason);
+                            return NO;
+                        }
+                        NSWindow *window=existing.window?:NSApp.mainWindow;
+                        NSAlert *alert=[NSAlert new];
+                        alert.alertStyle=NSAlertStyleWarning;
+                        alert.messageText=VIMLocalized(@"d3dmetal.fallback.alert-title", @"Apple D3DMetal Is Not Ready");
+                        alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"d3dmetal.fallback.alert-detail", @"%@\n\nOpen D3DMetal Setup to configure it, or continue with built-in DXMT."),reason];
+                        [alert addButtonWithTitle:VIMLocalized(@"d3dmetal.fallback.open-setup", @"Open D3DMetal Setup…")];
+                        [alert addButtonWithTitle:VIMLocalized(@"d3dmetal.fallback.continue-dxmt", @"Continue with Built-in DXMT")];
+                        [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+                        VIMPresentAlert(alert,window,^(NSModalResponse response){
+                            if(response==NSAlertFirstButtonReturn) {
+                                [VIMD3DMetalSetupWindow showFromWindow:window];
+                            } else if(response==NSAlertSecondButtonReturn) {
+                                NSError *failure=nil;
+                                if(![self performBootOperation:operation machine:machine forceDXMT:YES bootToFirmware:bootToFirmware preservedUSBDevices:preservedUSBDevices error:&failure])
+                                    VIMPresentError(failure,window);
+                            }
+                        });
+                        return YES;
+                    }
+                }
+            }
+        }
+    }
     if(!VIMGuestRequiresPVGHostSupport(machine.guest))
-        return [self performBootOperation:operation machine:machine error:error];
+        return [self performBootOperation:operation machine:machine forceDXMT:NO bootToFirmware:bootToFirmware preservedUSBDevices:preservedUSBDevices error:error];
     NSString *notice=VIMHostUpdateNoticeForGuest(NSProcessInfo.processInfo.operatingSystemVersion,machine.guest);
     if(notice){VIMPresentHostUpdateRequiredAlert(notice,sessions[SessionKey(machine)].window?:NSApp.mainWindow);return YES;}
 #if defined(__arm64__)
@@ -1104,7 +1832,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // including installer VGA and automatic restarts, must pass a fresh probe.
     VIMSession *existing=sessions[key];
     if(existing.task.running||existing.networkStarting)
-        return [self performBootOperation:operation machine:machine error:error];
+        return [self performBootOperation:operation machine:machine forceDXMT:NO bootToFirmware:bootToFirmware preservedUSBDevices:preservedUSBDevices error:error];
     if(pendingRosettaStarts[key])return YES;
     if(!pendingRosettaStarts)pendingRosettaStarts=[NSMutableDictionary new];
     NSUUID *request=NSUUID.UUID;pendingRosettaStarts[key]=request;
@@ -1117,22 +1845,21 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         // No disk lock, network helper, QEMU process or install transaction is
         // touched until actual Intel execution succeeds. Never retry after an
         // alert: the user starts again after completing Apple's installation.
-        if(![self performBootOperation:operation machine:machine error:&failure])VIMPresentError(failure,window);
+        if(![self performBootOperation:operation machine:machine forceDXMT:NO bootToFirmware:bootToFirmware preservedUSBDevices:preservedUSBDevices error:&failure])VIMPresentError(failure,window);
     });
     return YES; // asynchronous start request accepted, not a running-VM claim
 #else
-    return [self performBootOperation:operation machine:machine error:error];
+    return [self performBootOperation:operation machine:machine forceDXMT:NO bootToFirmware:bootToFirmware preservedUSBDevices:preservedUSBDevices error:error];
 #endif
 }
 + (BOOL)openMachineAfterHostCheck:(VIMMachine *)machine error:(NSError **)error {
-    return [self openMachineAfterHostCheck:machine bootToFirmware:NO extraEnvironment:nil error:error];
-}
-+ (BOOL)openMachineAfterHostCheck:(VIMMachine *)machine bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error {
-    return [self openMachineAfterHostCheck:machine bootToFirmware:bootToFirmware extraEnvironment:nil error:error];
+    return [self openMachineAfterHostCheck:machine bootToFirmware:NO extraEnvironment:nil forceDXMT:NO preservedUSBDevices:nil error:error];
 }
 + (BOOL)openMachineAfterHostCheck:(VIMMachine *)machine
                    bootToFirmware:(BOOL)bootToFirmware
                  extraEnvironment:(nullable NSDictionary<NSString *, NSString *> *)extraEnvironment
+                       forceDXMT:(BOOL)forceDXMT
+              preservedUSBDevices:(NSArray<NSDictionary *> *)preservedUSBDevices
                             error:(NSError **)error {
     NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
     if(!sessions)sessions=[NSMutableDictionary dictionary];
@@ -1160,10 +1887,20 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     VIMSession *session=[[self alloc] initWithWindow:existing.window];session.machine=machine;
     session.bootToFirmwareOnStart=bootToFirmware&&[self machineSupportsFirmwareBootMenu:machine];
     session.debugLaunchEnvironment=extraEnvironment.count?[extraEnvironment copy]:nil;
+    session.forceDXMTFallback=forceDXMT;
+    session.preservedUSBDevices=[preservedUSBDevices copy];
     if(![VIMNetworkMode(machine.configuration) isEqual:@"shared"]) {
         session.networkClient=[VIMNetworkClient new];session.networkStarting=YES;
         if(existing){existing.window=nil;existing.performanceMonitor=nil;}
-        sessions[key]=session;[session showStoppedScreen];
+        sessions[key]=session;
+        VIMExpressInstallState *pendingExpress=machine.windowsGuest
+            ?[VIMExpressInstallState loadForMachineURL:machine.URL configuration:machine.configuration]:nil;
+        if(pendingExpress&&pendingExpress.shouldShowOverlay) {
+            session.expressState=pendingExpress;
+            [session showExpressStartingScreen];
+        } else {
+            [session showStoppedScreen];
+        }
         [self syncPerformanceMonitorForSession:session];
         NSString *bridge=machine.configuration[@"BridgeInterface"];
         if(!bridge.length)bridge=VIMNetworkDefaultBridge()?:@"";
@@ -1384,13 +2121,16 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 + (NSString *)statusForMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];
+    BOOL windowsExpress=machine.isWindowsExpressInstalling;
     if(session.task.running) {
         if([session.lastRunState isEqual:@"suspended"])return VIMLocalized(@"session.sleeping", @"Sleeping");
         if([session.lastRunState isEqual:@"paused"])return VIMLocalized(@"session.paused", @"Paused");
-        BOOL installing=!machine.windowsGuest&&(machine.preMetalGuest?![machine.configuration[@"InstallState"]?:@"installed" isEqual:@"installed"]:machine.requiresInstallerDisplay);
+        if(windowsExpress)return VIMLocalized(@"session.installing-windows", @"Installing Windows");
+        BOOL installing=machine.preMetalGuest?![machine.configuration[@"InstallState"]?:@"installed" isEqual:@"installed"]:machine.requiresInstallerDisplay;
         return installing?VIMLocalized(@"session.installing-macos", @"Installing macOS"):VIMLocalized(@"session.running", @"Running");
     }
-    BOOL installing=!machine.windowsGuest&&(machine.preMetalGuest?![machine.configuration[@"InstallState"]?:@"installed" isEqual:@"installed"]:machine.requiresInstallerDisplay);
+    if(windowsExpress)return VIMLocalized(@"session.installation-in-progress", @"Installation in progress");
+    BOOL installing=machine.preMetalGuest?![machine.configuration[@"InstallState"]?:@"installed" isEqual:@"installed"]:machine.requiresInstallerDisplay;
     return installing?VIMLocalized(@"session.installation-in-progress", @"Installation in progress"):VIMLocalized(@"session.shut-down", @"Shut down");
 }
 + (void)openGuestPreferences:(NSString *)pane machine:(VIMMachine *)machine completion:(void (^)(NSError *))completion {
@@ -1477,10 +2217,17 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (BOOL)launch:(NSError **)error {
     BOOL windowsGuest=self.machine.windowsGuest;
     NSString *installer=self.machine.configuration[@"InstallerMedia"];
-    if(!windowsGuest&&installer.length) {
-        NSURL *URL=[self.machine.configuration[@"InstallerMediaShared"] boolValue]?
-            [NSURL fileURLWithPath:installer]:[self.machine.URL URLByAppendingPathComponent:installer];
-        if(![VIMInstallerAssembly validatePreparedMedia:URL guest:self.machine.guest error:error])return NO;
+    NSURL *installerURL=nil;
+    if(installer.length) {
+        NSURL *sharedInstaller=self.machine.sharedInstallerURL;
+        installerURL=sharedInstaller?:[self.machine.URL URLByAppendingPathComponent:installer];
+        struct stat media;
+        if(sharedInstaller&&lstat(installerURL.fileSystemRepresentation,&media)&&errno==ENOENT) {
+            if(error)*error=VIMSessionError([NSString stringWithFormat:
+                VIMLocalized(@"session.shared-installer-not-found-at-path", @"The installer for this virtual machine couldn’t be found at:\n\n%@"),installer]);
+            return NO;
+        }
+        if(!windowsGuest&&![VIMInstallerAssembly validatePreparedMedia:installerURL guest:self.machine.guest error:error])return NO;
     }
     // Development root is an explicit debug preference, never an implicit
     // dependency on a developer's checkout in the shipping app.
@@ -1588,22 +2335,47 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(error)*error=VIMSessionError(VIMLocalized(@"session.could-not-create-the-vm-session-directory", @"Could not create the VM session directory."));return NO;
     }
     self.runtimeDirectory=@(directory);
+    self.expressState=windowsGuest?[VIMExpressInstallState loadForMachineURL:self.machine.URL configuration:self.machine.configuration]:nil;
+    self.expressReadyTransitionStarted=NO;
+    self.expressEarlyMediaPurgeInFlight=NO;
+    self.expressPendingRebootScrim=NO;
+    self.expressArchDetectedThisBoot=NO;
+    self.expressArchProbeInFlight=NO;
+    self.expressBlockStatsInFlight=NO;
+    self.expressVisualHashValid=NO;
+    self.expressHasBlockBaseline=NO;
+    self.expressVisualFreezePaused=NO;
+    self.expressAeroPhaseStartedUptime=0;
     [self ensureWindow];self.window.title=self.machine.name;self.window.contentView=[NSView new];
     NSView *content=self.window.contentView;
+    content.wantsLayer=YES;
+    content.layerContentsRedrawPolicy=NSViewLayerContentsRedrawNever;
     self.displayView=[[VIMMetalView alloc] initWithFrame:NSZeroRect];self.displayView.translatesAutoresizingMaskIntoConstraints=NO;
     NSString *keyboardLayout=VIMHostKeyboardLayout();
     self.displayView.appleISOKeyboard=[keyboardLayout isEqual:@"iso"];
+    self.displayView.windowsKeyboardMapping=windowsGuest?VIMWindowsKeyboardMappingFromConfig(self.machine.editableConfiguration):VIMWindowsKeyboardMappingDefault;
     self.displayView.guestHasNaturalScrolling=!self.machine.windowsGuest&&![@[@"tiger",@"leopard",@"snowleopard"] containsObject:self.machine.guest];
-    self.displayView.supportsRelativeMouseMode=[self supportsRelativeMouse];
+    self.displayView.relativeMouseSupported=[self supportsRelativeMouse];
+    self.displayView.relativeMouseRawInput=self.machine.relativeMouseRawInputEnabled;
+    self.inputGeneration++;
+    self.inputWaitingForPointer=nil;
+    [self.inputCoalescer reset];self.inputCoalescer=nil;
+    self.lastRunState=nil;self.pauseTransitionPending=NO;self.statusPending=NO;self.runStateQueryFailed=NO;
     self.pointerDeviceSynced=NO;
+    if(VIMDragAndDropEnabled()) {
+        __weak VIMSession *dropWeakSelf=self;
+        self.displayView.fileDropHandler=^(NSArray<NSURL *> *urls,CGPoint normalizedPoint){
+            [dropWeakSelf handleDroppedHostFiles:urls atNormalizedPoint:normalizedPoint];
+        };
+        [self.displayView registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    }
     // Apply this to the new view, not the view from the previous launch.
     // VGA draws its cursor into the frame and cannot receive PVG power messages.
     self.displayView.softwareCursor=installerDisplay&&!openGLDirectDisplay;
-    self.displayView.scalingFilter=VIMScalingFilterFromString(self.displayScalingFilter);
-    self.displayView.fsrSharpness=(float)self.displayFSRSharpness/100.0f;
+    self.displayView.scalingFilter=VIMScalingFilterFromString(self.effectiveDisplayScalingFilter);
+    self.displayView.metalFXSharpness=(float)VIMDisplayMetalFXSharpness(self.machine.editableConfiguration)/100.0f;
+    self.displayView.fsrSharpness=(float)VIMDisplayFSRSharpness(self.machine.editableConfiguration)/100.0f;
     self.displayView.adaptiveRefresh=self.displayAdaptiveRefresh;
-    if(self.machine.editableConfiguration[@"RelativeMouseRawInput"])
-        self.displayView.relativeMouseRawInput=[self.machine.editableConfiguration[@"RelativeMouseRawInput"] boolValue];
     self.status=[NSTextField labelWithString:VIMLocalized(@"session.starting", @"Starting…")];self.status.textColor=NSColor.secondaryLabelColor;
     self.guestStatus=[NSTextField labelWithString:VIMLocalized(@"session.waiting-for-macos", @"Waiting for macOS…")];
     self.guestStatus.textColor=NSColor.secondaryLabelColor;
@@ -1616,6 +2388,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self.displayView.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
         [self.displayView.topAnchor constraintEqualToAnchor:content.topAnchor],
         [self.displayView.bottomAnchor constraintEqualToAnchor:content.bottomAnchor]]];
+    self.displayView.inputLocked=self.expressInputLocked;
+    if(self.expressState&&self.expressState.shouldShowOverlay) {
+        [self attachExpressOverlayWithInitialScrim:YES];
+    }
     self.previewSetupNotice=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMDebugShowSetupNotice"];
     self.closedSetupNoticeHeading=nil;
     if(self.previewSetupNotice)[self showSetupNoticeAutomatic:YES automaticLogin:YES restarting:NO];
@@ -1685,7 +2461,25 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(hostHz>=24&&hostHz<=240) {
             [session.vmwareTools setHostRefreshHz:hostHz];
         }
+        if(session.expressState.isActive)[session handleExpressWindowVisibilityChanged:visible];
         [session updateVMActivity];
+    };
+    self.displayView.framePresentedObserver=^(NSUInteger completedFrames) {
+        VIMSession *session=weakSelf;
+        if(!session||completedFrames==0)return;
+        if(session.expressPendingRebootScrim)return;
+        BOOL clearedReboot=NO;
+        if(session.expressState.inRebootTransition) {
+            [session.expressState noteFirstPostRebootFrameDisplayed];
+            [session.expressState saveWithError:nil];
+            clearedReboot=YES;
+        }
+        if(session.expressOverlayView&&session.expressOverlayView.scrimVisible&&!session.displayView.displaySleeping) {
+            session.expressOverlayView.scrimVisible=NO;
+        }
+        if(clearedReboot) {
+            [session refreshExpressOverlayUI];
+        }
     };
     self.displayView.mouseFocusChanged=^(BOOL entered) {
         VIMSession *session=weakSelf;if(!session||!session.task.running)return;
@@ -1752,7 +2546,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [self cleanUp];return NO;
         }
     }
-    self.displayMode=(installerDisplay&&!openGLDirectDisplay)?@"scaled":VIMDisplayMode(self.machine.configuration);self.retinaEnabled=![self.displayMode isEqual:@"scaled"];
+    if(windowsGuest) {
+        self.retinaEnabled=self.windowsRetinaEnabled;
+        self.displayMode=self.retinaEnabled?@"space":@"scaled";
+        self.persistedAutoFitLogicalSize=[self storedAutoFitLogicalSize];
+        self.preservingPersistedAutoFitTarget=NO;
+    } else {
+        self.displayMode=(installerDisplay&&!openGLDirectDisplay)?@"scaled":VIMDisplayMode(self.machine.configuration);self.retinaEnabled=![self.displayMode isEqual:@"scaled"];
+    }
     [content layoutSubtreeIfNeeded];
     CGFloat initialScale=windowsGuest?
         self.windowsEffectiveBackingScale:
@@ -1791,8 +2592,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         VIMSession *session=eventSession;if(!session)return;
         NSString *kind=event[@"event"];
         if([kind isEqual:@"DEVICE_DELETED"])[session.usbClient deviceWasDeleted:event[@"data"][@"device"] control:session.control];
-        if([kind isEqual:@"DEVICE_DELETED"])for(NSUInteger slot=1;slot<VIMImageSlotCount;slot++)
-            if([event[@"data"][@"device"] isEqual:[NSString stringWithFormat:@"image-usb-%lu",(unsigned long)slot]])[session.imageDevices removeObject:@(slot)];
+        if([kind isEqual:@"DEVICE_DELETED"]) {
+            if([event[@"data"][@"device"] isEqual:@"image-usb"])[session.imageDevices removeObject:@0];
+            for(NSUInteger slot=1;slot<VIMImageSlotCount;slot++)
+                if([event[@"data"][@"device"] isEqual:[NSString stringWithFormat:@"image-usb-%lu",(unsigned long)slot]])[session.imageDevices removeObject:@(slot)];
+        }
         if([kind isEqual:@"RESET"]) {
             session.guestIPAddresses=nil;
             session.displayToolDirectory=nil;
@@ -1800,11 +2604,22 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         } else if([kind isEqual:@"SUSPEND"]||[kind isEqual:@"SHUTDOWN"]) {
             if([kind isEqual:@"SHUTDOWN"]&&[@[@"guest-reset",@"host-qmp-system-reset"] containsObject:event[@"data"][@"reason"]?:@""]&&
                !session.shutdownRequested&&!session.closeAfterShutdown&&
-               ![NSProcessInfo.processInfo.arguments containsObject:@"--trace-boot-exceptions"])session.relaunchForGuestReboot=YES;
+               ![NSProcessInfo.processInfo.arguments containsObject:@"--trace-boot-exceptions"]) {
+                session.relaunchForGuestReboot=YES;
+                if(session.expressState.isActive) {
+                    session.expressPendingRebootScrim=YES;
+                    if(session.expressOverlayView) {
+                        session.expressOverlayView.scrimText=VIMLocalized(@"express.overlay.scrim.restarting", @"Restarting Windows…");
+                        session.expressOverlayView.scrimVisible=YES;
+                    }
+                }
+            }
             session.displayView.displaySleeping=YES;session.statePanel.hidden=YES;
-            if([kind isEqual:@"SUSPEND"]){session.lastRunState=@"suspended";session.status.stringValue=VIMLocalized(@"session.sleeping", @"Sleeping");[session updatePauseToolbarItem];[session.performanceMonitor noteSessionStateChanged];[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];}
+            if([kind isEqual:@"SUSPEND"]){session.lastRunState=@"suspended";session.status.stringValue=VIMLocalized(@"session.sleeping", @"Sleeping");[session updateInstallationActivity];[session.performanceMonitor noteSessionStateChanged];[session updatePauseToolbarItem];[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];}
         } else if([kind isEqual:@"WAKEUP"]||[kind isEqual:@"RESUME"]) {
             [session applyRunState:@"running"];
+            if(session.machine.windowsGuest)[session scheduleWindowsGuestClockSync];
+            if(session.window.isKeyWindow)[session.displayView syncCapsLockIfNeededWithFlags:NSEvent.modifierFlags];
         } else if([kind isEqual:@"STOP"]) {
             [session applyRunState:@"paused"];
         } else if([kind isEqual:@"DEVICE_TRAY_MOVED"]&&[event[@"data"][@"tray-open"] isEqual:@YES]&&!session.mediaChangePending) {
@@ -1876,10 +2691,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSDictionary *config=self.machine.configuration;
     self.shutdownRequested=NO;self.closeAfterShutdown=NO;
     BOOL classicInstaller=self.machine.preMetalGuest&&[config[@"InstallerMedia"] length]>0&&[config[@"InstallState"] isEqual:@"installing"];
-    self.displayMode=(installerDisplay&&!openGLDirectDisplay)||classicInstaller?@"scaled":VIMDisplayMode(config);
-    if(openGLDirectDisplay&&self.supportsRetinaDisplay&&!config[@"DisplayMode"]&&!config[@"RetinaEnabled"]&&self.window.backingScaleFactor<=1)
-        self.displayMode=@"scaled";
-    self.retinaEnabled=![self.displayMode isEqual:@"scaled"];
+    if(!windowsGuest) {
+        self.displayMode=(installerDisplay&&!openGLDirectDisplay)||classicInstaller?@"scaled":VIMDisplayMode(config);
+        if(openGLDirectDisplay&&self.supportsRetinaDisplay&&!config[@"DisplayMode"]&&!config[@"RetinaEnabled"]&&self.window.backingScaleFactor<=1)
+            self.displayMode=@"scaled";
+        self.retinaEnabled=![self.displayMode isEqual:@"scaled"];
+    }
     self.observedDisplayMode=nil;
     self.networkLinkConnected=!config[@"NetworkConnected"]||[config[@"NetworkConnected"] boolValue];
     NSString *firmwareRoot=root.length?[root stringByAppendingPathComponent:@"Build/DevelopmentFirmware"]:
@@ -1931,7 +2748,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             firmwareCode);
         if([key isEqual:@"BootMedia"])return VIMOptionPath(efiOverride?:firmwareEFI);
         if([key isEqual:@"Disk"]&&[config[@"DiskExternal"] isEqual:@YES])return VIMOptionPath(config[key]);
-        if([key isEqual:@"InstallerMedia"]&&[config[@"InstallerMediaShared"] boolValue])return VIMOptionPath(config[key]);
+        if([key isEqual:@"InstallerMedia"])return VIMOptionPath(installerURL.path);
         return VIMOptionPath([self.machine.URL.path stringByAppendingPathComponent:config[key]]);
     };
     NSString *memory=[config[@"MemoryMiB"] stringValue];
@@ -2020,8 +2837,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     self.effectiveX87Mode=VIMX87Mode(cpuConfiguration);
     BOOL emulation=developmentTCG||VIMCPUUsesEmulation(cpuConfiguration,appleSilicon);
+    self.launchedCPUBackend=appleSilicon?(emulation?@"TCG":@"Hybrid"):@"HVF";
     NSUInteger configuredCPU=MAX((NSUInteger)1,[config[@"CPUCount"] unsignedIntegerValue]);
-    NSUInteger configuredMemory=MAX((NSUInteger)1024,[config[@"MemoryMiB"] unsignedIntegerValue]);
+    NSUInteger minimumMemory=VIMIsXPWindowsGuest(self.machine.guest)?512:1024;
+    NSUInteger configuredMemory=MAX(minimumMemory,[config[@"MemoryMiB"] unsignedIntegerValue]);
     NSUInteger effectiveCPU=(appleSilicon&&!emulation)?MIN(configuredCPU,VIMHybridMaximumVCPUs):configuredCPU;
     NSUInteger effectiveMemory=(appleSilicon&&!emulation)?MIN(configuredMemory,VIMHybridMaximumMemoryMiB):configuredMemory;
     if(effectiveCPU!=configuredCPU||effectiveMemory!=configuredMemory)
@@ -2058,9 +2877,25 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSString *resolvedVirtIORenderServer=nil;
     NSString *resolvedVenusVulkanLib=nil;
     BOOL virtioVenusActive=NO;
+    BOOL hasStartPausedFlag=NO;
+    self.expressSetupISOAttached=NO;
+    self.expressFloppyAttached=NO;
+    self.expressInstallCleanupInFlight=NO;
+    self.expressInstallCleanupDone=NO;
+    [self.expressInstallCleanupTimer invalidate];self.expressInstallCleanupTimer=nil;
+    [self.expressTickTimer invalidate];self.expressTickTimer=nil;
+    [self stopExpressOVMFCDKeyInjection];
+    [self.expressLogonCompleteGraceTimer invalidate];self.expressLogonCompleteGraceTimer=nil;
+    self.expressEarlyMediaPurgeInFlight=NO;
+    self.expressPendingRebootScrim=NO;
+    self.expressArchProbeInFlight=NO;
+    self.expressBlockStatsInFlight=NO;
+    self.launchedWindowsFirmware=nil;
     if(windowsGuest) {
         BOOL isWinXP=VIMIsXPWindowsGuest(self.machine.guest);
-        BOOL isWin2022=[self.machine.guest isEqual:@"win2022"];
+        BOOL hasProfile=config[@"GuestBuild"]||config[@"GuestVersion"]||config[@"MachineChipset"];
+        NSString *winFirmware=VIMWindowsFirmwareSource(self.machine.guest,config);
+        self.launchedWindowsFirmware=winFirmware;
         NSString *firmwareMode=VIMWindowsFirmwareMode(config,self.machine.guest);
         BOOL uefiWindows=![firmwareMode isEqual:@"bios"];
         NSString *diskFormat=[config[@"DiskFormat"] isEqual:@"raw"]?@"raw":@"qcow2";
@@ -2069,27 +2904,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         BOOL useIDE=[diskBus isEqual:@"ide"]||(isWinXP&&!diskBus.length);
         BOOL useNVMe=!useIDE&&uefiWindows&&[diskBus isEqual:@"nvme"];
         BOOL useVirtioBlk=!useIDE&&!useNVMe&&([diskBus isEqual:@"virtio"]||[diskBus isEqual:@"virtio-blk"]);
-        BOOL useAHCI=!useIDE&&!useNVMe&&!useVirtioBlk;
+        NSString *winChipset=hasProfile?VIMWindowsChipset(self.machine.guest,config):(uefiWindows?@"q35":@"pc");
+        NSString *winStorageBus=VIMWindowsStorageBus(self.machine.guest,config);
+        if(hasProfile) {
+            cpu=VIMWindowsCPUArgument(self.machine.guest,config,appleSilicon,emulation);
+            NSUInteger maximum=(appleSilicon&&!emulation)?VIMHybridMaximumMemoryMiB:1048576;
+            memory=[@(VIMWindowsEffectiveMemoryMiB(self.machine.guest,config,effectiveMemory,maximum)) stringValue];
+        }
         NSMutableDictionary<NSString *,NSString *> *effectiveEnv=[NSProcessInfo.processInfo.environment mutableCopy];
         if(self.debugLaunchEnvironment.count)[effectiveEnv addEntriesFromDictionary:self.debugLaunchEnvironment];
-        NSUInteger gpuFlag=[launchArguments indexOfObject:@"--windows-gpu"];
-        if(gpuFlag!=NSNotFound) {
-            NSString *val=gpuFlag+1<launchArguments.count?launchArguments[gpuFlag+1]:@"";
-            if(![@[@"vmware-svga",@"virtio-gpu",@"vga"] containsObject:val]) {
-                if(error)*error=VIMSessionError(@"--windows-gpu requires vmware-svga, virtio-gpu, or vga.");
-                [self cleanUp];return NO;
-            }
-            effectiveEnv[@"VIM_WINDOWS_GPU"]=val;
-        }
-        NSUInteger dxFlag=[launchArguments indexOfObject:@"--virtio-dx-backend"];
-        if(dxFlag!=NSNotFound) {
-            NSString *val=dxFlag+1<launchArguments.count?[(NSString *)launchArguments[dxFlag+1] lowercaseString]:@"";
-            if(![@[@"auto",@"dxmt",@"d3dmetal"] containsObject:val]) {
-                if(error)*error=VIMSessionError(@"--virtio-dx-backend requires auto, dxmt, or d3dmetal.");
-                [self cleanUp];return NO;
-            }
-            effectiveEnv[@"VIM_VIRTIO_DX_BACKEND"]=val;
-        }
         NSUInteger dseFlag=[launchArguments indexOfObject:@"--dse-compat"];
         if(dseFlag!=NSNotFound) {
             NSString *val=dseFlag+1<launchArguments.count?[(NSString *)launchArguments[dseFlag+1] lowercaseString]:@"";
@@ -2099,8 +2922,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
             effectiveEnv[@"LC_HVDBT_DSE_COMPAT"]=val;
         }
-        NSString *gpuPref=VIMEffectiveWindowsGPU(config,effectiveEnv);
-        NSString *virtioDXBackend=VIMEffectiveVirtIOGPUBackend(config,effectiveEnv);
+        NSString *gpuPref=VIMResolveWindowsGPU(config,effectiveEnv,error);
+        if(!gpuPref){[self cleanUp];return NO;}
+        NSString *virtioDXBackend=self.forceDXMTFallback?@"dxmt":VIMResolveRequestedNeptuneBackend(config,effectiveEnv,NULL,error);
+        if(!virtioDXBackend){[self cleanUp];return NO;}
         NSString *dseCompatMode=VIMEffectiveDriverSignatureCompat(config,effectiveEnv);
         BOOL useVirtioGPU=[gpuPref isEqual:@"virtio-gpu"];
         BOOL stdVGA=[gpuPref isEqual:@"vga"];
@@ -2122,7 +2947,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 envGPURT?:@"",
                 [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime"],
                 [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/GPU"],
-                @"/Users/admin/.gemini/antigravity/scratch/VirtualAeroGlass-usb-pr/Source/Build/GPU-arm64"];
+                [root stringByAppendingPathComponent:@"Build/GPU-arm64"]?:@""];
             for(NSString *cand in gpuCandidates) {
                 if(!cand.length)continue;
                 NSString *srv=[cand stringByAppendingPathComponent:@"libexec/virgl_render_server"];
@@ -2139,7 +2964,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                         resolvedVirtIOLibPath=[NSString stringWithFormat:@"%@:%@",libDir,angleLibAlt];
                     else
                         resolvedVirtIOLibPath=libDir;
-                    NSString *kk=[libDir stringByAppendingPathComponent:@"libvulkan_kosmickrisp.dylib"];
+                    NSString *kk=VIMResolveKosmicKrispLibraryInLibPaths(resolvedVirtIOLibPath);
                     if(![effectiveEnv[@"VIM_DISABLE_VENUS"] isEqual:@"1"]&&[gpuFM isReadableFileAtPath:kk]) {
                         resolvedVenusVulkanLib=kk;
                         virtioVenusActive=YES;
@@ -2164,10 +2989,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(self.dynamicResolutionEnabled)
             [self.displayConnection requestWidth:initialPixels.width height:initialPixels.height density:0];
 
+        NSString *machineArg=hasProfile?[VIMWindowsMachineArgument(self.machine.guest,config) stringByAppendingString:@",vmport=on"]:
+            (uefiWindows?@"q35,hpet=off,vmport=on":(isWinXP?@"pc,hpet=off,vmport=on,max-ram-below-4g=3G":@"pc,hpet=on,vmport=on"));
         baseArguments=[NSMutableArray arrayWithArray:@[
             @"-name",VIMOptionPath(self.machine.name),
             @"-L",bios,
-            @"-machine",(uefiWindows?@"q35,hpet=off,vmport=on":(isWinXP?@"pc,hpet=off,vmport=on,max-ram-below-4g=3G":@"pc,hpet=on,vmport=on")),
+            @"-machine",machineArg,
             @"-accel",(appleSilicon||emulation)?@"tcg,tb-size=2048,thread=multi":@"hvf",
             @"-cpu",cpu,
             @"-smp",[NSString stringWithFormat:@"%lu,sockets=1,cores=%lu,threads=1",(unsigned long)effectiveCPU,(unsigned long)effectiveCPU],
@@ -2176,17 +3003,19 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-nodefaults",
             @"-vga",stdVGA?@"std":@"none",
             @"-display",@"none"]];
-        [baseArguments addObjectsFromArray:[VIMSession windowsUSBArgumentsForGuest:self.machine.guest]];
-        if(![VIMSession windowsGuestUsesUSB2Only:self.machine.guest]) {
+        BOOL winUSB3=VIMWindowsUsesUSB3ForConfiguration(self.machine.guest,config);
+        if(isWinXP)[baseArguments addObjectsFromArray:@[@"-global",@"apic-common.vapic=off"]];
+        [baseArguments addObjectsFromArray:VIMWindowsUSBTopologyArgumentsForConfiguration(self.machine.guest,config)];
+        if(winUSB3) {
             NSString *ptpSock=[self.runtimeDirectory stringByAppendingPathComponent:@"ptp.sock"];
             [baseArguments addObjectsFromArray:@[
                 @"-chardev",[NSString stringWithFormat:@"socket,id=ptp0,path=%@,server=on,wait=off",VIMOptionPath(ptpSock)],
-                @"-device",@"usb-ptp,id=touchpad,bus=xhci.0,chardev=ptp0"]];
+                @"-device",@"usb-ptp,id=touchpad,bus=xhci.0,port=8,chardev=ptp0"]];
             self.precisionTouchpad=[[VIMPrecisionTouchpad alloc] initWithSocketPath:ptpSock targetView:self.displayView];
             __weak VIMSession *ptpSession=self;
             self.precisionTouchpad.eligibilityGuard=^BOOL{
                 VIMSession *s=ptpSession;
-                return s&&s.displayView&&!s.displayView.relativeMouseMode;
+                return s&&s.displayView&&!s.expressInputLocked&&!s.displayView.relativeMouseMode;
             };
             self.precisionTouchpad.statusChangedHandler=^(uint8_t inputMode, uint8_t funcSwitches, uint32_t deliveredReports) {
                 VIMSession *s=ptpSession;if(!s)return;
@@ -2212,8 +3041,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 [s.precisionTouchpad cancelActiveGesture];
             };
         }
+        NSUInteger winVRAMMiB=VIMWindowsEffectiveVRAMMiBForHostMemory(self.machine.guest,config,VIMWindowsHostPhysicalMemoryMiB(),effectiveEnv);
+        self.launchedWindowsVRAMMiB=winVRAMMiB;
+        [baseArguments addObjectsFromArray:VIMWindowsDisplayGlobalArgumentsForVRAM(winChipset,gpuPref,useVirtioGPU,winVRAMMiB)];
         if(useVirtioGPU) {
-            NSUInteger winVRAMMiB=VIMWindowsEffectiveVRAMMiBForHostMemory(self.machine.guest,config,VIMWindowsHostPhysicalMemoryMiB(),effectiveEnv);
             NSString *hostMemArg=VIMWindowsHostMemArgument(winVRAMMiB);
             [baseArguments addObjectsFromArray:@[
                 @"-device",[NSString stringWithFormat:@"virtio-vga-gl,id=video0,hostmem=%@,blob=true,neptune=true%@,xres=%lu,yres=%lu,refresh_rate=%u",
@@ -2241,7 +3072,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             NSArray *swtpmCandidates=@[
                 [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/libexec/swtpm"],
                 [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/bin/swtpm"],
-                @"/Users/admin/.gemini/antigravity/scratch/VirtualAeroGlass-usb-pr/Source/Build/GPU-arm64/libexec/swtpm",
+                [root stringByAppendingPathComponent:@"Build/GPU-arm64/libexec/swtpm"]?:@"",
                 @"/opt/homebrew/bin/swtpm",
                 @"/usr/local/bin/swtpm"];
             NSString *swtpmBin=nil;
@@ -2337,7 +3168,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             self.tpmDeviceAttached=YES;
             tpmLaunchLog=[NSString stringWithFormat:@"Virtual TPM 2.0: enabled (swtpm pid %d, tpm-crb)",swtpm.processIdentifier];
         }
-        BOOL passPowerStatus=VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue];
+        BOOL passPowerStatus=VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue]&&VIMHostHasInternalBattery();
         if(windowsGuest) {
             [baseArguments addObjectsFromArray:@[
                 @"-smbios",@"type=1,manufacturer=VMware,product=VMware Virtual Platform"]];
@@ -2426,7 +3257,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 @"-fw_cfg",@"name=etc/boot-menu-key,string=<",
                 @"-fw_cfg",@"name=etc/boot-menu-message,string=\nPress F2 for boot menu.\n"]];
         }
-        if(useIDE) {
+        if(hasProfile&&!useVirtioBlk) {
+            NSString *driveOpt=[diskFormat isEqual:@"raw"]?
+                [NSString stringWithFormat:@"id=system,if=none,format=raw,cache=writeback,file=%@",path(@"Disk")]:
+                [NSString stringWithFormat:@"id=system,if=none,format=qcow2,l2-cache-size=16M,refcount-cache-size=4M,discard=unmap,detect-zeroes=unmap,file=%@",path(@"Disk")];
+            [baseArguments addObjectsFromArray:@[@"-drive",driveOpt]];
+            [baseArguments addObjectsFromArray:VIMWindowsSystemDiskDeviceArgumentsWithBootIndex(winChipset,winStorageBus,@"system",VIMWindowsSystemDiskBootIndex(winFirmware))];
+        } else if(useIDE) {
             NSString *driveOpt=[diskFormat isEqual:@"raw"]?
                 [NSString stringWithFormat:@"id=system,if=none,format=raw,cache=writeback,file=%@",path(@"Disk")]:
                 [NSString stringWithFormat:@"id=system,if=none,format=qcow2,l2-cache-size=16M,refcount-cache-size=4M,discard=unmap,detect-zeroes=unmap,file=%@",path(@"Disk")];
@@ -2478,9 +3315,44 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-chardev",[NSString stringWithFormat:@"socket,id=debugqmp,path=%@,server=on,wait=off",VIMOptionPath(debugQMP)],
             @"-mon",@"chardev=debugqmp,mode=control",
             @"-serial",[NSString stringWithFormat:@"file:%@",[self.machine.URL.path stringByAppendingPathComponent:@"State/serial.log"]],
+            @"-chardev",[NSString stringWithFormat:@"socket,id=vagagent,path=%@,server=on,wait=off",
+                VIMOptionPath([self.runtimeDirectory stringByAppendingPathComponent:@"win-agent"])],
+            @"-device",@"isa-serial,chardev=vagagent,index=1",
             @"-monitor",@"none",
             @"-action",@"reboot=shutdown"]];
-        if(!config[@"AudioEnabled"]||[config[@"AudioEnabled"] boolValue]) {
+        self.ephemeralUpdatesSlot=NSNotFound;
+        self.virtioFsDeviceAttached=NO;
+        self.virtioFsSharesGeneration=0;
+        self.virtioFsFallbackActive=NO;
+        if(VIMSharedFoldersEnabled()&&VIMWindowsShouldAttachVirtioFS(self.machine.guest,config)) {
+            NSArray *initFolders=VIMActiveWindowsShares(config);
+            NSError *vfsJsonErr=nil;
+            if([self writeVirtioFSSharesJSONForFolders:initFolders error:&vfsJsonErr]) {
+                NSString *sharesPath=[self.runtimeDirectory stringByAppendingPathComponent:@"virtiofs-shares.json"];
+                [baseArguments addObjectsFromArray:@[
+                    @"-device",[NSString stringWithFormat:@"virtio-fs-pci,id=vag_virtiofs0,tag=vag_shares,num-request-queues=4,queue-size=1024,num-workers=16,shares-file=%@",VIMOptionPath(sharesPath)]]];
+                self.virtioFsDeviceAttached=YES;
+            } else {
+                [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Warning: could not write virtiofs-shares.json (%@); falling back to WebDAV.\n",vfsJsonErr.localizedDescription?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+            }
+        }
+        if(VIMWindowsAutoDisplayScalingEnabled(config)) {
+            uint32_t desiredDPI=VIMWindowsDesiredDPIForConfiguration(self.machine.guest,config,self.retinaEnabled,VIMEffectiveBackingScale(self.window));
+            [baseArguments addObjectsFromArray:@[@"-smbios",[NSString stringWithFormat:@"type=11,value=VAG_DPI=%u",desiredDPI]]];
+        }
+        [baseArguments addObjectsFromArray:@[@"-smbios",[NSString stringWithFormat:@"type=11,value=VAG_MOUSE_ACCEL=%d",self.machine.relativeMouseRawInputEnabled?0:1]]];
+        if(hasProfile||config[@"AudioDevice"]) {
+            NSString *winAudio=VIMWindowsAudioDevice(self.machine.guest,config);
+            if(!config[@"AudioEnabled"]||[config[@"AudioEnabled"] boolValue]) {
+                NSMutableString *audio=[NSMutableString stringWithString:@"sdl,id=audio0"];
+                [audio appendFormat:@",out.frequency=%lu",(unsigned long)VIMHostOutputSampleRate(VIMAudioSelection(config,NO))];
+                [audio appendFormat:@",in.frequency=%lu",(unsigned long)VIMHostInputSampleRate(audioInput)];
+                if([audioInput isEqual:@"disabled"])[audio appendString:@",in.voices=0"];
+                if([VIMAudioSelection(config,NO) isEqual:@"disabled"])[audio appendString:@",out.voices=0"];
+                [baseArguments addObjectsFromArray:@[@"-audiodev",audio]];
+                [baseArguments addObjectsFromArray:VIMWindowsAudioDeviceArgumentsForConfiguration(self.machine.guest,config,winAudio,[audioInput isEqual:@"disabled"])];
+            }
+        } else if(!config[@"AudioEnabled"]||[config[@"AudioEnabled"] boolValue]) {
             [baseArguments addObjectsFromArray:@[
                 @"-audiodev",@"coreaudio,id=audio0,out.buffer-length=46440,out.buffer-count=8"]];
             if(isWinXP) {
@@ -2493,7 +3365,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     [baseArguments addObjectsFromArray:@[@"-device",@"intel-hda,id=hda,msi=auto",@"-device",hdaAudio]];
             }
         }
-        if(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue])[baseArguments addObject:@"-S"];
+        if(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue])VIMEnsureStartPausedFlag(baseArguments,&hasStartPausedFlag);
         NSString *optical=config[@"OpticalMedia"];
         NSError *opticalFailure=nil;
         NSString *opticalFormat=optical.length?VIMOpticalImageFormat(optical,&opticalFailure):nil;
@@ -2506,7 +3378,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
         }
         self.autoMountedOpticalPath=nil;
-        if(useVirtioGPU&&!isWinXP&&!optical.length&&!unavailableImages[@0]&&self.launchedGuestDriverPath.length) {
+        if(!self.expressState.isActive&&useVirtioGPU&&!isWinXP&&!optical.length&&!unavailableImages[@0]&&self.launchedGuestDriverPath.length) {
             NSString *knownArch=VIMKnownWindowsArchitecture(self.machine.guest,config);
             if([knownArch isEqual:@"x86"]) {
                 gpuLaunchLog=[gpuLaunchLog stringByAppendingString:@"; driver-iso-skipped=x86-unsupported"];
@@ -2524,39 +3396,97 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 }
             }
         }
-        NSString *opticalDrive=optical.length?[NSString stringWithFormat:@"id=cdrom,if=none,media=cdrom,format=raw,readonly=on,file=%@",VIMOptionPath(optical)]:@"id=cdrom,if=none,media=cdrom,readonly=on";
-        [baseArguments addObjectsFromArray:@[@"-drive",opticalDrive,@"-device",uefiWindows?@"ide-cd,id=cdrom-device,bus=ide.1,drive=cdrom,bootindex=2":@"ide-cd,id=cdrom-device,bus=ide.1,unit=0,drive=cdrom,bootindex=1"]];
-        if(VIMShouldAttachWin11UnattendISO(self.machine.guest,config,optical,NSProcessInfo.processInfo.environment)) {
-            NSString *unattendISO=[self.runtimeDirectory stringByAppendingPathComponent:@"win11-unattend.iso"];
-            NSError *unattendError=nil;
-            if(VIMWriteWin11UnattendISO(unattendISO,&unattendError)) {
-                [baseArguments addObjectsFromArray:@[
-                    @"-drive",[NSString stringWithFormat:@"id=win11-unattend,if=none,media=cdrom,format=raw,readonly=on,file=%@",VIMOptionPath(unattendISO)],
-                    @"-device",@"ide-cd,id=win11-unattend-device,bus=ide.2,drive=win11-unattend"]];
-                win11UnattendLog=@"Win11 AutoUnattend: attached Autounattend.xml helper ISO on ide.2 (TPM/SecureBoot/RAM/CPU/Storage bypass + interactive local account OOBE)";
-            } else {
-                win11UnattendLog=[NSString stringWithFormat:@"Win11 AutoUnattend: failed to stage helper ISO (%@)",unattendError.localizedDescription?:@"unknown error"];
-            }
+        NSUInteger winCDROMBootIndex=hasProfile?VIMWindowsCDROMBootIndex(winFirmware):(uefiWindows?2:1);
+        BOOL diskImage=[opticalFormat isEqual:@"dmg"];
+        NSString *opticalDrive=optical.length&&!diskImage?[NSString stringWithFormat:@"id=cdrom,if=none,media=cdrom,format=%@,readonly=on,file.locking=off,file=%@",opticalFormat,VIMOptionPath(optical)]:@"id=cdrom,if=none,media=cdrom,readonly=on";
+        [baseArguments addObjectsFromArray:@[@"-drive",opticalDrive,@"-device",[NSString stringWithFormat:@"ide-cd,id=cdrom-device,bus=ide.1,unit=0,drive=cdrom,bootindex=%lu",(unsigned long)winCDROMBootIndex]]];
+        // Never attach an empty USB removable-image disk to Windows guests at boot:
+        // XP text-mode setup enumerates USB mass storage before IDE and assigns it
+        // C:\ (pushing Windows onto F:\WINDOWS and triggering c0000013 no-media
+        // dialogs). Attach Slot-0 removable-image at boot only for an actual .dmg,
+        // and hot-create it on demand via ensureImageDevice:format:completion:.
+        BOOL windowsSlot0ImageAttached=diskImage;
+        if(windowsSlot0ImageAttached) {
+            NSString *imageDrive=diskImage?[NSString stringWithFormat:@"id=removable-image,if=none,media=disk,format=dmg,readonly=on,file.locking=off,file=%@",VIMOptionPath(optical)]:@"id=removable-image,if=none,media=disk,readonly=on";
+            [baseArguments addObjectsFromArray:@[@"-drive",imageDrive,@"-device",[NSString stringWithFormat:@"usb-bot,id=image-usb,bus=%@,port=%lu",VIMImageUSBBusForConfiguration(self.machine.guest,config),(unsigned long)VIMImageUSBPortForConfiguration(self.machine.guest,config,0)],@"-device",@"scsi-hd,id=image-device,bus=image-usb.0,drive=removable-image,removable=on,logical_block_size=512,physical_block_size=512"]];
         }
-        if(VIMShouldAttachXPUnattendFloppy(self.machine.guest,config,optical,NSProcessInfo.processInfo.environment)) {
-            NSString *unattendFloppy=[self.runtimeDirectory stringByAppendingPathComponent:@"xp-unattend.img"];
-            NSError *unattendError=nil;
-            BOOL mergedISO=NO;
-            if(VIMWriteXPUnattendFloppy(unattendFloppy,optical,&mergedISO,&unattendError)) {
-                [baseArguments addObjectsFromArray:@[
-                    @"-drive",[NSString stringWithFormat:@"id=xp-unattend,if=none,format=raw,readonly=on,file=%@",VIMOptionPath(unattendFloppy)],
-                    @"-device",@"floppy,unit=0,drive=xp-unattend"]];
-                xpUnattendLog=mergedISO
-                    ? @"XP AutoUnattend: attached virtual FAT12 floppy A:\\WINNT.SIF (merged ISO WINNT.SIF + aligned NTFS LeaveAlone)"
-                    : @"XP AutoUnattend: attached virtual FAT12 floppy A:\\WINNT.SIF (DefaultHide + aligned NTFS LeaveAlone)";
-            } else {
-                xpUnattendLog=[NSString stringWithFormat:@"XP AutoUnattend: failed to stage helper floppy (%@)",unattendError.localizedDescription?:@"unknown error"];
+        NSString *expressISOPath=VIMWindowsResolveAuxMediaPath(self.machine.URL.path,config[@"ExpressSetupISO"]);
+        if(expressISOPath.length&&[NSFileManager.defaultManager isReadableFileAtPath:expressISOPath]) {
+            [baseArguments addObjectsFromArray:@[
+                @"-drive",[NSString stringWithFormat:@"id=express-setup,if=none,media=cdrom,format=raw,readonly=on,file.locking=off,file=%@",VIMOptionPath(expressISOPath)],
+                @"-device",VIMWindowsExpressISODeviceArgument(winChipset,@"express-setup")]];
+            self.expressSetupISOAttached=YES;
+        }
+        NSString *expressFloppyPath=VIMWindowsResolveAuxMediaPath(self.machine.URL.path,config[@"ExpressFloppy"]);
+        if(expressFloppyPath.length&&[NSFileManager.defaultManager isReadableFileAtPath:expressFloppyPath]) {
+            [baseArguments addObjectsFromArray:@[
+                @"-drive",[NSString stringWithFormat:@"id=express-floppy,if=none,format=raw,readonly=on,file.locking=off,file=%@",VIMOptionPath(expressFloppyPath)]]];
+            [baseArguments addObjectsFromArray:VIMWindowsExpressFloppyDeviceArguments(winChipset,@"express-floppy")];
+            self.expressFloppyAttached=YES;
+        }
+        if(!self.expressSetupISOAttached&&!self.expressFloppyAttached) {
+            if(VIMShouldAttachWin11UnattendISO(self.machine.guest,config,optical,NSProcessInfo.processInfo.environment)) {
+                NSString *unattendISO=[self.runtimeDirectory stringByAppendingPathComponent:@"win11-unattend.iso"];
+                NSError *unattendError=nil;
+                if(VIMWriteWin11UnattendISO(unattendISO,&unattendError)) {
+                    [baseArguments addObjectsFromArray:@[
+                        @"-drive",[NSString stringWithFormat:@"id=win11-unattend,if=none,media=cdrom,format=raw,readonly=on,file=%@",VIMOptionPath(unattendISO)],
+                        @"-device",@"ide-cd,id=win11-unattend-device,bus=ide.2,drive=win11-unattend"]];
+                    win11UnattendLog=@"Win11 AutoUnattend: attached Autounattend.xml helper ISO on ide.2 (TPM/SecureBoot/RAM/CPU/Storage bypass + interactive local account OOBE)";
+                } else {
+                    win11UnattendLog=[NSString stringWithFormat:@"Win11 AutoUnattend: failed to stage helper ISO (%@)",unattendError.localizedDescription?:@"unknown error"];
+                }
+            }
+            if(VIMShouldAttachXPUnattendFloppy(self.machine.guest,config,optical,NSProcessInfo.processInfo.environment)) {
+                NSString *unattendFloppy=[self.runtimeDirectory stringByAppendingPathComponent:@"xp-unattend.img"];
+                NSError *unattendError=nil;
+                BOOL mergedISO=NO;
+                if(VIMWriteXPUnattendFloppy(unattendFloppy,optical,&mergedISO,&unattendError)) {
+                    [baseArguments addObjectsFromArray:@[
+                        @"-drive",[NSString stringWithFormat:@"id=xp-unattend,if=none,format=raw,readonly=on,file=%@",VIMOptionPath(unattendFloppy)],
+                        @"-device",@"floppy,unit=0,drive=xp-unattend"]];
+                    xpUnattendLog=mergedISO
+                        ? @"XP AutoUnattend: attached virtual FAT12 floppy A:\\WINNT.SIF (merged ISO WINNT.SIF + aligned NTFS LeaveAlone)"
+                        : @"XP AutoUnattend: attached virtual FAT12 floppy A:\\WINNT.SIF (DefaultHide + aligned NTFS LeaveAlone)";
+                } else {
+                    xpUnattendLog=[NSString stringWithFormat:@"XP AutoUnattend: failed to stage helper floppy (%@)",unattendError.localizedDescription?:@"unknown error"];
+                }
             }
         }
         self.insertedMediaPath=optical?:@"";self.insertedMediaFormat=opticalFormat;
         {uint64_t dev=0,ino=0;VIMFileIdentity(optical,&dev,&ino);self.insertedMediaDev=dev;self.insertedMediaInode=ino;}
         self.additionalMedia=[NSMutableDictionary new];
         self.imageDevices=[NSMutableSet new];
+        if(windowsSlot0ImageAttached)[self.imageDevices addObject:@0];
+        for(NSUInteger slot=1;slot<VIMImageSlotCount;slot++) {
+            NSString *slotPath=VIMImageSlotPath(config,slot);NSError *failure=nil;
+            NSString *slotFormat=slotPath.length?VIMOpticalImageFormat(slotPath,&failure):nil;
+            if(failure) {
+                if([failure.domain isEqual:NSPOSIXErrorDomain]&&(failure.code==ENOENT||failure.code==ENOTDIR)) {
+                    unavailableImages[@(slot)]=slotPath;slotPath=@"";
+                } else {
+                    if(error)*error=VIMFriendlyDiscImageError(slotPath,failure);
+                    [self cleanUp];return NO;
+                }
+            }
+            if(slotPath.length) {
+                self.additionalMedia[@(slot)]=@{@"Path":slotPath,@"Format":slotFormat};
+                BOOL opticalSlot=![slotFormat isEqual:@"dmg"];
+                NSString *backend=[NSString stringWithFormat:@"image-backend-%lu",(unsigned long)slot];
+                NSString *drive=[NSString stringWithFormat:@"id=%@,if=none,media=%@,readonly=on,format=%@,file.locking=off,file=%@",
+                    backend,opticalSlot?@"cdrom":@"disk",slotFormat,VIMOptionPath(slotPath)];
+                [baseArguments addObjectsFromArray:@[@"-drive",drive]];
+                NSString *transport=[NSString stringWithFormat:@"image-usb-%lu",(unsigned long)slot];
+                NSString *device=opticalSlot?
+                    [NSString stringWithFormat:@"scsi-cd,id=%@,bus=%@.0,drive=%@",
+                        VIMImageSlotDevice(slot,slotFormat),transport,backend]:
+                    [NSString stringWithFormat:@"scsi-hd,id=%@,bus=%@.0,drive=%@,removable=on,logical_block_size=512,physical_block_size=512",
+                        VIMImageSlotDevice(slot,slotFormat),transport,backend];
+                [baseArguments addObjectsFromArray:@[@"-device",[NSString stringWithFormat:@"usb-bot,id=%@,bus=%@,port=%lu",
+                    transport,VIMImageUSBBusForConfiguration(self.machine.guest,config),(unsigned long)VIMImageUSBPortForConfiguration(self.machine.guest,config,slot)],@"-device",device]];
+                [self.imageDevices addObject:@(slot)];
+            }
+        }
         self.task.arguments=baseArguments;
     } else {
     baseArguments=[NSMutableArray arrayWithArray:@[@"-name",VIMOptionPath(self.machine.name),@"-L",bios,@"-machine",@"q35,i8042=off",@"-accel",(appleSilicon||emulation)?@"tcg,thread=multi":@"hvf",
@@ -2718,7 +3648,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [baseArguments addObjectsFromArray:@[@"-netdev",network]];
     // Establish an unplugged cable before executing any guest instruction.
     // Keep the backend available so reconnecting never needs a guest reboot.
-    if(openGLInprocess || (config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue]))[baseArguments addObject:@"-S"];
+    if(openGLInprocess || (config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue]))VIMEnsureStartPausedFlag(baseArguments,&hasStartPausedFlag);
     NSMutableArray *mediaArguments=baseArguments;
     // Explicit development diagnosis only: capture boot-time PHY accesses
     // through QEMU's disabled-by-default tracing, not a second QMP client.
@@ -2874,6 +3804,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             !(allowDiag&&[diagnosticKeys containsObject:key]))||[key hasPrefix:@"ENGINE_"]||
            [key isEqual:@"VIM_HYBRID_WATCHDOG"]||[key isEqual:@"VAG_X87_MODE"])[environment removeObjectForKey:key];
     BOOL referenceTCG=NO;
+    if(!VIMApplyAudioDeviceEnvironment(environment,config,audioInput,error)){[self cleanUp];return NO;}
     if(windowsGuest) {
         [environment addEntriesFromDictionary:VIMWindowsHybridEnvironment()];
         environment[@"VIM_Q35_IA32"]=[VIMWindowsFirmwareMode(config,self.machine.guest) isEqual:@"uefi32"]?@"1":@"0";
@@ -3038,6 +3969,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 environment[@"DXMT_SHADER_CACHE_PATH"]=cacheDir;
             }
             if(!environment[@"VIRGL_LOG_LEVEL"])environment[@"VIRGL_LOG_LEVEL"]=@"info";
+            self.launchedNeptuneBackend=self.launchedVirtIOGPUBackend;
         } else if(isVMwareSVGA) {
             [environment removeObjectForKey:@"VIM_DISPLAY_GL"];
             [environment removeObjectForKey:@"VKR_VULKAN_LIBRARY"];
@@ -3046,7 +3978,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 aeroRT?:@"",
                 [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/aero-runtime"],
                 [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime"],
-                @"/Users/admin/.gemini/antigravity/scratch/aero-runtime"];
+                [NSHomeDirectory() stringByAppendingPathComponent:@".gemini/antigravity/scratch/aero-runtime"]];
             NSString *resolvedAero=nil;
             for(NSString *cand in rtCandidates) {
                 if(cand.length&&[fm fileExistsAtPath:[cand stringByAppendingPathComponent:@"lib/libMoltenVK.dylib"]]) {
@@ -3170,21 +4102,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(![environment[@"VIM_OPENGL_DISPLAY_ENDPOINT"] length])
             environment[@"VIM_OPENGL_DISPLAY_ENDPOINT"]=[self.runtimeDirectory stringByAppendingPathComponent:@"graphics-endpoint.plist"];
     }
-    // Never inherit a developer's routing override into an unrelated VM.
-    [environment removeObjectForKey:@"VIM_AUDIO_OUTPUT_DEVICE"];
-    [environment removeObjectForKey:@"VIM_AUDIO_INPUT_DEVICE"];
-    for(NSNumber *input in @[@NO,@YES]) {
-        NSString *uid=input.boolValue?audioInput:VIMAudioSelection(config,NO);
-        if([@[@"default",@"disabled"] containsObject:uid])continue;
-        NSArray *devices=VIMHostAudioDevices(input.boolValue);NSDictionary *choice=nil;
-        for(NSDictionary *device in devices)if([device[@"UID"] isEqual:uid])choice=device;
-        NSUInteger matches=0;for(NSDictionary *device in devices)if([device[@"Name"] isEqual:choice[@"Name"]])matches++;
-        if(!choice||matches!=1) {
-            if(error)*error=VIMSessionError(VIMLocalized(@"session.the-selected-sound-device-is-unavailable-or-has-a-duplicate", @"The selected sound device is unavailable or has a duplicate name. Choose Default or another device in Sound settings."));
-            [self cleanUp];return NO;
-        }
-        environment[input.boolValue?@"VIM_AUDIO_INPUT_DEVICE":@"VIM_AUDIO_OUTPUT_DEVICE"]=choice[@"Name"];
-    }
     environment[@"VIM_INPUT_BACKPRESSURE"]=@"1";
     [environment removeObjectForKey:@"VIM_E1000_LINK_HISTORY"];
     if([NSProcessInfo.processInfo.arguments containsObject:@"--record-network-history"])
@@ -3267,16 +4184,85 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self.log writeData:[(self.supportsSeaBIOSBootMenu?
             @"[ChimeraVM] Booting into SeaBIOS boot menu\n":
             @"[ChimeraVM] Booting into UEFI firmware setup\n") dataUsingEncoding:NSUTF8StringEncoding]];
-    if(VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue])
+    if(VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue]&&VIMHostHasInternalBattery())
         [self.log writeData:[@"[ChimeraVM] Battery passthrough: enabled (ACPI PNP0C0A + ACPI0003)\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    if(self.preservedUSBDevices.count) {
+        NSArray<NSDictionary *> *requestedUSB=self.preservedUSBDevices;
+        self.preservedUSBDevices=nil;
+        NSArray<NSDictionary *> *hostDevices=VIMHostUSBDevices();
+        NSMutableArray *protected=[NSMutableArray arrayWithObject:NSBundle.mainBundle.bundleURL];
+        [protected addObjectsFromArray:VIMLibraryLocation.configuredURLs];
+        for(VIMSession *other in sessions.allValues)if(other.machine.URL)[protected addObject:other.machine.URL];
+        if(self.machine.URL)[protected addObject:self.machine.URL];
+        NSMutableDictionary<NSString *,NSMutableSet<NSString *> *> *occupied=VIMOccupiedUSBPortsFromArguments(self.task.arguments);
+        NSMutableArray<NSString *> *usbArguments=[NSMutableArray array];
+        self.pendingBootUSBAttachments=[NSMutableArray array];
+        [self ensureUSBClient];
+        for(NSDictionary *preserved in requestedUSB) {
+            NSDictionary *matched=nil;
+            BOOL locationOccupiedByDifferentDevice=NO;
+            for(NSDictionary *candidate in hostDevices) {
+                if(VIMHostUSBDeviceMatchesPreserved(candidate,preserved)) {
+                    matched=candidate;
+                    break;
+                }
+                if([candidate[@"LocationID"] isEqual:preserved[@"LocationID"]]) {
+                    locationOccupiedByDifferentDevice=YES;
+                }
+            }
+            if(!matched&&locationOccupiedByDifferentDevice) {
+                [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] Skipped preserved USB device \"%@\" on restart (port now holds a different device).\n",
+                    preserved[@"Name"]?:preserved[@"Identifier"]?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+                continue;
+            }
+            if(matched) {
+                NSError *storageError=nil;
+                NSMutableDictionary *checked=[matched mutableCopy];
+                if(![VIMUSBTrimmedStringProperty(matched[@"SerialNumber"]) length])checked[@"RequireExactRegistryEntry"]=@YES;
+                NSDictionary *storage=VIMHostUSBStorageInfo(checked,protected,&storageError);
+                if(storage&&[storage[@"Protected"] boolValue]) {
+                    [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] Skipped preserved USB device \"%@\" on restart (%@).\n",
+                        matched[@"Name"]?:@"unknown",storageError.localizedDescription?:@"contains protected app or VM library"] dataUsingEncoding:NSUTF8StringEncoding]];
+                    continue;
+                }
+            }
+            // If matched is temporarily nil right after the previous worker's
+            // libusb_close(), or lacks StorageInterface during re-enumeration,
+            // merge preserved storage/speed metadata so controller routing and
+            // bulk-only compatibility stay intact while waiting in -S prelaunch.
+            NSDictionary *seed=VIMMergePreservedUSBDeviceMetadata(matched,preserved);
+            NSError *prepError=nil;
+            NSDictionary *prepared=[self.usbClient prepareBootDevice:seed directory:self.runtimeDirectory occupiedPorts:occupied error:&prepError];
+            if(!prepared) {
+                [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] Could not prepare preserved USB device \"%@\" for boot (%@).\n",
+                    seed[@"Name"]?:@"unknown",prepError.localizedDescription?:@"unknown error"] dataUsingEncoding:NSUTF8StringEncoding]];
+                continue;
+            }
+            NSString *bus=prepared[@"Bus"],*port=prepared[@"Port"];
+            if(bus.length&&port.length) {
+                NSMutableSet<NSString *> *busPorts=occupied[bus]?:[NSMutableSet set];
+                [busPorts addObject:port];
+                occupied[bus]=busPorts;
+            }
+            [usbArguments addObjectsFromArray:prepared[@"Arguments"]];
+            [self.pendingBootUSBAttachments addObject:prepared];
+            [self.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] Prepared preserved USB device \"%@\" for boot on %@ port %@.\n",
+                seed[@"Name"]?:@"unknown",bus?:@"?",port?:@"?"] dataUsingEncoding:NSUTF8StringEncoding]];
+        }
+        if(usbArguments.count) {
+            NSMutableArray *updated=[self.task.arguments mutableCopy];
+            [updated addObjectsFromArray:usbArguments];
+            VIMEnsureStartPausedFlag(updated,&hasStartPausedFlag);
+            self.task.arguments=updated;
+        } else {
+            self.pendingBootUSBAttachments=nil;
+        }
+    }
     self.task.terminationHandler=^(NSTask *task){dispatch_async(dispatch_get_main_queue(), ^{
         VIMSession *session=weakSelf;if(!session||session.task!=task)return;
         session.displayView.inputHandler=nil;
         [session.control drainLifecycleEventsAfterExitWithCompletion:^{
         session.status.stringValue=[NSString stringWithFormat:VIMLocalized(@"ui.stopped-exit-d", @"Stopped (exit %d)"),task.terminationStatus];
-        session.displayView.displaySleeping=YES;
-        session.stateLabel.stringValue=task.terminationStatus==0?VIMLocalized(@"session.this-mac-is-shut-down", @"This Mac is shut down."):VIMLocalized(@"session.this-mac-stopped-unexpectedly-you-can-start-it-again-or", @"This Mac stopped unexpectedly. You can start it again or inspect Session Details.");
-        session.statePanel.hidden=NO;session.stateAction.hidden=NO;
         BOOL forcedReset=session.forceResetRequested;
         BOOL firmwareReboot=session.relaunchToFirmware&&!session.shutdownRequested&&!session.closeAfterShutdown;
         BOOL guestReboot=(session.relaunchForGuestReboot||forcedReset)&&!session.shutdownRequested&&!session.closeAfterShutdown;
@@ -3287,12 +4273,50 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(guestReboot)[recent addObject:NSDate.date];session.recentGuestReboots=recent;
         BOOL graphicsRestart=session.relaunchForGraphics&&!session.shutdownRequested&&!session.closeAfterShutdown;
         BOOL relaunch=(graphicsRestart||guestReboot)&&(forcedReset||(task.terminationReason==NSTaskTerminationReasonExit&&task.terminationStatus==0));
+        BOOL preserveExpressRelaunch=(relaunch&&session.expressState!=nil&&session.expressState.isActive);
+        session.displayView.displaySleeping=YES;
+        if(preserveExpressRelaunch) {
+            [session.expressState noteRebootTransitionStarted];
+            [session.expressState saveWithError:nil];
+            if(session.expressOverlayView) {
+                session.expressOverlayView.scrimText=VIMLocalized(@"express.overlay.scrim.restarting", @"Restarting Windows…");
+                session.expressOverlayView.scrimVisible=YES;
+            }
+            session.statePanel.hidden=YES;
+        } else {
+            if(session.expressState.isActive) {
+                [session.expressState saveWithError:nil];
+            }
+            [session detachExpressOverlayAnimated:NO duration:0.0 completion:nil];
+            session.stateLabel.stringValue=task.terminationStatus==0?VIMLocalized(@"session.this-mac-is-shut-down", @"This virtual machine is shut down."):VIMLocalized(@"session.this-mac-stopped-unexpectedly-you-can-start-it-again-or", @"This virtual machine stopped unexpectedly. You can start it again or inspect Session Details.");
+            session.statePanel.hidden=NO;session.stateAction.hidden=NO;
+        }
         session.forceResetRequested=NO;
         session.relaunchToFirmware=NO;
         session.relaunchForGraphics=NO;session.relaunchForGuestReboot=NO;
         NSURL *waitingURL=relaunch?session.pendingHostConnectionURL:nil;
         void (^waitingCompletion)(NSError *)=relaunch?session.pendingHostConnectionCompletion:nil;
         if(relaunch){session.pendingHostConnectionURL=nil;session.pendingHostConnectionCompletion=nil;}
+        NSMutableArray<NSDictionary *> *preservedUSB=nil;
+        if(relaunch&&(session.usbAttachedDevices.count||session.pendingBootUSBAttachments.count)) {
+            preservedUSB=[NSMutableArray array];
+            NSMutableSet<NSString *> *seen=[NSMutableSet set];
+            for(NSString *identifier in session.usbAttachedDevices) {
+                NSDictionary *device=session.usbAttachedDevices[identifier];
+                if([device isKindOfClass:NSDictionary.class]&&![seen containsObject:identifier]) {
+                    [seen addObject:identifier];
+                    [preservedUSB addObject:device];
+                }
+            }
+            for(NSDictionary *prepared in session.pendingBootUSBAttachments) {
+                NSDictionary *device=prepared[@"Device"];
+                NSString *identifier=prepared[@"Identifier"];
+                if([device isKindOfClass:NSDictionary.class]&&identifier.length&&![seen containsObject:identifier]) {
+                    [seen addObject:identifier];
+                    [preservedUSB addObject:device];
+                }
+            }
+        }
         session.shutdownButton.enabled=NO;
         NSError *publicationError=[session cleanUp];
         if(!relaunch&&task.terminationReason==NSTaskTerminationReasonExit&&task.terminationStatus==0)[session showStoppedScreen];
@@ -3311,13 +4335,17 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             // The new session chooses its own safe display hardware. A valid
             // setup/privacy restart must also work before graphics publishing;
             // requiring acceleration here strands an otherwise bootable VM.
-            if(fresh&&[VIMSession openMachine:fresh bootToFirmware:firmwareReboot error:&failure]) {
+            if(fresh&&[VIMSession openMachine:fresh bootToFirmware:firmwareReboot preservedUSBDevices:preservedUSB error:&failure]) {
                 VIMSession *replacement=sessions[SessionKey(fresh)];
                 replacement.pendingHostConnectionURL=waitingURL;replacement.pendingHostConnectionCompletion=waitingCompletion;
                 if(guestReboot)replacement.recentGuestReboots=recent;
                 [replacement.window setFrame:previousFrame display:YES];
                 if(replacement.window!=previousWindow)[previousWindow close];
             } else {
+                if(preserveExpressRelaunch) {
+                    [session showStoppedScreen];
+                    if(failure)VIMPresentError(failure,session.window);
+                }
                 session.guestStatus.stringValue=failure.localizedDescription?:VIMLocalized(@"session.restart-paused-graphics-installation-needs-recovery", @"Restart paused: graphics installation needs recovery.");
                 [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
                 if(waitingCompletion)waitingCompletion(failure?:VIMSessionError(VIMLocalized(@"session.the-virtual-mac-couldn-t-restart-to-open-the-connection", @"The virtual Mac couldn’t restart to open the connection.")));
@@ -3375,11 +4403,33 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSError *sharingError=nil;
         if(![self.smbService start:&sharingError])[self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] %@\n",sharingError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
     }
+    if(windowsGuest&&(VIMSharedFoldersEnabled()||VIMDragAndDropEnabled())) {
+        NSArray *folders=VIMActiveWindowsShares(config);
+        // Keep HTTP server alive for /_vag_drop/; only expose WebDAV folders immediately when VirtIO-FS is not attached.
+        self.sharedFolderServer=[[VIMSharedFolderServer alloc] initWithFolders:self.virtioFsDeviceAttached?@[] : folders];
+        __weak VIMSession *sfWeak=self;
+        self.sharedFolderServer.onDropBytesServed=^(NSString *token,uint64_t bytesServed,uint64_t totalBytes,NSString *currentRelativePath){
+            [sfWeak updateFileTransferProgressForDropID:token bytesTransferred:bytesServed totalBytes:totalBytes currentName:currentRelativePath];
+        };
+        NSError *sfError=nil;
+        if(![self.sharedFolderServer start:&sfError]) {
+            [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] SharedFolderServer failed: %@\n",sfError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+        }
+    }
     [self updateInstallationActivity];
     if(VIMLaunchedInBackground()){(void)self.window;[self.window orderBack:nil];}
     else {[self showWindow:nil];[self.window makeKeyAndOrderFront:nil];}
     [self.displayView updateWindowVisibility];
+    if(windowsGuest)[self syncWindowsRefreshRate];
     [self updateVMActivity];
+    if(windowsGuest) {
+        [self.thumbnailTimer invalidate];
+        self.thumbnailTimer=[NSTimer scheduledTimerWithTimeInterval:60.0 repeats:YES block:^(NSTimer *timer){
+            VIMSession *s=weakSelf;
+            if(s&&s.window.visible&&!s.displayView.displaySleeping)[s captureLibraryThumbnailForced:NO];
+        }];
+    }
+    dispatch_async(dispatch_get_main_queue(),^{ [weakSelf.displayView updateWindowVisibility];[weakSelf updateVMActivity]; });
     if(unavailableImages.count) {
         NSError *failure=nil;
         BOOL forgotten=[self.machine saveCollectionEdit:VIMForgetImages(unavailableImages) error:&failure];
@@ -3395,10 +4445,18 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         });
     }
     self.resizeArmed=windowsGuest||!installerDisplay||(openGLDirectDisplay&&!classicInstaller);
+    BOOL launchNetworkDisconnected=(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue]);
+    BOOL launchPausedAtStart=hasStartPausedFlag;
+    self.startupCoordinationPending=launchPausedAtStart;
+    [self updatePauseToolbarItem];
     [self connectControlWithCompletion:^(NSError *failure){
         VIMSession *session=weakSelf;if(!session.task.running)return;
+        if(failure&&launchPausedAtStart) {
+            [session abortFailedPausedStartupWithError:failure];
+            return;
+        }
         session.status.stringValue=failure?failure.localizedDescription:VIMLocalized(@"session.running", @"Running");
-        session.shutdownButton.enabled=failure==nil;
+        session.shutdownButton.enabled=(failure==nil)&&!launchPausedAtStart;
         if(!failure){[session.window.contentView layoutSubtreeIfNeeded];[session scheduleResize];}
         // Seed the known installed/installer range before delivering input;
         // the later bound-driver observation can still override it.
@@ -3406,52 +4464,126 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         session.legacyTabletObserved=NO;session.legacyTabletObservationAttempts=0;
         session.tigerUpdateIgnoresChecked=NO;session.tigerUpdateIgnoresFailures=0;
         session.automaticTabletTrim=VIMInitialTabletTrim(session.machine.guest,classicInstaller);
-        session.tabletTrim=VIMConfiguredTabletTrim(session.machine.editableConfiguration,session.automaticTabletTrim);
+        session.tabletTrim=session.machine.windowsGuest?0:VIMConfiguredTabletTrim(session.machine.editableConfiguration,session.automaticTabletTrim);
         session.displayView.releaseWithControlOption=![session.machine.editableConfiguration[@"InputReleaseShortcut"] isEqual:@"command-option"];
-        session.displayView.supportsRelativeMouseMode=[session supportsRelativeMouse];
+        session.displayView.relativeMouseRawInput=session.machine.relativeMouseRawInputEnabled;
+        if(session.machine.windowsGuest)
+            session.displayView.windowsKeyboardMapping=VIMWindowsKeyboardMappingFromConfig(session.machine.editableConfiguration);
         if(!failure) {
-            session.displayView.relativeMouseModeObserver=^{[weakSelf selectPointerDevice];[weakSelf installWindowControls:weakSelf.task.running];};
-            [session selectPointerDevice];
+            session.displayView.relativeMouseModeObserver=^{
+                [weakSelf.inputCoalescer flushNow];
+                [weakSelf updateInputCoalescerInterval];
+                [weakSelf retirePointerSelection];
+                [weakSelf selectPointerDevice];
+                [weakSelf installWindowControls:weakSelf.task.running];
+            };
             [session installInputHandler];
         }
         if(!failure) {
-            if(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue])
-                [session.control execute:@"set_link" arguments:@{@"name":@"ethernet",@"up":@NO} completion:^(id result,NSError *error){
-                    if(error){VIMPresentError(error,session.window);return;}
-                    [session.control execute:@"cont" arguments:@{} completion:^(id result,NSError *failure){if(failure)VIMPresentError(failure,session.window);}];
+            BOOL networkDisconnected=launchNetworkDisconnected;
+            BOOL hasBootUSB=session.pendingBootUSBAttachments.count>0;
+            BOOL pausedAtLaunch=launchPausedAtStart;
+            void (^finishStartup)(void)=^{
+                VIMSession *live=weakSelf;
+                if(!live||!live.task.running)return;
+                if(pausedAtLaunch&&(live.shutdownRequested||live.forceResetRequested)) {
+                    [live abortFailedPausedStartupWithError:nil];
+                    return;
+                }
+                if(!pausedAtLaunch) {
+                    live.startupCoordinationPending=NO;
+                    live.shutdownButton.enabled=YES;
+                    [live updatePauseToolbarItem];
+                    [live refreshRunState];
+                    if(windowsGuest&&live.bootToFirmwareOnStart)[live startBootMenuKeyInjection];
+                    return;
+                }
+                [live completePausedStartupWithNetworkDisconnected:networkDisconnected windowsGuest:windowsGuest remainingAttempts:2];
+            };
+            void (^attachBootUSBThenResume)(void)=^{
+                VIMSession *live=weakSelf;
+                if(!live||!live.task.running)return;
+                if(live.shutdownRequested||live.forceResetRequested){finishStartup();return;}
+                if(!hasBootUSB){finishStartup();return;}
+                NSArray<NSDictionary *> *bootList=[live.pendingBootUSBAttachments copy];
+                live.usbOperationPending=YES;
+                [live ensureUSBClient];
+                [live.usbClient prepareWithCompletion:^(NSError *prepError){
+                    VIMSession *ready=weakSelf;
+                    if(!ready||!ready.task.running){ready.usbOperationPending=NO;return;}
+                    if(ready.shutdownRequested||ready.forceResetRequested) {
+                        ready.usbOperationPending=NO;
+                        finishStartup();
+                        return;
+                    }
+                    if(prepError) {
+                        [ready.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] Skipping preserved boot USB devices (helper unavailable: %@).\n",
+                            prepError.localizedDescription?:@"unknown error"] dataUsingEncoding:NSUTF8StringEncoding]];
+                        [ready abortBootUSBDevices:bootList fromIndex:0 completion:^{
+                            VIMSession *doneSession=weakSelf;
+                            if(!VIMShouldPreserveResetOnPrelaunchAbort(doneSession.forceResetRequested,doneSession.shutdownRequested))
+                                doneSession.pendingBootUSBAttachments=nil;
+                            doneSession.usbOperationPending=NO;
+                            [doneSession refreshUSBToolbar:nil];
+                            finishStartup();
+                        }];
+                        return;
+                    }
+                    NSMutableArray *protected=[NSMutableArray arrayWithObject:NSBundle.mainBundle.bundleURL];
+                    [protected addObjectsFromArray:VIMLibraryLocation.configuredURLs];
+                    for(VIMSession *other in sessions.allValues)if(other.machine.URL)[protected addObject:other.machine.URL];
+                    if(ready.machine.URL)[protected addObject:ready.machine.URL];
+                    [ready attachBootUSBDevices:bootList index:0 protected:protected completion:^{
+                        VIMSession *doneSession=weakSelf;
+                        if(!VIMShouldPreserveResetOnPrelaunchAbort(doneSession.forceResetRequested,doneSession.shutdownRequested))
+                            doneSession.pendingBootUSBAttachments=nil;
+                        doneSession.usbOperationPending=NO;
+                        [doneSession refreshUSBToolbar:nil];
+                        finishStartup();
+                    }];
                 }];
+            };
+            if(networkDisconnected) {
+                [session applyInitialNetworkLinkDownWithRemainingAttempts:2 completion:^(NSError *linkError){
+                    VIMSession *cur=weakSelf;
+                    if(!cur||!cur.task.running)return;
+                    if(linkError) {
+                        VIMHandleInitialNetworkLinkDownFailure(
+                            linkError,
+                            cur.pendingBootUSBAttachments,
+                            ^BOOL{
+                                VIMSession *live=weakSelf;
+                                return live&&VIMShouldPreserveResetOnPrelaunchAbort(live.forceResetRequested,live.shutdownRequested);
+                            },
+                            ^(NSArray<NSDictionary *> *bootList,void (^done)(void)){
+                                VIMSession *live=weakSelf;
+                                if(!live){done();return;}
+                                live.usbOperationPending=YES;
+                                [live abortBootUSBDevices:bootList fromIndex:0 completion:done];
+                            },
+                            ^(NSError *abortError){
+                                [weakSelf abortFailedPausedStartupWithError:abortError];
+                            });
+                        return;
+                    }
+                    attachBootUSBThenResume();
+                }];
+            } else {
+                attachBootUSBThenResume();
+            }
             // A newly opened guest accepts typing immediately, without requiring
             // a mouse click on its framebuffer first. Don't steal focus if the
             // user has already switched to another window during startup.
-            if(openGLInprocess && !(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue]))
-                [session.control execute:@"cont" arguments:@{} completion:^(id result,NSError *error){
-                    if(error)VIMPresentError(error,session.window);
-                }];
-            if(session.window.isKeyWindow){[session.window makeFirstResponder:session.displayView];[session.displayView captureInput];}
-            if(session.bootToFirmwareOnStart) {
-                session.firmwareBootStep=0;
-                [session.firmwareBootTimer invalidate];
-                BOOL seaBIOS=session.supportsSeaBIOSBootMenu;
-                session.firmwareBootTimer=[NSTimer scheduledTimerWithTimeInterval:(seaBIOS?0.20:0.25) repeats:YES block:^(NSTimer *timer){
-                    VIMSession *s=weakSelf;
-                    if(!s||!s.task.running||s.shutdownRequested){[timer invalidate];s.firmwareBootTimer=nil;return;}
-                    if(s.isPaused||s.pauseTransitionPending)return;
-                    NSUInteger step=s.firmwareBootStep++;
-                    NSString *key=nil;
-                    if(seaBIOS) {
-                        if(step<15)key=@"f2";
-                        else {[timer invalidate];s.firmwareBootTimer=nil;return;}
-                    } else {
-                        if(step<14)key=@"f2";
-                        else if(step==14)key=@"up";
-                        else if(step==15)key=@"ret";
-                        else {[timer invalidate];s.firmwareBootTimer=nil;return;}
-                    }
-                    [s.control execute:@"send-key" arguments:@{@"keys":@[@{@"type":@"qcode",@"data":key}],@"hold-time":@50} completion:^(id res,NSError *err){}];
-                }];
-            }
+            if(session.window.isKeyWindow&&!session.expressInputLocked){[session.window makeFirstResponder:session.displayView];[session.displayView captureInput];}
             [session refreshRunState];
             [session refreshGuestStatus];
+            if(windowsGuest)[session startWindowsGuestAgent];
+            if(windowsGuest&&session.expressState.isActive) {
+                [session startExpressMonitoring];
+                if(session.expressState.manualTakeover)[session showExpressManualControlBanner];
+            } else if(session.expressFloppyAttached&&session.machine.isWindowsExpressInstalling) {
+                [session showExpressManualControlBanner];
+            }
             session.statusTimer=[NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer){
                 [weakSelf refreshRunState];
                 [weakSelf servicePendingHostConnection];
@@ -3468,28 +4600,41 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 session.diagnosticDirectory=VIMMultiMachineDiagnosticDirectory(args,session.machine);
             else if(selected&&debug!=NSNotFound&&debug+1<args.count&&[args[debug+1] isAbsolutePath])
                 session.diagnosticDirectory=args[debug+1];
+            if(session.windowsAgent)session.windowsAgent.devRpcAllowed=(session.diagnosticDirectory.length>0);
             if(session.diagnosticDirectory) {
                 NSDictionary *identity=@{@"Session":session.runtimeDirectory.lastPathComponent};
                 [[NSJSONSerialization dataWithJSONObject:identity options:0 error:nil]
                     writeToFile:[session.diagnosticDirectory stringByAppendingPathComponent:@"Session.json"] atomically:YES];
+                session.diagnosticTimer=[NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer){
+                    [weakSelf serviceDiagnosticRequest];
+                }];
             }
+            if(windowsGuest&&!session.diagnosticDirectory.length&&!session.expressState.isActive)[session scheduleWindowsGuestToolsFirstRunPrompt];
         }
     }];
     return YES;
 }
 - (void)connectControlWithCompletion:(void (^)(NSError *))completion {
+    NSTimeInterval deadline=self.startupCoordinationPending?(NSProcessInfo.processInfo.systemUptime+45.0):0;
+    [self connectControlWithDeadline:deadline completion:completion];
+}
+- (void)connectControlWithDeadline:(NSTimeInterval)deadline completion:(void (^)(NSError *))completion {
     if(!self.task.running)return;
     __weak VIMSession *weakSelf=self;
     [self.control connectWithCompletion:^(NSError *error){
         VIMSession *session=weakSelf;if(!session.task.running)return;
         if(!error){completion(nil);return;}
+        if(deadline>0&&NSProcessInfo.processInfo.systemUptime>=deadline) {
+            completion(error);
+            return;
+        }
         // Cold Rosetta startup / busy TCG can outlast the initial greeting.
         // Retry the same authenticated app-owned socket, not guest services.
         // Otherwise a visible installer can permanently have no input handler.
         session.status.stringValue=error.localizedDescription;
         [session.controlRetryTimer invalidate];
         session.controlRetryTimer=[NSTimer scheduledTimerWithTimeInterval:2 repeats:NO block:^(NSTimer *timer){
-            [weakSelf connectControlWithCompletion:completion];
+            [weakSelf connectControlWithDeadline:deadline completion:completion];
         }];
     }];
 }
@@ -3508,7 +4653,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // Framebuffer/emulator reports need no guest agent. Explicit process-only
     // inspection can also coexist with a provisioning child on the existing
     // multiplexed owner; it never stages files or changes that transaction.
-    BOOL independent=[@[@"capture",@"capture-window",@"window-state",@"inspect-hardware",@"guest-processes",@"guest-process-sample",@"installer-log",@"cursor-state",@"network-details",@"configuration",@"display-state",@"display-fingerprint",@"display-buffer-count",@"display-acquire-async",@"pointer-workload",@"key-workload",@"fullscreen",@"passthrough-opengl-release-bql",@"opengl-pirq-f-pic"] containsObject:command[@"Action"]?:@""];
+    BOOL independent=[@[@"capture",@"capture-window",@"window-state",@"inspect-hardware",@"guest-processes",@"guest-process-sample",@"installer-log",@"cursor-state",@"network-details",@"configuration",@"performance-sample",@"display-state",@"display-fingerprint",@"display-buffer-count",@"display-acquire-async",@"pointer-workload",@"key-workload",@"fullscreen",@"performance-hud",@"passthrough-opengl-release-bql",@"opengl-pirq-f-pic",@"input",@"input-sequence",@"menu-state",@"sync-guest-clock",@"probe-windows-arch",@"windows-agent-state",@"virtiofs-stats",@"windows-exec",@"guest-exec",@"windows-stage-http",@"windows-query-events",@"windows-install-driver"] containsObject:command[@"Action"]?:@""];
     if(!stale&&!independent&&(self.guestPending||self.preparing||self.bootPolicyPending||self.clipboardPending))return;
     NSString *consumed=[self.diagnosticDirectory stringByAppendingPathComponent:@"Running.json"];
     if(rename(request.fileSystemRepresentation,consumed.fileSystemRepresentation))return;
@@ -3617,6 +4762,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"Performance":[self.displayView livePerformanceSnapshot]?:@{},
         });return;
     }
+    if([command[@"Action"] isEqual:@"capture-presented"]){
+        [self.displayView capturePresentedPNG:^(NSData *png){
+            BOOL saved=[png writeToFile:[self.diagnosticDirectory stringByAppendingPathComponent:@"FramePresented.png"] atomically:YES];
+            finish(@{@"Captured":@(saved),@"Frame":self.displayView.frameDiagnostics?:@{}});
+        }];return;
+    }
     if([command[@"Action"] isEqual:@"cursor-state"]){finish([self.displayView cursorDiagnostics]);return;}
     if([command[@"Action"] isEqual:@"display-fingerprint"]){
         if(![command[@"Enabled"] isKindOfClass:NSNumber.class]){finish(@{@"Error":@"Choose fingerprint measurement on or off."});return;}
@@ -3676,7 +4827,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     finish(failure?@{@"Error":failure.localizedDescription}:@{routing?@"Route":@"Enabled":enabled?(routing?enabled:@([enabled boolValue])):value?:@NO});
                 }];
             });
-        }];return;
+        }];
+        return;
     }
     if([command[@"Action"] isEqual:@"fullscreen"]) {
         if(![command[@"Enabled"] isKindOfClass:NSNumber.class]){finish(@{@"Error":@"Choose fullscreen on or off."});return;}
@@ -3684,6 +4836,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(((self.window.styleMask&NSWindowStyleMaskFullScreen)!=0)==desired) {
             finish(@{@"Changed":@NO,@"FullScreen":@(desired),@"Frame":self.displayView.frameDiagnostics?:@{}});return;
         }
+        if(VIMLaunchedInBackground()){finish(@{@"Error":@"Fullscreen transition is disabled in --background mode."});return;}
         __block BOOL ended=NO;__block id observer=nil;
         __weak VIMSession *weakSelf=self;
         void (^complete)(BOOL)=^(BOOL notified){
@@ -3704,6 +4857,19 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self.window toggleFullScreen:nil];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,8*NSEC_PER_SEC),dispatch_get_main_queue(),^{complete(NO);});return;
     }
+    if([command[@"Action"] isEqual:@"performance-sample"]) {
+        if(!self.task.running){finish(@{@"Error":@"VM is not running."});return;}
+        uint64_t cpuNanos=0,footprint=0;
+        BOOL sampled=VIMSampleProcessTreeCPUAndFootprint(self.task.processIdentifier,&cpuNanos,&footprint);
+        finish(@{@"QemuPID":@(self.task.processIdentifier),
+                 @"HostTreeSampled":@(sampled),@"HostTreeCPUNanos":@(cpuNanos),@"HostTreeFootprintBytes":@(footprint),
+                 @"ConfiguredMiB":self.machine.configuration[@"MemoryMiB"]?:@0,
+                 @"VCPUs":self.machine.configuration[@"CPUCount"]?:@0,
+                 @"AgentConnected":@(self.windowsAgent.isConnected),
+                 @"Visible":@((self.window.occlusionState&NSWindowOcclusionStateVisible)!=0),
+                 @"Frame":[self.displayView livePerformanceSnapshot]?:@{}});
+        return;
+    }
     if([command[@"Action"] isEqual:@"display-state"]) {
         NSMenu *view=VIMMenuItem(NSApp.mainMenu, @"vim.view").submenu;[view update];
         NSMenu *menu=VIMMenuItem(view, @"vim.resolution").submenu;[menu update];
@@ -3720,6 +4886,18 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             finish(error?@{@"Error":error.localizedDescription}:@{@"Applied":@YES,@"Mode":self.displayMode,@"Observed":observed?:@{}});
         }];return;
     }
+    if([command[@"Action"] isEqual:@"refresh-rate"]) {
+        NSString *rate=[command[@"Rate"] isKindOfClass:NSString.class]?command[@"Rate"]:nil;
+        if(rate.length) {
+            NSError *error=nil;
+            if(![self.machine saveSettings:@{@"DisplayRefreshRate":rate} error:&error]) {
+                finish(@{@"Error":error.localizedDescription});return;
+            }
+            [VIMSession displayRefreshPreferencesChangedForMachine:self.machine];
+        }
+        finish(@{@"Preference":self.displayRefreshRate,@"ActiveHz":@(self.activeRefreshRateHz),
+                 @"RequestedMHz":@(self.lastRequestedRefreshMHz)});return;
+    }
     if([command[@"Action"] isEqual:@"network-details"]) {
         NSMutableDictionary *details=[[VIMSession networkDetailsForMachine:self.machine] mutableCopy];
         NSMutableArray *items=[NSMutableArray new];for(NSMenuItem *item in [self deviceMenuForKind:@"Network"].itemArray)if(!item.separatorItem)[items addObject:item.title];
@@ -3727,7 +4905,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     if([command[@"Action"] isEqual:@"configuration"]) {
         NSString *pane=command[@"Pane"];
-        if(![@[@"General",@"Graphics",@"Network",@"Sound",@"File Sharing",@"Remote Login",@"Clipboard"] containsObject:pane]){finish(@{@"Error":@"Choose a supported configuration pane."});return;}
+        if(![@[@"General",@"Graphics",@"Network",@"Sound",@"Security",@"File Sharing",@"Remote Login",@"Clipboard"] containsObject:pane]){finish(@{@"Error":@"Choose a supported configuration pane."});return;}
         [VIMMachineSettings showForMachine:self.machine section:[@[@"File Sharing",@"Remote Login",@"Clipboard"] containsObject:pane]?@"Sharing":([pane isEqual:@"General"]?@"General":@"Hardware") category:pane window:self.window];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,200*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
             NSError *error=nil;BOOL saved=[VIMMachineSettings captureForMachine:self.machine toURL:[NSURL fileURLWithPath:[self.diagnosticDirectory stringByAppendingPathComponent:@"Configuration.png"]] error:&error];
@@ -3742,8 +4920,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if([NSApp.keyWindow isKindOfClass:NSPanel.class])self.diagnosticAboutWindow=NSApp.keyWindow;
         } else if([command[@"Context"] isEqual:@"guest"]) {
             [self.diagnosticAboutWindow performClose:nil];self.diagnosticAboutWindow=nil;
-            [NSApp activateIgnoringOtherApps:YES];
-            [self.window makeKeyAndOrderFront:nil];
+            if(!VIMLaunchedInBackground()) {
+                [NSApp activateIgnoringOtherApps:YES];
+                [self.window makeKeyAndOrderFront:nil];
+            }
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
             NSMutableDictionary *state=[NSMutableDictionary new];
@@ -3780,26 +4960,39 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self ensureUSBClient];
         NSString *identifier=selected[@"Identifier"];self.usbOperationPending=YES;
         void (^done)(NSError *)=^(NSError *error){self.usbOperationPending=NO;if(!error){
-            if([command[@"Action"] isEqual:@"usb-disconnect"])[self.usbAttached removeObjectForKey:identifier];
-            else {if(!self.usbAttached)self.usbAttached=[NSMutableDictionary new];self.usbAttached[identifier]=selected[@"Name"];}
+            if([command[@"Action"] isEqual:@"usb-disconnect"]){[self.usbAttached removeObjectForKey:identifier];[self.usbAttachedDevices removeObjectForKey:identifier];}
+            else {
+                if(!self.usbAttached)self.usbAttached=[NSMutableDictionary new];
+                if(!self.usbAttachedDevices)self.usbAttachedDevices=[NSMutableDictionary new];
+                self.usbAttached[identifier]=selected[@"Name"];
+                self.usbAttachedDevices[identifier]=selected;
+            }
         }finish(error?@{@"Error":error.localizedDescription}:@{@"Attached":self.usbAttached?:@{}});};
         if([command[@"Action"] isEqual:@"usb-disconnect"]){[self.usbClient disconnectDevice:identifier control:self.control completion:done];return;}
-        NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
-        for(VIMSession *session in sessions.allValues)if(session.machine.URL)[protected addObject:session.machine.URL];
-        NSError *error=nil;NSDictionary *storage=VIMHostUSBStorageInfo(selected,protected,&error);
-        if(!storage||[storage[@"Protected"] boolValue]){done(error?:VIMSessionError(@"The selected USB device contains the app or a virtual Mac library."));return;}
-        void (^connect)(void)=^{[self.usbClient prepareWithCompletion:^(NSError *failure){if(failure){done(failure);return;}
-            [self.usbClient connectDevice:selected processID:self.task.processIdentifier directory:self.runtimeDirectory control:self.control completion:done];
-        }];};
-        BOOL mounted=[storage[@"MountedVolumes"] count]>0;
-        if(mounted&&![command[@"Unmount"] isEqual:@YES]){done(VIMSessionError(@"Explicit normal-unmount confirmation is required."));return;}
-        VIMHostRequestUSBStorageAccess(selected,protected,^(NSError *failure){
-            if(failure){done(failure);return;}
-            if(!self.task.running){done(VIMSessionError(@"This virtual Mac has stopped."));return;}
-            // Developer harness can confirm only normal unmount, never force.
-            if(mounted)VIMHostReleaseUSBDisks(selected,protected,NO,^(NSError *error){if(error)done(error);else connect();});
-            else connect();
-        });return;
+        [self ensureUSBClient];
+        [self.usbClient verifyGuestRunningWithControl:self.control completion:^(NSError *runError){
+            if(runError){done(runError);return;}
+            NSMutableArray *protected=[NSMutableArray arrayWithObject:NSBundle.mainBundle.bundleURL];
+            [protected addObjectsFromArray:VIMLibraryLocation.configuredURLs];
+            for(VIMSession *session in sessions.allValues)if(session.machine.URL)[protected addObject:session.machine.URL];
+            NSError *error=nil;NSDictionary *storage=VIMHostUSBStorageInfo(selected,protected,&error);
+            if(!storage||[storage[@"Protected"] boolValue]){done(error?:VIMSessionError(@"The selected USB device contains the app or a virtual Mac library."));return;}
+            void (^connect)(void)=^{[self.usbClient prepareWithCompletion:^(NSError *failure){if(failure){done(failure);return;}
+                [self.usbClient connectDevice:selected processID:self.task.processIdentifier directory:self.runtimeDirectory control:self.control completion:done];
+            }];};
+            BOOL mounted=[storage[@"MountedVolumes"] count]>0;
+            if(mounted&&![command[@"Unmount"] isEqual:@YES]){done(VIMSessionError(@"Explicit normal-unmount confirmation is required."));return;}
+            VIMHostRequestUSBStorageAccess(selected,protected,^(NSError *failure){
+                if(failure){done(failure);return;}
+                if(!self.task.running){done(VIMSessionError(@"This virtual Mac has stopped."));return;}
+                [self.usbClient verifyGuestRunningWithControl:self.control completion:^(NSError *stillRunningError){
+                    if(stillRunningError){done(stillRunningError);return;}
+                    // Developer harness can confirm only normal unmount, never force.
+                    if(mounted)VIMHostReleaseUSBDisks(selected,protected,NO,^(NSError *error){if(error)done(error);else connect();});
+                    else connect();
+                }];
+            });
+        }];return;
     }
     if([command[@"Action"] isEqual:@"insert-disc"]) {
         NSString *path=command[@"Path"];
@@ -3815,6 +5008,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
             finish(@{@"Inserted":@(path.length>0),@"Images":images,@"MediaChangePending":@(self.mediaChangePending)});
         }];return;
+    }
+    if([command[@"Action"] isEqual:@"performance-hud"]) {
+        if(!VIMPerformanceHUDEnabled()){finish(@{@"Error":@"Performance HUD is turned off (VIMEnablePerformanceHUD)."});return;}
+        [self togglePerformanceHUD:nil];
+        finish(@{@"Shown":@(self.performancePopover.shown),
+                 @"Snapshot":[self.displayView livePerformanceSnapshot],
+                 @"DisplayText":self.perfDisplayLabel.stringValue?:@"",
+                 @"GPUText":self.perfGPULabel.stringValue?:@"",
+                 @"CPUText":self.perfCPULabel.stringValue?:@""});return;
     }
     if([command[@"Action"] isEqual:@"shutdown-vm"]) {
         if(self.preparing||self.preparationRequested){finish(@{@"Error":@"Wait for guest setup to finish before shutting down."});return;}
@@ -3896,7 +5098,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(enabled)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC),dispatch_get_main_queue(),^{
             [self.control execute:@"human-monitor-command" arguments:@{@"command-line":@"log none"} completion:^(id result,NSError *error){}];
             for(NSString *event in events)[self.control execute:@"trace-event-set-state" arguments:@{@"name":event,@"enable":@NO} completion:^(id result,NSError *error){}];
-        });return;
+        });
+        return;
     }
     if([command[@"Action"] isEqual:@"trace-sound"]||[command[@"Action"] isEqual:@"trace-sound-mix"]||[command[@"Action"] isEqual:@"trace-audio-gaps"]) {
         // Development diagnostics use the existing serialized control channel.
@@ -3916,7 +5119,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if(enabled)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC),dispatch_get_main_queue(),^{
                 if(self.audioTraceEpoch!=epoch||!self.task.running)return;
                 for(NSString *event in events)[self.control execute:@"trace-event-set-state" arguments:@{@"name":event,@"enable":@NO} completion:^(id result,NSError *error){}];
-            });return;
+            });
+            return;
         }
         [self.control execute:@"trace-event-set-state"
             arguments:@{@"name":[command[@"Action"] isEqual:@"trace-sound-mix"]?@"audio_sw_write":@"virtio_snd_handle_code",@"enable":@(enabled)}
@@ -4005,8 +5209,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 }];
             };next(0);return;
         }
-        NSString *report=@{@"cpu":@"query-cpus-fast",@"pci":@"query-pci",@"media":@"query-block",@"network":@"x-query-network",@"interrupts":@"x-query-interrupt-controllers"}[command[@"Component"]?:@""];
-        if(!report){finish(@{@"Error":@"Choose cpu, pci, network, interrupts, registers, serial, phy, or link-history."});return;}
+        NSString *report=@{@"cpu":@"query-cpus-fast",@"pci":@"query-pci",@"media":@"query-block",@"network":@"x-query-network",@"interrupts":@"x-query-interrupt-controllers",@"tpm":@"query-tpm"}[command[@"Component"]?:@""];
+        if(!report){finish(@{@"Error":@"Choose cpu, pci, media, network, interrupts, tpm, registers, serial, phy, or link-history."});return;}
         [self.control execute:report arguments:@{}
             completion:^(id result,NSError *error){finish(error?@{@"Error":error.localizedDescription}:@{@"Report":result?:@""});}];return;
     }
@@ -4019,7 +5223,105 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             ![@[@"abs",@"btn",@"key"] containsObject:event[@"type"]]||![event[@"data"] isKindOfClass:NSDictionary.class]) {
             finish(@{@"Error":@"Invalid guest input event."});return;
         }
-        self.displayView.inputHandler(events);finish(@{@"Queued":@YES});return;
+        self.displayView.inputHandler(events);[self.inputCoalescer flushNow];finish(@{@"Queued":@YES});return;
+    }
+    if([command[@"Action"] isEqual:@"input-sequence"]) {
+        NSArray *steps=command[@"Steps"];
+        if(!self.task.running||!self.displayView.inputHandler||![steps isKindOfClass:NSArray.class]||!steps.count||steps.count>256) {
+            finish(@{@"Error":@"The guest is not ready for this input sequence."});return;
+        }
+        NSMutableArray<NSDictionary *> *validated=[NSMutableArray arrayWithCapacity:steps.count];
+        double totalDelayMs=0;
+        BOOL hasPointerEvent=NO;
+        for(id rawStep in steps) {
+            if(![rawStep isKindOfClass:NSDictionary.class]){finish(@{@"Error":@"Invalid input sequence step."});return;}
+            NSArray *events=rawStep[@"Events"];
+            if(![events isKindOfClass:NSArray.class]||!events.count||events.count>16){finish(@{@"Error":@"Invalid input sequence step events."});return;}
+            for(id event in events) {
+                if(![event isKindOfClass:NSDictionary.class]||![@[@"abs",@"btn",@"key"] containsObject:event[@"type"]]||![event[@"data"] isKindOfClass:NSDictionary.class]) {
+                    finish(@{@"Error":@"Invalid guest input event."});return;
+                }
+                if([event[@"type"] isEqual:@"abs"]||[event[@"type"] isEqual:@"btn"])hasPointerEvent=YES;
+            }
+            double delayMs=0;
+            id rawDelay=rawStep[@"DelayMs"];
+            if(rawDelay) {
+                if(![rawDelay isKindOfClass:NSNumber.class]){finish(@{@"Error":@"Invalid step delay."});return;}
+                delayMs=[rawDelay doubleValue];
+                if(!(delayMs>=0&&delayMs<=1000)){finish(@{@"Error":@"Step delay must be between 0 and 1000 ms."});return;}
+            }
+            totalDelayMs+=delayMs;
+            if(totalDelayMs>15000){finish(@{@"Error":@"Input sequence total delay exceeds 15000 ms."});return;}
+            [validated addObject:@{@"Events":events,@"DelayMs":@(delayMs)}];
+        }
+        if([command[@"Focus"] boolValue]&&!VIMLaunchedInBackground()) {
+            [NSApp activateIgnoringOtherApps:YES];
+            [self.window makeKeyAndOrderFront:nil];
+            [self.window makeFirstResponder:self.displayView];
+        }
+        __weak VIMSession *weakSelf=self;
+        NSMutableSet<NSString *> *heldKeys=[NSMutableSet set];
+        NSMutableSet<NSString *> *heldButtons=[NSMutableSet set];
+        __block void (^runStep)(NSUInteger)=nil;
+        __block BOOL completed=NO;
+        void (^releaseHeld)(VIMMetalView *)=^(VIMMetalView *view){
+            if(!view.inputHandler||(!heldKeys.count&&!heldButtons.count))return;
+            NSMutableArray *cleanup=[NSMutableArray array];
+            for(NSString *code in heldKeys)[cleanup addObject:@{@"type":@"key",@"data":@{@"down":@NO,@"key":@{@"type":@"qcode",@"data":code}}}];
+            for(NSString *btn in heldButtons)[cleanup addObject:@{@"type":@"btn",@"data":@{@"button":btn,@"down":@NO}}];
+            [heldKeys removeAllObjects];[heldButtons removeAllObjects];
+            if(cleanup.count){view.inputHandler(cleanup);[weakSelf.inputCoalescer flushNow];}
+        };
+        void (^execOne)(NSUInteger)=^(NSUInteger index){
+            if(completed)return;
+            VIMSession *session=weakSelf;
+            void (^handler)(NSArray *)=session.displayView.inputHandler;
+            if(!session||!session.task.running||!handler) {
+                completed=YES;
+                if(session&&session.displayView)releaseHeld(session.displayView);
+                runStep=nil;
+                finish(@{@"Error":@"The guest stopped accepting input mid-sequence."});
+                return;
+            }
+            NSArray *events=validated[index][@"Events"];
+            for(NSDictionary *ev in events) {
+                NSString *type=ev[@"type"]; NSDictionary *data=ev[@"data"];
+                if([type isEqual:@"key"]) {
+                    NSString *qc=data[@"key"][@"data"];
+                    if([qc isKindOfClass:NSString.class]) {
+                        if([data[@"down"] boolValue])[heldKeys addObject:qc]; else [heldKeys removeObject:qc];
+                    }
+                } else if([type isEqual:@"btn"]) {
+                    NSString *btn=data[@"button"];
+                    if([btn isKindOfClass:NSString.class]) {
+                        if([data[@"down"] boolValue])[heldButtons addObject:btn]; else [heldButtons removeObject:btn];
+                    }
+                }
+            }
+            handler(events);
+            [session.inputCoalescer flushNow];
+            if(index+1>=validated.count) {
+                completed=YES;
+                runStep=nil;
+                finish(@{@"Executed":@(validated.count)});
+                return;
+            }
+            runStep(index+1);
+        };
+        runStep=^(NSUInteger index){
+            if(completed)return;
+            double delayMs=[validated[index][@"DelayMs"] doubleValue];
+            if(delayMs<=0)execOne(index);
+            else dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delayMs*NSEC_PER_MSEC)),dispatch_get_main_queue(),^{execOne(index);});
+        };
+        if(hasPointerEvent&&[self supportsRelativeMouse]) {
+            if(self.displayView.relativeMouseMode)self.displayView.relativeMouseMode=NO;
+            self.pointerDeviceSynced=YES;
+            [self selectPointerDeviceWithCompletion:^{runStep(0);}];
+        } else {
+            runStep(0);
+        }
+        return;
     }
     if([command[@"Action"] isEqual:@"clipboard"]) {
         NSNumber *enabled=command[@"Enabled"];NSError *error=nil;
@@ -4031,6 +5333,221 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         BOOL effective=self.machine.windowsGuest?VIMWindowsPreferenceEnabled(values,@"ClipboardSyncEnabled")
                                                 :[values[@"ClipboardEnabled"]?:@YES boolValue];
         finish(@{@"Enabled":@(effective),@"Connected":@(self.clipboard.isConnected),@"ExchangeAllowed":@(self.clipboard.exchangeAllowed&&self.clipboard.exchangeAllowed()),@"ApplicationActive":@(NSApp.active),@"WindowKey":@(self.window.keyWindow),@"DisplaySleeping":@(self.displayView.displaySleeping),@"Provisioning":@(self.clipboardPending),@"Failure":self.clipboardFailure?:@"",@"Transport":self.clipboard.diagnosticState?:@{}});return;
+    }
+    if([command[@"Action"] isEqual:@"windows-agent-state"]) {
+        if(!self.machine.windowsGuest){finish(@{@"Error":@"Not a Windows guest."});return;}
+        NSMutableDictionary *state=[(self.windowsAgent.diagnosticState?:@{}) mutableCopy];
+        if(!state[@"DevRpcEnabled"])state[@"DevRpcEnabled"]=@NO;
+        if(!state[@"DevRpcAllowed"])state[@"DevRpcAllowed"]=@(self.diagnosticDirectory.length>0&&self.windowsAgent.devRpcAllowed);
+        state[@"SharedFolderPort"]=@(self.sharedFolderServer.port);
+        NSArray *folders=VIMActiveWindowsShares(self.machine.editableConfiguration);
+        state[@"SharedFolderCount"]=@(folders.count);
+        state[@"VirtioFSState"]=[self effectiveVirtioFSState];
+        state[@"VirtioFSReason"]=[self effectiveVirtioFSReason];
+        state[@"VirtioFSShareCount"]=@(self.windowsAgent.virtioFsShareCount>=0?self.windowsAgent.virtioFsShareCount:(NSInteger)folders.count);
+        state[@"SharedFolderTransport"]=[self effectiveSharedFolderTransport];
+        state[@"VirtioFSAttached"]=@(self.virtioFsDeviceAttached);
+        state[@"VirtioFSGeneration"]=@(self.virtioFsSharesGeneration);
+        state[@"WindowsVRAMMiB"]=@(self.launchedWindowsVRAMMiB?:VIMWindowsEffectiveVRAMMiB(self.machine.guest,self.machine.configuration));
+        state[@"WindowsFirmware"]=self.launchedWindowsFirmware?:VIMWindowsFirmwareSource(self.machine.guest,self.machine.configuration);
+        state[@"TPMEnabled"]=@(self.tpmDeviceAttached);
+        state[@"SwtpmPID"]=@(self.swtpmTask.isRunning?self.swtpmTask.processIdentifier:0);
+        state[@"TPMStateInitialized"]=@(self.machine.hasInitializedTPMState);
+        state[@"ClipboardEnabled"]=@(self.clipboardSharingEnabled);
+        NSDictionary *toolsState=[self guestToolsUpdateState];
+        state[@"BundledGuestTools"]=toolsState[@"Bundled"]?:@{};
+        state[@"GuestToolsUpdateAvailable"]=toolsState[@"Available"]?:@NO;
+        finish(state);return;
+    }
+    if([command[@"Action"] isEqual:@"virtiofs-stats"]) {
+        if(!self.machine.windowsGuest||!self.virtioFsDeviceAttached){
+            finish(@{@"Error":@"VirtIO-FS is not attached to this virtual machine."});return;
+        }
+        if(!self.task.running||!self.control){
+            finish(@{@"Error":@"Virtual machine is not running."});return;
+        }
+        BOOL reset=[command[@"Reset"] boolValue];
+        [self.control execute:@"query-virtiofs-stats" arguments:@{@"id":@"vag_virtiofs0",@"reset":@(reset)} completion:^(id result,NSError *error){
+            finish(error?@{@"Error":error.localizedDescription?:@"QMP query-virtiofs-stats failed"}:(result?:@{}));
+        }];return;
+    }
+    if([command[@"Action"] isEqual:@"sync-shared-folders"]) {
+        if(!self.machine.windowsGuest){finish(@{@"Error":@"Not a Windows guest."});return;}
+        if([command[@"SharedFolders"] isKindOfClass:NSArray.class]) {
+            NSError *saveErr=nil;
+            if(![self.machine saveSettings:@{@"SharedFolders":command[@"SharedFolders"]} error:&saveErr]) {
+                finish(@{@"OK":@NO,@"MountedDrive":self.windowsAgent.mountedDrive?:@"",@"Port":@(self.sharedFolderServer.port),@"VirtioFSState":[self effectiveVirtioFSState],@"SharedFolderTransport":[self effectiveSharedFolderTransport],@"Generation":@(self.virtioFsSharesGeneration),@"Error":saveErr.localizedDescription?:@"Failed to save SharedFolders"});
+                return;
+            }
+            // A diagnostic batch replaces the entire validated array, unlike
+            // the per-folder UI actions which already update HGFS in place.
+            [self.vmwareTools loadConfiguration:self.machine.editableConfiguration];
+            [self refreshSharingToolbarMenu];
+        }
+        [self syncWindowsSharedFoldersWithCompletion:^(BOOL ok,NSString *err){
+            finish(@{@"OK":@(ok),@"MountedDrive":self.windowsAgent.mountedDrive?:@"",@"Port":@(self.sharedFolderServer.port),@"VirtioFSState":[self effectiveVirtioFSState],@"SharedFolderTransport":[self effectiveSharedFolderTransport],@"Generation":@(self.virtioFsSharesGeneration),@"Error":err?:@""});
+        }];return;
+    }
+    if([command[@"Action"] isEqual:@"drop-files"]) {
+        if(!self.machine.windowsGuest){finish(@{@"Error":@"Not a Windows guest."});return;}
+        NSArray *paths=command[@"Paths"];
+        if(![paths isKindOfClass:NSArray.class]||!paths.count){finish(@{@"Error":@"Provide non-empty Paths array."});return;}
+        NSMutableArray<NSURL *> *urls=[NSMutableArray new];
+        for(id p in paths)if([p isKindOfClass:NSString.class]&&[p isAbsolutePath])[urls addObject:[NSURL fileURLWithPath:p]];
+        if(!urls.count){finish(@{@"Error":@"No valid absolute file paths."});return;}
+        [self performWindowsFileDrop:urls completion:^(BOOL ok,NSArray<NSString *> *saved,NSString *err){
+            finish(@{@"OK":@(ok),@"Saved":saved?:@[],@"Error":err?:@""});
+        }];return;
+    }
+    if([command[@"Action"] isEqual:@"install-guest-tools"]) {
+        if(!self.machine.windowsGuest){finish(@{@"Error":@"Not a Windows guest."});return;}
+        [self mountGuestToolsWithCompletion:^(NSString *isoPath,NSUInteger slot,NSError *error){
+            if(error){finish(@{@"Error":error.localizedDescription});return;}
+            finish(@{@"Mounted":@YES,@"Path":isoPath?:@"",@"Slot":@(slot)});
+        }];return;
+    }
+    if([command[@"Action"] isEqual:@"sync-guest-clock"]) {
+        if(!self.machine.windowsGuest){finish(@{@"Error":@"Not a Windows guest."});return;}
+        if(!self.task.running||!self.windowsAgent.isConnected){finish(@{@"OK":@NO,@"Error":@"Windows Guest Agent is not connected."});return;}
+        double ts=[command[@"UnixSeconds"] isKindOfClass:NSNumber.class]?[command[@"UnixSeconds"] doubleValue]:NSDate.date.timeIntervalSince1970;
+        [self.windowsAgent syncClockWithUnixSeconds:ts completion:^(BOOL ok,int64_t driftMs,NSString *err){
+            finish(@{@"OK":@(ok),@"DriftMs":@(driftMs),@"Error":err?:@""});
+        }];return;
+    }
+    if([command[@"Action"] isEqual:@"probe-windows-arch"]) {
+        if(!self.machine.windowsGuest){finish(@{@"Error":@"Not a Windows guest."});return;}
+        if(!self.task.running||!self.control){finish(@{@"Error":@"Virtual machine is not running."});return;}
+        VIMProbeWindowsArchitecture(self.control,^(NSString *arch){
+            finish(@{@"Architecture":arch?:@"",@"Detected":@(arch.length>0)});
+        });return;
+    }
+    if([command[@"Action"] isEqual:@"windows-clipboard-sync"]) {
+        if(!self.machine.windowsGuest){finish(@{@"Error":@"Not a Windows guest."});return;}
+        if([command[@"BypassFocus"] isKindOfClass:NSNumber.class])self.windowsDiagnosticClipboardBypass=[command[@"BypassFocus"] boolValue];
+        NSString *text=command[@"Text"];
+        NSString *pngPath=command[@"ImagePNGPath"];
+        if([text isKindOfClass:NSString.class]) {
+            BOOL sent=[self.windowsAgent sendClipboardText:text orPNGData:nil];
+            finish(@{@"Sent":@(sent),@"Type":@"text",@"Diagnostic":self.windowsAgent.diagnosticState?:@{}});return;
+        }
+        if([pngPath isKindOfClass:NSString.class]&&pngPath.isAbsolutePath) {
+            NSData *png=[NSData dataWithContentsOfFile:pngPath];
+            BOOL sent=png.length?[self.windowsAgent sendClipboardText:nil orPNGData:png]:NO;
+            finish(@{@"Sent":@(sent),@"Type":@"image",@"Bytes":@(png.length),@"Diagnostic":self.windowsAgent.diagnosticState?:@{}});return;
+        }
+        NSPasteboard *pb=NSPasteboard.generalPasteboard;
+        NSString *pbText=[pb stringForType:NSPasteboardTypeString];
+        NSData *pbPNG=[pb dataForType:NSPasteboardTypePNG];
+        finish(@{@"PasteboardText":pbText?:@"",@"PasteboardPNGBytes":@(pbPNG.length),@"Diagnostic":self.windowsAgent.diagnosticState?:@{}});return;
+    }
+    if([command[@"Action"] isEqual:@"windows-exec"]||[command[@"Action"] isEqual:@"guest-exec"]) {
+        if(!self.machine.windowsGuest){finish(@{@"Error":@"Not a Windows guest."});return;}
+        NSDictionary *(^execError)(NSString *)=^NSDictionary *(NSString *msg){
+            return @{@"OK":@NO,@"ExitCode":@(-1),@"TimedOut":@NO,@"Stdout":@"",@"Stderr":@"",@"StdoutEncoding":@"",@"StderrEncoding":@"",@"Error":msg};
+        };
+        if(!self.diagnosticDirectory.length||!self.windowsAgent||!self.windowsAgent.devRpcAllowed){
+            finish(execError(@"Dev Harness RPC requires --guest-diagnostics mode."));return;
+        }
+        if(!self.task.running||!self.windowsAgent.isConnected){
+            finish(execError(@"Windows Guest Agent is not connected."));return;
+        }
+        NSString *cmd=nil;
+        BOOL defaultShell=YES;
+        if([command[@"Command"] isKindOfClass:NSString.class]&&[command[@"Command"] length]) {
+            cmd=command[@"Command"];
+            defaultShell=YES;
+        } else if([command[@"Executable"] isKindOfClass:NSString.class]&&[command[@"Executable"] length]) {
+            id rawArgs=command[@"Arguments"];
+            NSArray *args=@[];
+            if(rawArgs) {
+                if(![rawArgs isKindOfClass:NSArray.class]){finish(execError(@"Invalid Arguments array."));return;}
+                for(id arg in (NSArray *)rawArgs)if(![arg isKindOfClass:NSString.class]){finish(execError(@"Invalid argument."));return;}
+                args=(NSArray *)rawArgs;
+            }
+            cmd=VIMWindowsJoinCommandLine(command[@"Executable"],args);
+            defaultShell=NO;
+        } else {
+            finish(execError(@"Provide non-empty Command or Executable."));return;
+        }
+        if(command[@"Cwd"]&&![command[@"Cwd"] isKindOfClass:NSString.class]){finish(execError(@"Invalid Cwd."));return;}
+        NSString *cwd=command[@"Cwd"];
+        BOOL shell=[command[@"Shell"] isKindOfClass:NSNumber.class]?[command[@"Shell"] boolValue]:defaultShell;
+        BOOL elevated=[command[@"Elevated"] isKindOfClass:NSNumber.class]?[command[@"Elevated"] boolValue]:NO;
+        NSInteger timeoutMs=[command[@"TimeoutMs"] isKindOfClass:NSNumber.class]?[command[@"TimeoutMs"] integerValue]:60000;
+        [self.windowsAgent executeDevCommand:cmd cwd:cwd shell:shell elevated:elevated timeoutMs:timeoutMs completion:^(NSDictionary<NSString *,id> *result){
+            finish(result);
+        }];return;
+    }
+    if([command[@"Action"] isEqual:@"windows-stage-http"]) {
+        if(!self.machine.windowsGuest){finish(@{@"Error":@"Not a Windows guest."});return;}
+        NSDictionary *(^stageError)(NSString *)=^NSDictionary *(NSString *msg){
+            return @{@"OK":@NO,@"Bytes":@0,@"Sha256":@"",@"Dest":@"",@"Error":msg};
+        };
+        if(!self.diagnosticDirectory.length||!self.windowsAgent||!self.windowsAgent.devRpcAllowed){
+            finish(stageError(@"Dev Harness RPC requires --guest-diagnostics mode."));return;
+        }
+        if(!self.task.running||!self.windowsAgent.isConnected){
+            finish(stageError(@"Windows Guest Agent is not connected."));return;
+        }
+        id rawURL=command[@"URL"]?:command[@"Url"];
+        id rawDest=command[@"Dest"];
+        id rawSha=command[@"Sha256"]?:command[@"SHA256"];
+        if(![rawURL isKindOfClass:NSString.class]||![rawDest isKindOfClass:NSString.class]){
+            finish(stageError(@"Provide URL and Dest strings."));return;
+        }
+        if(rawSha&&![rawSha isKindOfClass:NSString.class]){
+            finish(stageError(@"Invalid Sha256 string."));return;
+        }
+        NSInteger timeoutMs=[command[@"TimeoutMs"] isKindOfClass:NSNumber.class]?[command[@"TimeoutMs"] integerValue]:120000;
+        [self.windowsAgent stageHTTPURL:rawURL destination:rawDest sha256:rawSha timeoutMs:timeoutMs completion:^(NSDictionary<NSString *,id> *result){
+            finish(result);
+        }];return;
+    }
+    if([command[@"Action"] isEqual:@"windows-query-events"]) {
+        if(!self.machine.windowsGuest){finish(@{@"Error":@"Not a Windows guest."});return;}
+        NSDictionary *(^eventsError)(NSString *)=^NSDictionary *(NSString *msg){
+            return @{@"OK":@NO,@"Log":@"",@"Count":@0,@"Events":@[],@"Error":msg};
+        };
+        if(!self.diagnosticDirectory.length||!self.windowsAgent||!self.windowsAgent.devRpcAllowed){
+            finish(eventsError(@"Dev Harness RPC requires --guest-diagnostics mode."));return;
+        }
+        if(!self.task.running||!self.windowsAgent.isConnected){
+            finish(eventsError(@"Windows Guest Agent is not connected."));return;
+        }
+        if(command[@"Log"]&&![command[@"Log"] isKindOfClass:NSString.class]){
+            finish(eventsError(@"Invalid Log string."));return;
+        }
+        NSString *logName=[command[@"Log"] length]?command[@"Log"]:@"System";
+        NSInteger maxCount=[command[@"MaxCount"] isKindOfClass:NSNumber.class]?[command[@"MaxCount"] integerValue]:20;
+        NSInteger timeoutMs=[command[@"TimeoutMs"] isKindOfClass:NSNumber.class]?[command[@"TimeoutMs"] integerValue]:30000;
+        [self.windowsAgent queryEventLog:logName maxCount:maxCount timeoutMs:timeoutMs completion:^(NSDictionary<NSString *,id> *result){
+            finish(result);
+        }];return;
+    }
+    if([command[@"Action"] isEqual:@"windows-install-driver"]) {
+        if(!self.machine.windowsGuest){finish(@{@"Error":@"Not a Windows guest."});return;}
+        NSDictionary *(^installError)(NSString *)=^NSDictionary *(NSString *msg){
+            return @{@"OK":@NO,@"ExitCode":@(-1),@"TimedOut":@NO,@"NeedsReboot":@NO,@"Output":@"",@"Error":msg};
+        };
+        if(!self.diagnosticDirectory.length||!self.windowsAgent||!self.windowsAgent.devRpcAllowed){
+            finish(installError(@"Dev Harness RPC requires --guest-diagnostics mode."));return;
+        }
+        if(!self.task.running||!self.windowsAgent.isConnected){
+            finish(installError(@"Windows Guest Agent is not connected."));return;
+        }
+        id rawInf=command[@"Inf"]?:command[@"INF"];
+        id rawCert=command[@"Cert"];
+        if(![rawInf isKindOfClass:NSString.class]||![rawInf length]){
+            finish(installError(@"Provide non-empty Inf string."));return;
+        }
+        if(rawCert&&![rawCert isKindOfClass:NSString.class]){
+            finish(installError(@"Invalid Cert string."));return;
+        }
+        BOOL elevated=[command[@"Elevated"] isKindOfClass:NSNumber.class]?[command[@"Elevated"] boolValue]:YES;
+        NSInteger timeoutMs=[command[@"TimeoutMs"] isKindOfClass:NSNumber.class]?[command[@"TimeoutMs"] integerValue]:180000;
+        [self.windowsAgent installDriverINF:rawInf certPath:rawCert elevated:elevated timeoutMs:timeoutMs completion:^(NSDictionary<NSString *,id> *result){
+            finish(result);
+        }];return;
     }
     if([command[@"Action"] isEqual:@"stage-probe"]) {
         NSURL *input=[NSURL fileURLWithPath:[self.diagnosticDirectory stringByAppendingPathComponent:@"Transfer.bin"]];
@@ -4046,6 +5563,25 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }];return;
     }
     NSString *path=command[@"Executable"];NSArray *arguments=command[@"Arguments"];
+    if(self.machine.windowsGuest) {
+        NSDictionary *(^execError)(NSString *)=^NSDictionary *(NSString *msg){
+            return @{@"OK":@NO,@"ExitCode":@(-1),@"TimedOut":@NO,@"Stdout":@"",@"Stderr":@"",@"StdoutEncoding":@"",@"StderrEncoding":@"",@"Error":msg};
+        };
+        if(![path isKindOfClass:NSString.class]||!path.length||![arguments isKindOfClass:NSArray.class]){finish(execError(@"Invalid command"));return;}
+        for(id argument in arguments)if(![argument isKindOfClass:NSString.class]){finish(execError(@"Invalid argument"));return;}
+        if(command[@"PrivateInput"]){finish(execError(@"PrivateInput is not supported for Windows Dev Harness exec."));return;}
+        if(!self.diagnosticDirectory.length||!self.windowsAgent||!self.windowsAgent.devRpcAllowed){finish(execError(@"Dev Harness RPC requires --guest-diagnostics mode."));return;}
+        if(!self.task.running||!self.windowsAgent.isConnected){finish(execError(@"Windows Guest Agent is not connected."));return;}
+        if(command[@"Cwd"]&&![command[@"Cwd"] isKindOfClass:NSString.class]){finish(execError(@"Invalid Cwd."));return;}
+        NSString *cmdLine=VIMWindowsJoinCommandLine(path,arguments);
+        NSString *cwd=command[@"Cwd"];
+        BOOL shell=[command[@"Shell"] isKindOfClass:NSNumber.class]?[command[@"Shell"] boolValue]:NO;
+        BOOL elevated=[command[@"Elevated"] isKindOfClass:NSNumber.class]?[command[@"Elevated"] boolValue]:NO;
+        NSInteger timeoutMs=[command[@"TimeoutMs"] isKindOfClass:NSNumber.class]?[command[@"TimeoutMs"] integerValue]:60000;
+        [self.windowsAgent executeDevCommand:cmdLine cwd:cwd shell:shell elevated:elevated timeoutMs:timeoutMs completion:^(NSDictionary<NSString *,id> *result){
+            finish(result);
+        }];return;
+    }
     if(![path isKindOfClass:NSString.class]||!path.isAbsolutePath||![arguments isKindOfClass:NSArray.class]){finish(@{@"Error":@"Invalid command"});return;}
     for(id argument in arguments)if(![argument isKindOfClass:NSString.class]){finish(@{@"Error":@"Invalid argument"});return;}
     NSData *standardInput=nil;
@@ -4252,9 +5788,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 - (void)refreshGuestStatus {
     if(self.machine.windowsGuest) {
-        self.guestStatus.stringValue=self.vmwareTools.connected?
-            VIMLocalized(@"session.vmware-tools-connected", @"VMware Tools connected"):
-            VIMLocalized(@"session.vmware-tools-disconnected", @"VMware Tools disconnected");
+        if(self.windowsAgent.isConnected) {
+            self.guestIPAddresses=self.windowsAgent.guestIPAddresses;
+            NSString *ip=self.guestIPAddresses.firstObject;
+            self.guestStatus.stringValue=ip.length?[NSString stringWithFormat:VIMLocalized(@"session.running-with-ip", @"Running (%@)"),ip]:VIMLocalized(@"session.running", @"Running");
+        } else {
+            self.guestStatus.stringValue=self.vmwareTools.connected?
+                VIMLocalized(@"session.vmware-tools-connected", @"VMware Tools connected"):
+                VIMLocalized(@"session.vmware-tools-disconnected", @"VMware Tools disconnected");
+        }
         return;
     }
     if(self.guestPending||self.preparing||self.shutdownRequested||self.relaunchForGraphics||!self.task.running)return;
@@ -4841,7 +6383,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         for(id interface in report[@"NetworkInterfaces"])if([interface isKindOfClass:NSDictionary.class]&&[interface[@"MACAddress"] isKindOfClass:NSString.class]&&[interface[@"MACAddress"] caseInsensitiveCompare:mac]==NSOrderedSame) {
             for(id address in [interface[@"Addresses"] isKindOfClass:NSArray.class]?interface[@"Addresses"]:@[])
                 if(VIMNetworkUsableIPv4(address)&&![addresses containsObject:address])[addresses addObject:address];
-        }self.guestIPAddresses=addresses;
+        }
+        self.guestIPAddresses=addresses;
     } else if(!error&&[report[@"Network"] isKindOfClass:NSDictionary.class]) {
         NSMutableArray *addresses=[NSMutableArray new];
         for(id value in [report[@"Network"] allValues])if([value isKindOfClass:NSDictionary.class]) {
@@ -5292,32 +6835,113 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         } else selected(observed,failure);
     }];
 }
+- (void)flushInputWaitingForPointer {
+    NSArray<dispatch_block_t> *waiting=self.inputWaitingForPointer;
+    self.inputWaitingForPointer=nil;
+    for(dispatch_block_t sendInput in waiting)sendInput();
+}
+- (void)retirePointerSelection {
+    self.inputGeneration++;
+    self.statusPending=NO;
+    self.pointerDeviceSynced=NO;
+    [self flushInputWaitingForPointer];
+}
+- (void)dispatchInputEvents:(NSArray<NSDictionary *> *)dispatchEvents
+                   observer:(void (^)(CFTimeInterval,NSError *))observer
+                       done:(void (^)(void))done {
+    if(!self.task.running||self.isPaused){if(done)done();return;}
+    __weak VIMSession *weakSelf=self;
+    void (^sendInput)(void)=^{
+        VIMSession *session=weakSelf;
+        if(!session||!session.task.running||session.isPaused){if(done)done();return;}
+        CFTimeInterval inputQueued=observer?CACurrentMediaTime():0;
+        [session.control execute:@"input-send-event" arguments:@{@"events":dispatchEvents} completion:^(id result,NSError *error){
+            if(observer)observer(inputQueued,error);
+            BOOL suppressPausedErr=(session.isPaused||session.pauseTransitionPending)&&
+                [error.localizedDescription localizedCaseInsensitiveContainsString:@"VM not running"];
+            if(error && session.task.running && !suppressPausedErr)session.status.stringValue=error.localizedDescription;
+            if(done)done();
+        }];
+    };
+    // Until selection finishes, keep later events (especially the
+    // matching button-up) behind the first press on the main thread.
+    if(self.inputWaitingForPointer) {
+        [self.inputWaitingForPointer addObject:sendInput];
+        return;
+    }
+    // Guest USB PnP can activate usb-mouse after usb-tablet, stealing
+    // button events. Ensure the active pointer matches the current mode
+    // before delivering the first click after boot.
+    if(!self.pointerDeviceSynced&&[self supportsRelativeMouse]&&!self.displayView.relativeMouseMode) {
+        for(NSDictionary *event in dispatchEvents) {
+            if(![event[@"type"] isEqual:@"btn"]||![event[@"data"][@"down"] boolValue])continue;
+            self.pointerDeviceSynced=YES;
+            self.inputWaitingForPointer=[NSMutableArray arrayWithObject:sendInput];
+            [self selectPointerDeviceWithCompletion:^{[weakSelf flushInputWaitingForPointer];}];
+            return;
+        }
+    }
+    sendInput();
+}
+- (void)updateInputCoalescerInterval {
+    if(!self.inputCoalescer)return;
+    uint32_t hz=self.displayView?[self.displayView currentHostRefreshHz]:0;
+    if(hz<24||hz>240) {
+        uint32_t mhz=60000u;
+        VIMScreenRefreshPeriodNs(self.window.screen?:NSScreen.mainScreen,&mhz);
+        hz=(mhz+500)/1000;
+    }
+    NSTimeInterval normalInterval=(hz>=24&&hz<=240)?MAX(0.004,MIN(0.0167,0.5/(double)hz)):0.004;
+    if(self.displayView.relativeMouseMode) {
+        self.inputCoalescer.minDispatchInterval=MIN(normalInterval,0.004);
+    } else {
+        self.inputCoalescer.minDispatchInterval=normalInterval;
+    }
+}
+- (VIMInputCoalescer *)ensureInputCoalescer {
+    if(!self.inputCoalescer) {
+        VIMInputCoalescer *coalescer=[VIMInputCoalescer new];
+        self.inputCoalescer=coalescer;
+        [self updateInputCoalescerInterval];
+        __weak VIMSession *weakSelf=self;
+        coalescer.dispatchHandler=^(NSArray<NSDictionary *> *dispatchEvents,void (^done)(void)){
+            VIMSession *session=weakSelf;
+            if(!session){done();return;}
+            [session dispatchInputEvents:dispatchEvents observer:nil done:done];
+        };
+    }
+    return self.inputCoalescer;
+}
 - (void)installInputHandler {
     __weak VIMSession *weakSelf=self;
     VIMInputCoalescer *coalescer=[self ensureInputCoalescer];
     self.displayView.inputHandler=^(NSArray *events){
-        if(!weakSelf.task.running||weakSelf.inputCoalescer!=coalescer||weakSelf.isPaused||weakSelf.pauseTransitionPending)return;
-        if(weakSelf.firmwareBootTimer) {
+        VIMSession *session=weakSelf;
+        if(!session||!session.task.running||session.inputCoalescer!=coalescer||session.isPaused||session.pauseTransitionPending||session.expressInputLocked)return;
+        if(session.firmwareBootTimer) {
             for(NSDictionary *ev in events) {
-                if([ev[@"type"] isEqual:@"key"]) {
-                    [weakSelf.firmwareBootTimer invalidate];weakSelf.firmwareBootTimer=nil;break;
+                NSString *type=ev[@"type"];
+                if([type isEqual:@"key"]||[type isEqual:@"btn"]) {
+                    [session stopBootMenuKeyInjection];
+                    break;
                 }
             }
         }
-        if([weakSelf.lastRunState isEqual:@"suspended"]) {
-            if(weakSelf.wakePending)return;
-            weakSelf.wakePending=YES;
-            [weakSelf.control execute:@"system_wakeup" arguments:@{} completion:^(id result,NSError *error){
-                weakSelf.wakePending=NO;
+        if([session.lastRunState isEqual:@"suspended"]) {
+            if(session.wakePending)return;
+            session.wakePending=YES;
+            [session.control execute:@"system_wakeup" arguments:@{} completion:^(id result,NSError *error){
+                VIMSession *s=weakSelf;if(!s)return;
+                s.wakePending=NO;
                 if(!error) {
-                    weakSelf.lastRunState=nil;
-                    [weakSelf.displayView releasePressedKeys];
-                    [weakSelf refreshRunState];
-                } else weakSelf.status.stringValue=error.localizedDescription;
+                    s.lastRunState=nil;
+                    [s.displayView releasePressedKeys];
+                    [s refreshRunState];
+                } else s.status.stringValue=error.localizedDescription;
             }];
             return;
         }
-        NSUInteger trim=weakSelf.tabletTrim;
+        NSUInteger trim=session.machine.windowsGuest?0:session.tabletTrim;
         if(trim) {
             // IOHIDEventDriver splits its removal percentage between both
             // ends of the tablet range. An installed override may be zero.
@@ -5336,65 +6960,16 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
             if(calibrated)events=calibrated;
         }
+        void (^observer)(CFTimeInterval,NSError *)=session.displayView.diagnosticInputObserver;
+        if(observer) {
+            // Preserve 1:1 immediate dispatch for diagnostic input observers
+            // without coalescing, delay, or coordinate skew.
+            [coalescer flushNow];
+            [session dispatchInputEvents:events observer:observer done:nil];
+            return;
+        }
         [coalescer enqueueEvents:events];
     };
-}
-- (void)flushInputWaitingForPointer {
-    NSArray<dispatch_block_t> *waiting=self.inputWaitingForPointer;
-    self.inputWaitingForPointer=nil;
-    for(dispatch_block_t sendInput in waiting)sendInput();
-}
-- (void)retirePointerSelection {
-    self.inputGeneration++;
-    self.statusPending=NO;
-    self.pointerDeviceSynced=NO;
-    [self flushInputWaitingForPointer];
-}
-- (VIMInputCoalescer *)ensureInputCoalescer {
-    if(!self.inputCoalescer) {
-        VIMInputCoalescer *coalescer=[VIMInputCoalescer new];
-        __weak VIMSession *weakSelf=self;
-        coalescer.dispatchHandler=^(NSArray<NSDictionary *> *dispatchEvents,void (^done)(void)){
-            VIMSession *session=weakSelf;
-            if(!session.task.running||session.isPaused){done();return;}
-            void (^sendInput)(void)=^{
-                VIMSession *session=weakSelf;
-                if(!session.task.running||session.isPaused){done();return;}
-                void (^observer)(CFTimeInterval,NSError *)=session.displayView.diagnosticInputObserver;
-                CFTimeInterval inputQueued=observer?CACurrentMediaTime():0;
-                [session.control execute:@"input-send-event" arguments:@{@"events":dispatchEvents} completion:^(id result,NSError *error){
-                    if(observer)observer(inputQueued,error);
-                    BOOL suppressPausedErr = (session.isPaused || session.pauseTransitionPending) &&
-                        [error.localizedDescription localizedCaseInsensitiveContainsString:@"VM not running"];
-                    if(error && session.task.running && !suppressPausedErr) {
-                        session.status.stringValue=error.localizedDescription;
-                    }
-                    done();
-                }];
-            };
-            // Until selection finishes, keep later events (especially the
-            // matching button-up) behind the first press on the main thread.
-            if(session.inputWaitingForPointer) {
-                [session.inputWaitingForPointer addObject:sendInput];
-                return;
-            }
-            // Guest USB PnP can activate usb-mouse after usb-tablet, stealing
-            // button events. Ensure the active pointer matches the current mode
-            // before delivering the first click after boot.
-            if(!session.pointerDeviceSynced&&[session supportsRelativeMouse]&&!session.displayView.relativeMouseMode) {
-                for(NSDictionary *event in dispatchEvents) {
-                    if(![event[@"type"] isEqual:@"btn"]||![event[@"data"][@"down"] boolValue])continue;
-                    session.pointerDeviceSynced=YES;
-                    session.inputWaitingForPointer=[NSMutableArray arrayWithObject:sendInput];
-                    [session selectPointerDeviceWithCompletion:^{[weakSelf flushInputWaitingForPointer];}];
-                    return;
-                }
-            }
-            sendInput();
-        };
-        self.inputCoalescer=coalescer;
-    }
-    return self.inputCoalescer;
 }
 - (void)applyRunState:(NSString *)state {
     if(![state isKindOfClass:NSString.class]||!state.length)return;
@@ -5577,9 +7152,6 @@ static NSString *VIMWindowsVMwareToolsISOPathForGuest(NSString *guest,NSString *
     }
     return nil;
 }
-static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
-    return VIMWindowsVMwareToolsISOPathForGuest(@"winxp",nil);
-}
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if(item.action==@selector(startAgain:)){item.state=self.task.running?NSControlStateValueOn:NSControlStateValueOff;return !self.task.running;}
     if(item.action==@selector(resetMachine:))return self.task.running&&!self.forceResetRequested;
@@ -5598,31 +7170,46 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         }
         return !self.forceResetRequested&&!self.preparing;
     }
+    if(item.action==@selector(restartToBIOSBootMenu:)) {
+        item.title=self.task.running?VIMLocalized(@"session.restart-to-bios-boot-menu", @"Restart to BIOS Boot Menu…"):VIMLocalized(@"menu.start-to-bios-boot-menu", @"Start to BIOS Boot Menu…");
+        return !self.expressInputLocked&&self.machine.windowsGuest&&!self.networkStarting&&!self.forceResetRequested&&!self.preparing;
+    }
+    if(item.action==@selector(retryWindowsSharedFolders:)) {
+        if(!self.machine.windowsGuest||!self.task.running||self.windowsSharesSyncInFlight)return NO;
+        if([[self effectiveSharedFolderTransport] isEqual:@"virtiofs"])return self.windowsAgent.isConnected;
+        return self.windowsAgent.isConnected&&self.networkLinkConnected&&[VIMNetworkMode(self.machine.configuration) isEqual:@"shared"];
+    }
+    if(item.action==@selector(revealSharedFolderFromMenu:)) {
+        return [item.representedObject isKindOfClass:NSString.class]&&[NSFileManager.defaultManager fileExistsAtPath:item.representedObject];
+    }
+    if(item.action==@selector(addSharedFolderQuickAction:)) {
+        return self.machine.windowsGuest;
+    }
     if(item.action==@selector(takeScreenshot:))return self.task.running&&!self.preparing;
-    if(item.action==@selector(sendForceQuitKey:)||item.action==@selector(sendMenuShortcut:))return self.task.running&&!self.preparing&&!self.isPaused&&!self.pauseTransitionPending;
-    if([@[@"undo:",@"cut:",@"copy:",@"paste:",@"selectAll:"] containsObject:NSStringFromSelector(item.action)])return self.task.running&&!self.isPaused&&!self.pauseTransitionPending;
-    if(item.action==@selector(shutdown:))return self.task.running&&self.shutdownButton.enabled&&!self.preparing&&!self.shutdownRequested;
+    if(item.action==@selector(sendForceQuitKey:)||item.action==@selector(sendMenuShortcut:))return !self.expressInputLocked&&self.task.running&&!self.preparing&&!self.isPaused&&!self.pauseTransitionPending;
+    if([@[@"undo:",@"cut:",@"copy:",@"paste:",@"selectAll:"] containsObject:NSStringFromSelector(item.action)])return !self.expressInputLocked&&self.task.running&&!self.isPaused&&!self.pauseTransitionPending;
+    if(item.action==@selector(shutdown:))return self.task.running&&self.shutdownButton.enabled&&!self.preparing&&!self.startupCoordinationPending&&!self.shutdownRequested;
     if(item.action==@selector(forceStop:))return self.task.running;
     if(item.action==@selector(togglePause:)) {
         BOOL paused=self.isPaused;
         item.title=paused?VIMLocalized(@"menu.resume", @"Resume"):VIMLocalized(@"menu.pause", @"Pause");
         item.image=VIMSystemSymbolImage(paused?@"play.fill":@"pause.fill",item.title);
         item.state=paused?NSControlStateValueOn:NSControlStateValueOff;
-        return self.task.running&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+        return self.task.running&&!self.preparing&&!self.startupCoordinationPending&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
     }
     if(item.action==@selector(pauseMachine:)) {
-        return self.task.running&&!self.isPaused&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+        return self.task.running&&!self.isPaused&&!self.preparing&&!self.startupCoordinationPending&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
     }
     if(item.action==@selector(resumeMachine:)) {
-        return self.task.running&&self.isPaused&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
-    }
-    if(item.action==@selector(toggleRelativeMouse:)) {
-        item.state=self.displayView.relativeMouseMode?NSControlStateValueOn:NSControlStateValueOff;
-        return self.task.running&&[self supportsRelativeMouse];
+        return self.task.running&&self.isPaused&&!self.preparing&&!self.startupCoordinationPending&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
     }
     if(item.action==@selector(toggleUSBDevice:))return self.task.running&&self.shutdownButton.enabled;
     if(item.action==@selector(copyGuestIPAddress:))return self.task.running&&self.networkLinkConnected&&[self.guestIPAddresses containsObject:item.representedObject];
-    if(item.action==@selector(ejectOpticalMedia:))return !self.mediaChangePending&&[self.class imageRecordForMachine:self.machine slot:[item.representedObject unsignedIntegerValue]]!=nil;
+    if(item.action==@selector(ejectOpticalMedia:)) {
+        NSUInteger slot=[item.representedObject unsignedIntegerValue];
+        if(self.expressInputLocked&&slot==0)return NO;
+        return !self.mediaChangePending&&[self.class imageRecordForMachine:self.machine slot:slot]!=nil;
+    }
     if(item.action==@selector(installWindowsVMwareTools:)||item.action==@selector(insertXPWindowsVMwareToolsISO:)) {
         NSString *guest=self.machine.guest;
         NSString *arch=self.windowsRuntimeArchitecture?:VIMKnownWindowsArchitecture(guest,self.machine.configuration);
@@ -5654,11 +7241,27 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         item.state=[self.displayScalingFilter isEqual:item.representedObject]?NSControlStateValueOn:NSControlStateValueOff;
         return YES;
     }
+    if(item.action==@selector(changeDisplayRefreshRate:)) {
+        item.state=[self.displayRefreshRate isEqual:item.representedObject]?NSControlStateValueOn:NSControlStateValueOff;
+        return self.machine.windowsGuest;
+    }
+    if(item.action==@selector(toggleDynamicResolution:)) {
+        item.state=self.dynamicResolutionEnabled?NSControlStateValueOn:NSControlStateValueOff;
+        return self.machine.windowsGuest;
+    }
+    if(item.action==@selector(resetToRecommendedWindowSize:)) {
+        return self.window!=nil&&!(self.window.styleMask&NSWindowStyleMaskFullScreen);
+    }
+    if(item.action==@selector(togglePerformanceHUD:))return VIMPerformanceHUDEnabled()&&self.task.running&&!self.preparing;
+    if(item.action==@selector(showSnapshots:))return VIMSnapshotsEnabled();
     if(item.action==@selector(showGuestDiagnostics:))return YES;
     BOOL idle=self.task.running&&!self.preparing&&!self.preparationRequested&&!self.guestPending&&!self.relaunchForGraphics;
     BOOL recorded=[NSFileManager.defaultManager fileExistsAtPath:[self.machine.URL URLByAppendingPathComponent:@"State/GuestInstallation.plist"].path];
     if(item.action==@selector(checkGraphicsSetup:))return idle&&recorded;
     if(item.action==@selector(finishGraphicsSetup:))return idle&&VIMIsModernGuest(self.machine.guest);
+    if(item.action==@selector(downloadApps:)||item.action==@selector(showSSHSettings:))return !self.machine.windowsGuest;
+    if(item.action==@selector(showSharingSettings:))return YES;
+    if(item.action==@selector(installGuestTools:))return self.machine.windowsGuest&&self.task.running&&!self.preparing;
     return YES;
 }
 - (void)menuWillOpen:(NSMenu *)menu {
@@ -5785,16 +7388,115 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
         off.representedObject=@{@"Input":@(input),@"UID":@"disabled"};off.state=[selected isEqual:@"disabled"]?NSControlStateValueOn:NSControlStateValueOff;
         [self refreshAudioChoices];return;
     }
+    if([kind isEqual:@"Sharing"]) {
+        if(!self.machine.windowsGuest) {
+            [self addDeviceItem:VIMLocalized(@"menu.file-sharing", @"File Sharing…") action:@selector(showSharingSettings:) toMenu:menu];
+            [self addDeviceItem:VIMLocalized(@"menu.remote-login", @"Remote Login…") action:@selector(showSSHSettings:) toMenu:menu];
+            return;
+        }
+        NSString *netMode=VIMNetworkMode(self.task.running?self.machine.configuration:config);
+        BOOL isSharedNet=[netMode isEqual:@"shared"];
+        NSArray *folders=VIMActiveWindowsShares(config);
+        NSString *vfsState=[self effectiveVirtioFSState];
+        NSString *transport=[self effectiveSharedFolderTransport];
+        BOOL usingVirtioFS=[transport isEqual:@"virtiofs"];
+        NSString *statusTitle=nil;
+        NSString *statusSymbol=nil;
+        if(self.task.running&&usingVirtioFS) {
+            if([vfsState isEqual:@"active"]) {
+                NSString *drive=self.windowsAgent.mountedDrive.length?self.windowsAgent.mountedDrive:@"Z:";
+                statusTitle=folders.count==1
+                    ?[NSString stringWithFormat:VIMLocalized(@"session.sharing.mounted-virtiofs-one", @"Mounted as %@ (1 folder · VirtIO-FS)"),drive]
+                    :[NSString stringWithFormat:VIMLocalized(@"session.sharing.mounted-virtiofs-many", @"Mounted as %@ (%lu folders · VirtIO-FS)"),drive,(unsigned long)folders.count];
+                statusSymbol=@"externaldrive.connected.to.line.below";
+            } else if([vfsState isEqual:@"idle"]) {
+                statusTitle=VIMLocalized(@"session.sharing.no-folders", @"No Shared Folders Configured");
+            } else {
+                statusTitle=VIMLocalized(@"session.sharing.starting-virtiofs", @"Starting Shared Folders…");
+                statusSymbol=@"clock";
+            }
+        } else if(self.task.running&&[transport isEqual:@"none"]) {
+            NSString *reason=[self effectiveVirtioFSReason];
+            if([reason isEqual:@"missing-kb4474419"]) {
+                statusTitle=VIMLocalized(@"session.sharing.virtiofs-needs-updates", @"Fast shared folders need Windows 7 updates");
+            } else if([reason isEqual:@"guest-tools-outdated"]||[reason isEqual:@"winfsp-not-installed"]||
+                      [reason isEqual:@"service-not-installed"]||[reason isEqual:@"viofs-driver-missing"]) {
+                statusTitle=VIMLocalized(@"session.sharing.virtiofs-needs-tools", @"Install or update Guest Tools for fast shared folders");
+            } else {
+                statusTitle=VIMLocalized(@"session.sharing.virtiofs-unavailable", @"Fast shared folders unavailable");
+            }
+            statusSymbol=@"exclamationmark.triangle";
+        } else if(!self.virtioFsDeviceAttached&&!isSharedNet) {
+            statusTitle=VIMLocalized(@"session.sharing.requires-shared-network", @"Shared folders (Z:) require Shared Network");
+            statusSymbol=@"exclamationmark.triangle";
+        } else if(self.task.running&&!usingVirtioFS&&!isSharedNet) {
+            statusTitle=VIMLocalized(@"session.sharing.requires-shared-network", @"Shared folders (Z:) require Shared Network");
+            statusSymbol=@"exclamationmark.triangle";
+        } else if(self.task.running&&!usingVirtioFS&&!self.networkLinkConnected) {
+            statusTitle=VIMLocalized(@"session.sharing.network-disconnected", @"Network is disconnected — Z: unavailable");
+            statusSymbol=@"wifi.slash";
+        } else if(self.task.running&&!self.windowsAgent.isConnected) {
+            statusTitle=VIMLocalized(@"session.sharing.agent-not-connected", @"Install Guest Tools to mount Z: automatically");
+            statusSymbol=@"info.circle";
+        } else if(self.task.running&&self.windowsAgent.mountedDrive.length) {
+            statusTitle=folders.count==1
+                ?[NSString stringWithFormat:VIMLocalized(@"session.sharing.mounted-drive-one", @"Mounted as %@ (1 folder)"),self.windowsAgent.mountedDrive]
+                :[NSString stringWithFormat:VIMLocalized(@"session.sharing.mounted-drive-many", @"Mounted as %@ (%lu folders)"),self.windowsAgent.mountedDrive,(unsigned long)folders.count];
+            statusSymbol=@"externaldrive.connected.to.line.below";
+        } else if(self.task.running&&self.windowsSharesLastError.length&&folders.count>0) {
+            statusTitle=[NSString stringWithFormat:VIMLocalized(@"session.sharing.mount-failed", @"Mount failed: %@"),self.windowsSharesLastError];
+            statusSymbol=@"exclamationmark.triangle";
+        } else if(!folders.count) {
+            statusTitle=VIMLocalized(@"session.sharing.no-folders", @"No Shared Folders Configured");
+        } else {
+            statusTitle=VIMLocalized(@"session.sharing.ready", @"Shared Folders Ready");
+        }
+        NSMenuItem *statusItem=[self addDeviceItem:statusTitle action:nil toMenu:menu];
+        statusItem.enabled=NO;
+        if(statusSymbol.length)statusItem.image=[NSImage imageWithSystemSymbolName:statusSymbol accessibilityDescription:nil];
+        if(folders.count) {
+            [menu addItem:NSMenuItem.separatorItem];
+            for(NSDictionary *folder in folders) {
+                if(![folder isKindOfClass:NSDictionary.class])continue;
+                NSString *name=[folder[@"Name"] isKindOfClass:NSString.class]?folder[@"Name"]:@"";
+                NSString *folderPath=[folder[@"Path"] isKindOfClass:NSString.class]?folder[@"Path"]:@"";
+                if(!name.length||!folderPath.length)continue;
+                BOOL readOnly=[folder[@"ReadOnly"] boolValue];
+                NSString *itemTitle=readOnly
+                    ?[NSString stringWithFormat:VIMLocalized(@"session.sharing.folder-readonly", @"%@ (Read-Only)"),name]
+                    :name;
+                NSMenuItem *entry=[self addDeviceItem:itemTitle action:@selector(revealSharedFolderFromMenu:) toMenu:menu];
+                entry.representedObject=folderPath;
+                entry.toolTip=folderPath;
+                entry.image=[NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:nil];
+            }
+        }
+        [menu addItem:NSMenuItem.separatorItem];
+        if(self.task.running&&(usingVirtioFS||isSharedNet)&&folders.count>0) {
+            NSMenuItem *retry=[self addDeviceItem:VIMLocalized(@"session.sharing.retry-mount", @"Reconnect Shared Folders (Z:)") action:@selector(retryWindowsSharedFolders:) toMenu:menu];
+            retry.image=[NSImage imageWithSystemSymbolName:@"arrow.clockwise" accessibilityDescription:nil];
+        }
+        NSMenuItem *addItem=[self addDeviceItem:VIMLocalized(@"session.sharing.add-folder", @"Add Shared Folder…") action:@selector(addSharedFolderQuickAction:) toMenu:menu];
+        addItem.image=[NSImage imageWithSystemSymbolName:@"folder.badge.plus" accessibilityDescription:nil];
+        NSMenuItem *hgfs=[self addDeviceItem:@"VMware Tools" action:nil toMenu:menu];
+        hgfs.submenu=[self deviceMenuForKind:@"SharedFolders"];
+        [self addDeviceItem:VIMLocalized(@"session.sharing.open-settings", @"Open Sharing Settings…") action:@selector(showSharingSettings:) toMenu:menu];
+        return;
+    }
     if([kind isEqual:@"Keyboard"]) {
         NSArray *shortcuts=self.machine.windowsGuest?
             @[@[@"Ctrl–Alt–Delete",@[@"ctrl",@"alt",@"delete"]],
-              @[@"Ctrl–Shift–Esc (Task Manager)",@[@"ctrl",@"shift",@"esc"]],
-              @[@"Windows Key",@[@"meta_l"]],
+              @[VIMLocalized(@"session.shortcut.task-manager", @"Ctrl–Shift–Esc (Task Manager)"),@[@"ctrl",@"shift",@"esc"]],
+              @[VIMLocalized(@"session.shortcut.windows-key", @"Windows Key"),@[@"meta_l"]],
               @[@"Alt–Tab",@[@"alt",@"tab"]],
               @[@"Alt–F4",@[@"alt",@"f4"]],
-              @[@"Win–D (Desktop)",@[@"meta_l",@"d"]],
-              @[@"Win–R (Run)",@[@"meta_l",@"r"]],
-              @[@"Win–E (Explorer)",@[@"meta_l",@"e"]]]:
+              @[VIMLocalized(@"session.shortcut.desktop", @"Win–D (Desktop)"),@[@"meta_l",@"d"]],
+              @[VIMLocalized(@"session.shortcut.run", @"Win–R (Run)"),@[@"meta_l",@"r"]],
+              @[VIMLocalized(@"session.shortcut.explorer", @"Win–E (Explorer)"),@[@"meta_l",@"e"]],
+              @[VIMLocalized(@"session.shortcut.lock-screen", @"Win–L (Lock)"),@[@"meta_l",@"l"]],
+              @[VIMLocalized(@"session.shortcut.print-screen", @"Print Screen"),@[@"print"]],
+              @[VIMLocalized(@"session.shortcut.insert", @"Insert"),@[@"insert"]],
+              @[VIMLocalized(@"session.shortcut.context-menu", @"Context Menu"),@[@"menu"]]]:
             @[@[@"Command–Option–Escape",@[@"meta_l",@"alt",@"esc"]],
             @[@"Command–Tab",@[@"meta_l",@"tab"]],@[@"Command–Space",@[@"meta_l",@"spc"]],
             @[@"Control–Command–Q",@[@"ctrl",@"meta_l",@"q"]],@[VIMLocalized(@"session.control-up-arrow", @"Control–Up Arrow"),@[@"ctrl",@"up"]],
@@ -5802,7 +7504,6 @@ static NSString *VIMWindowsXPVMwareToolsISOPath(void) {
             @[VIMLocalized(@"session.control-right-arrow", @"Control–Right Arrow"),@[@"ctrl",@"right"]],@[@"Shift–Command–3",@[@"shift",@"meta_l",@"3"]],
             @[@"Shift–Command–4",@[@"shift",@"meta_l",@"4"]],@[@"Shift–Command–5",@[@"shift",@"meta_l",@"5"]]];
         for(NSArray *shortcut in shortcuts)[self addDeviceItem:shortcut[0] action:@selector(sendMenuShortcut:) toMenu:menu].representedObject=shortcut[1];
-        return;
     }
     if([kind isEqual:@"SharedFolders"]) {
         [self populateSharedFoldersMenu:menu];
@@ -6074,16 +7775,6 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
                 session.vmwareTools.sharedFoldersEnabled=[changes[@"SharedFoldersEnabled"] boolValue];
             } else if(changes[@"ClipboardSyncEnabled"]) {
                 session.vmwareTools.clipboardSyncEnabled=[changes[@"ClipboardSyncEnabled"] boolValue];
-            } else if(changes[@"AutoFitEnabled"]) {
-                BOOL enabled=[changes[@"AutoFitEnabled"] boolValue];
-                session.vmwareTools.autoFitEnabled=enabled;
-                if(enabled) {
-                    session.lastRequestedSize=NSZeroSize;
-                    [session scheduleResize];
-                } else {
-                    [session.resizeTimer invalidate];
-                    session.resizeTimer=nil;
-                }
             }
             [session refreshSharingToolbarMenu];
         }
@@ -6154,7 +7845,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     NSString *kind=[menu isKindOfClass:VIMLiveDeviceMenu.class]?((VIMLiveDeviceMenu *)menu).deviceKind:menu.identifier;
     if([kind isEqual:VIMUSBMenuTitle]||[kind isEqual:@"USB"])[self populateUSBMenu:menu];
-    else if([@[@"CD/DVD",@"Network",@"Sound Output",@"Microphone",@"Keyboard",@"SharedFolders"] containsObject:kind])[self populateDeviceMenu:menu];
+    else if([@[@"CD/DVD",@"Network",@"Sound Output",@"Microphone",@"Keyboard",@"SharedFolders",@"Sharing"] containsObject:kind])[self populateDeviceMenu:menu];
 }
 - (void)refreshUSBToolbar:(NSNotification *)notification {
     for(NSToolbarItem *top in self.window.toolbar.items) {
@@ -6232,9 +7923,418 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
 - (void)ensureUSBClient {
     if(!self.usbClient) {
         self.usbClient=[VIMUSBClient new];
-        self.usbClient.useUSB2Storage=[VIMSession windowsGuestUsesUSB2Storage:self.machine.guest];
-        self.usbClient.useUSB2Only=[VIMSession windowsGuestUsesUSB2Only:self.machine.guest];
+        BOOL winUSB3=self.machine.windowsGuest&&VIMWindowsUsesUSB3ForConfiguration(self.machine.guest,self.machine.configuration);
+        self.usbClient.useUSB2Storage=[@[@"tiger",@"leopard",@"snowleopard"] containsObject:self.machine.guest]||(self.machine.windowsGuest&&!winUSB3);
+        self.usbClient.useUSB2Only=self.machine.windowsGuest&&!winUSB3;
+        self.usbClient.useXHCIOnly=winUSB3;
     }
+}
+- (void)abortBootUSBDevices:(NSArray<NSDictionary *> *)bootList fromIndex:(NSUInteger)index completion:(void (^)(void))completion {
+    if(!self.task.running||index>=bootList.count){if(completion)completion();return;}
+    __weak VIMSession *weakSelf=self;
+    [self.usbClient abortBootDevice:bootList[index] control:self.control completion:^{
+        VIMSession *cur=weakSelf;
+        if(!cur||!cur.task.running){if(completion)completion();return;}
+        [cur abortBootUSBDevices:bootList fromIndex:index+1 completion:completion];
+    }];
+}
+- (void)waitForPreservedUSBDevice:(NSDictionary *)preserved
+                         deadline:(NSTimeInterval)deadline
+                       completion:(void (^)(NSDictionary *matched,BOOL replaced))completion {
+    if(!self.task.running||self.shutdownRequested||self.forceResetRequested){completion(nil,NO);return;}
+    BOOL locationOccupiedByDifferentDevice=NO;
+    for(NSDictionary *candidate in VIMHostUSBDevices()) {
+        if(VIMHostUSBDeviceMatchesPreserved(candidate,preserved)) {
+            completion(candidate,NO);
+            return;
+        }
+        if([candidate[@"LocationID"] isEqual:preserved[@"LocationID"]]) {
+            locationOccupiedByDifferentDevice=YES;
+        }
+    }
+    if(locationOccupiedByDifferentDevice){completion(nil,YES);return;}
+    if(NSProcessInfo.processInfo.systemUptime>=deadline){completion(nil,NO);return;}
+    __weak VIMSession *weakSelf=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,150*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        VIMSession *cur=weakSelf;
+        if(!cur||!cur.task.running||cur.shutdownRequested||cur.forceResetRequested){completion(nil,NO);return;}
+        [cur waitForPreservedUSBDevice:preserved deadline:deadline completion:completion];
+    });
+}
+- (void)requestPreservedUSBStorageAccessWithDeadline:(NSTimeInterval)deadline
+                                          launchTask:(NSTask *)launchTask
+                                             attempt:(NSUInteger)attempt
+                                              device:(NSDictionary *)device
+                                           protected:(NSArray<NSURL *> *)protectedURLs
+                                               probe:(void (^)(void (^reply)(BOOL verifiedStorageAccess,NSError *error)))probe
+                                          completion:(void (^)(BOOL verifiedStorageAccess,NSError *error))completion {
+    if(!self.task||self.task!=launchTask||!self.task.running||self.shutdownRequested||self.forceResetRequested) {
+        completion(NO,VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));
+        return;
+    }
+    __weak VIMSession *weakSelf=self;
+    probe(^(BOOL verifiedStorageAccess,NSError *error){
+        VIMSession *cur=weakSelf;
+        if(!cur||cur.task!=launchTask||!cur.task.running||cur.shutdownRequested||cur.forceResetRequested) {
+            completion(NO,VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));
+            return;
+        }
+        if(!error&&verifiedStorageAccess){completion(YES,nil);return;}
+        BOOL privacyDenied=(error&&[error.domain isEqual:@"VirtualIntelMac.USB"]&&
+            ((uint32_t)error.code==(uint32_t)kIOReturnNotPermitted||(uint32_t)error.code==(uint32_t)kIOReturnNotPrivileged));
+        if(privacyDenied){completion(NO,error);return;}
+        NSError *infoError=nil;
+        NSDictionary *info=VIMHostUSBStorageInfo(device,protectedURLs,&infoError);
+        if(info&&[info[@"Protected"] boolValue]){completion(NO,error?:infoError);return;}
+        NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+        if(now>=deadline){completion(NO,error);return;}
+        int64_t delayMs=(int64_t)MIN((NSUInteger)350,(NSUInteger)(150+attempt*100));
+        NSTimeInterval remainingMs=(deadline-now)*1000.0;
+        if(remainingMs<(double)delayMs)delayMs=MAX((int64_t)50,(int64_t)remainingMs);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,delayMs*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+            VIMSession *retry=weakSelf;
+            if(!retry||retry.task!=launchTask||!retry.task.running||retry.shutdownRequested||retry.forceResetRequested) {
+                completion(NO,VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));
+                return;
+            }
+            [retry requestPreservedUSBStorageAccessWithDeadline:deadline launchTask:launchTask attempt:attempt+1 device:device protected:protectedURLs probe:probe completion:completion];
+        });
+    });
+}
+- (void)attachBootUSBDevices:(NSArray<NSDictionary *> *)bootList
+                       index:(NSUInteger)index
+                   protected:(NSArray *)protected
+                  completion:(void (^)(void))completion {
+    NSTask *launchTask=self.task;
+    if(!launchTask||!launchTask.running||self.shutdownRequested||self.forceResetRequested||index>=bootList.count){if(completion)completion();return;}
+    NSDictionary *prepared=bootList[index];
+    NSDictionary *preserved=prepared[@"Device"];
+    NSString *identifier=prepared[@"Identifier"];
+    __weak VIMSession *weakSelf=self;
+    void (^advance)(void)=^{
+        VIMSession *cur=weakSelf;
+        if(!cur||cur.task!=launchTask||!cur.task.running||cur.shutdownRequested||cur.forceResetRequested){if(completion)completion();return;}
+        [cur attachBootUSBDevices:bootList index:index+1 protected:protected completion:completion];
+    };
+    NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+2.5;
+    [self waitForPreservedUSBDevice:preserved deadline:deadline completion:^(NSDictionary *matched,BOOL replaced){
+        VIMSession *cur=weakSelf;
+        if(!cur||cur.task!=launchTask||!cur.task.running||cur.shutdownRequested||cur.forceResetRequested){if(completion)completion();return;}
+        if(!matched) {
+            [cur.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] Skipping preserved USB device \"%@\" on restart (%@).\n",
+                preserved[@"Name"]?:identifier,replaced?@"different device detected on same port":@"device did not reappear"] dataUsingEncoding:NSUTF8StringEncoding]];
+            [cur.usbClient abortBootDevice:prepared control:cur.control completion:advance];
+            return;
+        }
+        NSDictionary *mergedMatched=VIMMergePreservedUSBDeviceMetadata(matched,preserved);
+        NSMutableDictionary *checked=[mergedMatched mutableCopy];
+        if(![VIMUSBTrimmedStringProperty(mergedMatched[@"SerialNumber"]) length])checked[@"RequireExactRegistryEntry"]=@YES;
+        BOOL knownStorage=[preserved[@"StorageInterface"] boolValue]||[mergedMatched[@"StorageInterface"] boolValue];
+        VIMRunPreservedUSBStoragePreflight(
+            knownStorage,
+            ^BOOL{
+                VIMSession *alive=weakSelf;
+                return alive&&alive.task==launchTask&&alive.task.running&&!alive.shutdownRequested&&!alive.forceResetRequested;
+            },
+            ^NSDictionary *(NSError **err){
+                return VIMHostUSBStorageInfo(checked,protected,err);
+            },
+            ^(void (^reply)(BOOL verifiedStorageAccess,NSError *error)){
+                VIMSession *session=weakSelf;
+                if(!session){reply(NO,VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));return;}
+                NSTimeInterval accessDeadline=NSProcessInfo.processInfo.systemUptime+2.5;
+                [session requestPreservedUSBStorageAccessWithDeadline:accessDeadline launchTask:launchTask attempt:0 device:checked protected:protected probe:^(void (^probeReply)(BOOL,NSError *)){
+                    VIMHostRequestUSBStorageAccessWithResult(checked,protected,probeReply);
+                } completion:reply];
+            },
+            ^(void (^reply)(NSError *error)){
+                VIMHostReleaseUSBDisks(checked,protected,NO,reply);
+            },
+            ^NSError *{
+                return VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped."));
+            },
+            ^NSError *{
+                return VIMSessionError(VIMLocalized(@"hostusb.this-device-contains-virtual-intel-mac-or-its-library-and-2", @"This device contains ChimeraVM or its library and cannot be unmounted. Move the app and library to another drive first."));
+            },
+            ^NSError *{
+                return VIMSessionError(VIMLocalized(@"session.usb-storage-access-could-not-be-verified", @"USB storage access could not be verified before unmounting."));
+            },
+            ^(void (^releaseRemountedStorage)(void (^done)(NSError *error))){
+                VIMSession *cap=weakSelf;
+                if(!cap||cap.task!=launchTask||!cap.task.running||cap.shutdownRequested||cap.forceResetRequested){advance();return;}
+                [cap.usbClient completeBootDevice:prepared device:checked processID:cap.task.processIdentifier control:cap.control releaseMountedStorage:releaseRemountedStorage shouldAbort:^BOOL{
+                    VIMSession *live=weakSelf;
+                    return !live||live.task!=launchTask||!live.task.running||live.shutdownRequested||live.forceResetRequested;
+                } completion:^(NSError *captureError){
+                    VIMSession *doneSession=weakSelf;
+                    if(!doneSession||doneSession.task!=launchTask||!doneSession.task.running){advance();return;}
+                    BOOL qmpUncertain=(captureError&&[captureError.domain isEqual:@"VirtualIntelMac.Control"]&&captureError.code==3);
+                    if(qmpUncertain) {
+                        // Helper captured the device and the client kept its
+                        // session intact. Record it for post-reconnect
+                        // reconciliation and recover QMP before touching remaining
+                        // boot devices.
+                        if(!doneSession.usbAttached)doneSession.usbAttached=[NSMutableDictionary dictionary];
+                        if(!doneSession.usbAttachedDevices)doneSession.usbAttachedDevices=[NSMutableDictionary dictionary];
+                        doneSession.usbAttached[identifier]=mergedMatched[@"Name"];
+                        doneSession.usbAttachedDevices[identifier]=mergedMatched;
+                        [doneSession.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] QMP transport was interrupted while confirming boot USB device \"%@\" (%@); reconnecting before continuing.\n",
+                            mergedMatched[@"Name"]?:identifier,captureError.localizedDescription?:@"unknown error"] dataUsingEncoding:NSUTF8StringEncoding]];
+                        if(doneSession.control.isReady) {
+                            advance();
+                        } else {
+                            [doneSession.control reconnectWithCompletion:^(NSError *reconnError){
+                                VIMSession *afterReconn=weakSelf;
+                                if(!afterReconn||afterReconn.task!=launchTask||!afterReconn.task.running){if(completion)completion();return;}
+                                if(reconnError) {
+                                    // Still guaranteed in RUN_STATE_PRELAUNCH (cont
+                                    // has not been sent); abort cleanly instead of
+                                    // launching with unattached boot placeholders.
+                                    [afterReconn abortFailedPausedStartupWithError:reconnError];
+                                    return;
+                                }
+                                advance();
+                            }];
+                        }
+                        return;
+                    }
+                    if(captureError) {
+                        [doneSession.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] Preserved USB device \"%@\" could not be attached before boot (%@).\n",
+                            mergedMatched[@"Name"]?:identifier,captureError.localizedDescription?:@"unknown error"] dataUsingEncoding:NSUTF8StringEncoding]];
+                    } else {
+                        if(!doneSession.usbAttached)doneSession.usbAttached=[NSMutableDictionary dictionary];
+                        if(!doneSession.usbAttachedDevices)doneSession.usbAttachedDevices=[NSMutableDictionary dictionary];
+                        doneSession.usbAttached[identifier]=mergedMatched[@"Name"];
+                        doneSession.usbAttachedDevices[identifier]=mergedMatched;
+                        [doneSession.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] Preserved USB device \"%@\" attached to guest controller before firmware boot.\n",
+                            mergedMatched[@"Name"]?:identifier] dataUsingEncoding:NSUTF8StringEncoding]];
+                    }
+                    advance();
+                }];
+            },
+            ^(NSString *reason){
+                VIMSession *aborted=weakSelf;
+                if(!aborted||aborted.task!=launchTask||!aborted.task.running){advance();return;}
+                [aborted.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] Skipping preserved USB device \"%@\" (%@).\n",
+                    mergedMatched[@"Name"]?:identifier,reason?:@"authorization unavailable"] dataUsingEncoding:NSUTF8StringEncoding]];
+                [aborted.usbClient abortBootDevice:prepared control:aborted.control completion:advance];
+            });
+    }];
+}
+- (void)reconcileAttachedBootUSBDevicesWithResultCompletion:(void (^)(BOOL transportUncertain))completion {
+    if(!self.task.running||!self.usbClient||!self.usbAttached.count) {
+        if(completion)completion(NO);
+        return;
+    }
+    NSArray<NSString *> *identifiers=[self.usbAttached.allKeys copy];
+    __weak VIMSession *weakSelf=self;
+    [self.usbClient reconcileBootDevices:identifiers control:self.control resultCompletion:^(NSSet<NSString *> *dropped,BOOL transportUncertain){
+        VIMSession *cur=weakSelf;
+        if(cur&&dropped.count) {
+            for(NSString *identifier in dropped) {
+                NSString *name=cur.usbAttached[identifier]?:identifier;
+                [cur.usbAttached removeObjectForKey:identifier];
+                [cur.usbAttachedDevices removeObjectForKey:identifier];
+                [cur.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] Removed disconnected boot USB device \"%@\".\n",name] dataUsingEncoding:NSUTF8StringEncoding]];
+            }
+            [cur refreshUSBToolbar:nil];
+        }
+        if(completion)completion(transportUncertain);
+    }];
+}
+- (void)applyInitialNetworkLinkDownWithRemainingAttempts:(NSUInteger)remainingAttempts completion:(void (^)(NSError *))completion {
+    if(!self.task.running){if(completion)completion(VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));return;}
+    __weak VIMSession *weakSelf=self;
+    [self.control execute:@"set_link" arguments:@{@"name":@"ethernet",@"up":@NO} completion:^(id result,NSError *error){
+        (void)result;
+        VIMSession *cur=weakSelf;
+        if(!cur||!cur.task.running){if(completion)completion(error?:VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));return;}
+        if(!error){if(completion)completion(nil);return;}
+        if(remainingAttempts==0||cur.shutdownRequested||cur.forceResetRequested){if(completion)completion(error);return;}
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(400*NSEC_PER_MSEC)),dispatch_get_main_queue(),^{
+            VIMSession *retry=weakSelf;
+            if(!retry||!retry.task.running){if(completion)completion(error);return;}
+            if(retry.control.isReady) {
+                [retry applyInitialNetworkLinkDownWithRemainingAttempts:remainingAttempts-1 completion:completion];
+                return;
+            }
+            [retry.control reconnectWithCompletion:^(NSError *reconnError){
+                if(reconnError){if(completion)completion(reconnError);return;}
+                [weakSelf applyInitialNetworkLinkDownWithRemainingAttempts:remainingAttempts-1 completion:completion];
+            }];
+        });
+    }];
+}
+- (void)abortFailedPausedStartupWithError:(NSError *)error {
+    BOOL hadShutdownRequested=self.shutdownRequested;
+    BOOL preserveRequestedReset=VIMShouldPreserveResetOnPrelaunchAbort(self.forceResetRequested,self.shutdownRequested);
+    self.startupCoordinationPending=NO;
+    self.usbOperationPending=NO;
+    for(NSDictionary *prepared in self.pendingBootUSBAttachments) {
+        [prepared[@"Listener"] closeAndReturnError:NULL];
+        NSString *path=prepared[@"Path"];
+        if(path.length)unlink(path.fileSystemRepresentation);
+    }
+    if(!preserveRequestedReset) {
+        self.pendingBootUSBAttachments=nil;
+        self.usbAttached=nil;
+        self.usbAttachedDevices=nil;
+        self.forceResetRequested=NO;
+        self.relaunchToFirmware=NO;
+        self.relaunchForGraphics=NO;
+        self.relaunchForGuestReboot=NO;
+        self.shutdownRequested=YES;
+    }
+    [self.usbClient stop];self.usbClient=nil;
+    [self updatePauseToolbarItem];
+    [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] %@; terminating prelaunch instance.\n",
+        (error&&!preserveRequestedReset&&!hadShutdownRequested)?
+            [NSString stringWithFormat:@"Startup failed while paused in prelaunch (%@)",error.localizedDescription?:@"unknown error"]:
+            (preserveRequestedReset?@"Startup cancelled for requested reset while paused in prelaunch":@"Startup cancelled while paused in prelaunch")] dataUsingEncoding:NSUTF8StringEncoding]];
+    if(self.task.running)VIMForceTerminateTask(self.task);
+    if(error&&!preserveRequestedReset&&!hadShutdownRequested)VIMPresentError(error,self.window);
+}
+- (void)handleUncertainStartupRecoveryFailure:(NSError *)error {
+    self.startupCoordinationPending=NO;
+    self.shutdownButton.enabled=YES;
+    [self updatePauseToolbarItem];
+    [self refreshRunState];
+    [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Control channel could not confirm guest state after resume (%@); leaving VM running to avoid data loss.\n",
+        error.localizedDescription?:@"unknown error"] dataUsingEncoding:NSUTF8StringEncoding]];
+    if(error)VIMPresentError(error,self.window);
+}
+- (void)reconcilePostResumeBootUSBWithRemainingAttempts:(NSUInteger)remainingAttempts {
+    [self reconcilePostResumeBootUSBWithRemainingAttempts:remainingAttempts forceRecovery:NO];
+}
+- (void)reconcilePostResumeBootUSBWithRemainingAttempts:(NSUInteger)remainingAttempts forceRecovery:(BOOL)forceRecovery {
+    NSTask *launchTask=self.task;
+    BOOL needsReconcile=(self.usbClient&&self.usbAttached.count>0);
+    BOOL needsControlRecovery=(self.control&&!self.control.isReady);
+    if(!launchTask||!launchTask.running||(!forceRecovery&&!needsReconcile&&!needsControlRecovery))return;
+    __weak VIMSession *weakSelf=self;
+    void (^runReconcile)(void)=^{
+        VIMSession *live=weakSelf;
+        if(!live||live.task!=launchTask||!live.task.running)return;
+        [live reconcileAttachedBootUSBDevicesWithResultCompletion:^(BOOL transportUncertain){
+            VIMSession *after=weakSelf;
+            if(!after||after.task!=launchTask||!after.task.running)return;
+            if(!transportUncertain) {
+                [after refreshRunState];
+                return;
+            }
+            if(remainingAttempts==0) {
+                [after.log writeData:[@"[ChimeraVM] Post-resume boot USB reconciliation failed after QMP reconnect retries.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+                [after refreshRunState];
+                VIMPresentError(VIMSessionError(VIMLocalized(@"session.the-control-connection-was-interrupted-while-verifying-boot-usb-devices", @"The control connection was interrupted while verifying boot USB devices.")),after.window);
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(500*NSEC_PER_MSEC)),dispatch_get_main_queue(),^{
+                VIMSession *retry=weakSelf;
+                if(!retry||retry.task!=launchTask||!retry.task.running)return;
+                [retry reconcilePostResumeBootUSBWithRemainingAttempts:remainingAttempts-1 forceRecovery:YES];
+            });
+        }];
+    };
+    if(self.control.isReady) {
+        runReconcile();
+        return;
+    }
+    [self.control reconnectWithCompletion:^(NSError *reconnError){
+        VIMSession *afterReconn=weakSelf;
+        if(!afterReconn||afterReconn.task!=launchTask||!afterReconn.task.running)return;
+        if(reconnError) {
+            if(remainingAttempts==0) {
+                [afterReconn.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] Control channel reconnect failed after guest resume (%@).\n",
+                    reconnError.localizedDescription?:@"unknown error"] dataUsingEncoding:NSUTF8StringEncoding]];
+                [afterReconn refreshRunState];
+                VIMPresentError(reconnError,afterReconn.window);
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(500*NSEC_PER_MSEC)),dispatch_get_main_queue(),^{
+                VIMSession *retry=weakSelf;
+                if(!retry||retry.task!=launchTask||!retry.task.running)return;
+                [retry reconcilePostResumeBootUSBWithRemainingAttempts:remainingAttempts-1 forceRecovery:YES];
+            });
+            return;
+        }
+        runReconcile();
+    }];
+}
+- (void)completePausedStartupWithNetworkDisconnected:(BOOL)networkDisconnected windowsGuest:(BOOL)windowsGuest remainingAttempts:(NSUInteger)remainingAttempts {
+    [self completePausedStartupWithNetworkDisconnected:networkDisconnected windowsGuest:windowsGuest remainingAttempts:remainingAttempts confirmedPaused:YES];
+}
+- (void)completePausedStartupWithNetworkDisconnected:(BOOL)networkDisconnected windowsGuest:(BOOL)windowsGuest remainingAttempts:(NSUInteger)remainingAttempts confirmedPaused:(BOOL)confirmedPaused {
+    NSTask *launchTask=self.task;
+    if(!launchTask||!launchTask.running){self.startupCoordinationPending=NO;[self updatePauseToolbarItem];return;}
+    __weak VIMSession *weakSelf=self;
+    VIMCoordinatePausedStartup(
+        networkDisconnected,
+        remainingAttempts,
+        confirmedPaused,
+        ^BOOL{
+            VIMSession *cur=weakSelf;
+            if(!cur||cur.task!=launchTask||!cur.task.running) {
+                if(cur){cur.startupCoordinationPending=NO;[cur updatePauseToolbarItem];}
+                return NO;
+            }
+            return YES;
+        },
+        ^BOOL{
+            VIMSession *cur=weakSelf;
+            return !cur||cur.shutdownRequested||cur.forceResetRequested;
+        },
+        ^BOOL{
+            VIMSession *cur=weakSelf;
+            return cur.control.isReady;
+        },
+        ^(void (^done)(NSError *error)){
+            VIMSession *cur=weakSelf;
+            if(!cur){done(VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));return;}
+            [cur.control reconnectWithCompletion:done];
+        },
+        ^(void (^done)(BOOL transportUncertain)){
+            VIMSession *cur=weakSelf;
+            if(!cur){done(YES);return;}
+            [cur reconcileAttachedBootUSBDevicesWithResultCompletion:done];
+        },
+        ^(NSString *command,void (^done)(id result,NSError *error)){
+            VIMSession *cur=weakSelf;
+            if(!cur){done(nil,VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));return;}
+            [cur.control execute:command arguments:@{} completion:done];
+        },
+        ^(void (^done)(NSError *error)){
+            VIMSession *cur=weakSelf;
+            if(!cur){done(VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));return;}
+            [cur applyInitialNetworkLinkDownWithRemainingAttempts:1 completion:done];
+        },
+        ^(void (^work)(void)){
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(400*NSEC_PER_MSEC)),dispatch_get_main_queue(),work);
+        },
+        ^NSError *{
+            return VIMSessionError(VIMLocalized(@"session.the-control-connection-did-not-confirm-guest-startup", @"The control connection did not confirm guest startup."));
+        },
+        ^NSError *{
+            return VIMSessionError(VIMLocalized(@"session.the-control-connection-was-interrupted-while-verifying-boot-usb-devices", @"The control connection was interrupted while verifying boot USB devices."));
+        },
+        ^NSError *(NSString *runState){
+            return VIMSessionError([NSString stringWithFormat:VIMLocalized(@"session.the-virtual-machine-entered-an-unexpected-state-during-startup", @"The virtual machine entered an unexpected state (%@) during startup."),runState?:@"unknown"]);
+        },
+        ^{
+            VIMSession *live=weakSelf;
+            if(!live||live.task!=launchTask||!live.task.running)return;
+            live.startupCoordinationPending=NO;
+            live.shutdownButton.enabled=YES;
+            [live updatePauseToolbarItem];
+            [live refreshRunState];
+            if(windowsGuest&&live.bootToFirmwareOnStart)[live startBootMenuKeyInjection];
+            [live reconcilePostResumeBootUSBWithRemainingAttempts:3];
+        },
+        ^(NSError *error){
+            [weakSelf abortFailedPausedStartupWithError:error];
+        },
+        ^(NSError *error){
+            [weakSelf handleUncertainStartupRecoveryFailure:error];
+        });
 }
 - (void)toggleUSBDevice:(NSMenuItem *)sender {
     if(self.usbOperationPending||!self.task.running)return;
@@ -6245,52 +8345,89 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         self.usbOperationPending=YES;
         [self.usbClient disconnectDevice:identifier control:self.control completion:^(NSError *error){
             weakSelf.usbOperationPending=NO;
-            if(error)VIMPresentError(error,weakSelf.window);else [weakSelf.usbAttached removeObjectForKey:identifier];
+            if(error)VIMPresentError(error,weakSelf.window);
+            else {[weakSelf.usbAttached removeObjectForKey:identifier];[weakSelf.usbAttachedDevices removeObjectForKey:identifier];[weakSelf refreshUSBToolbar:nil];}
         }];
         return;
     }
-    NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
-    for(VIMSession *session in sessions.allValues)if(session.machine.URL)[protected addObject:session.machine.URL];
-    NSError *failure=nil;NSDictionary *storage=VIMHostUSBStorageInfo(device,protected,&failure);
-    if(!storage||[storage[@"Protected"] boolValue]){VIMPresentError(failure?:VIMSessionError(VIMLocalized(@"session.this-device-contains-virtual-intel-mac-a-virtual-mac-or", @"This device contains ChimeraVM, a virtual Mac, or its library and cannot be unmounted. Move those files to another drive first.")),self.window);return;}
-    void (^connect)(void)=^{
-        VIMSession *session=weakSelf;if(!session.task.running)return;
-        session.usbOperationPending=YES;
-        [session ensureUSBClient];
-        [session.usbClient prepareWithCompletion:^(NSError *error){
-            if(error||!weakSelf.task.running){weakSelf.usbOperationPending=NO;if(error)VIMPresentError(error,weakSelf.window);return;}
-            [weakSelf.usbClient connectDevice:device processID:weakSelf.task.processIdentifier directory:weakSelf.runtimeDirectory control:weakSelf.control completion:^(NSError *captureError){
-                weakSelf.usbOperationPending=NO;
-                if(captureError)VIMPresentError(captureError,weakSelf.window);else weakSelf.usbAttached[identifier]=device[@"Name"];
+    self.usbOperationPending=YES;
+    [self ensureUSBClient];
+    [self.usbClient verifyGuestRunningWithControl:self.control completion:^(NSError *runError){
+        VIMSession *session=weakSelf;
+        if(!session)return;
+        session.usbOperationPending=NO;
+        if(runError){VIMPresentError(runError,session.window);return;}
+        if(!session.task.running)return;
+        NSMutableArray *protected=[NSMutableArray arrayWithObject:NSBundle.mainBundle.bundleURL];
+        [protected addObjectsFromArray:VIMLibraryLocation.configuredURLs];
+        for(VIMSession *other in sessions.allValues)if(other.machine.URL)[protected addObject:other.machine.URL];
+        NSError *failure=nil;NSDictionary *storage=VIMHostUSBStorageInfo(device,protected,&failure);
+        if(!storage||[storage[@"Protected"] boolValue]){VIMPresentError(failure?:VIMSessionError(VIMLocalized(@"session.this-device-contains-virtual-intel-mac-a-virtual-mac-or", @"This device contains ChimeraVM, a virtual machine, or its library and cannot be unmounted. Move those files to another drive first.")),session.window);return;}
+        void (^connect)(void)=^{
+            VIMSession *active=weakSelf;if(!active.task.running)return;
+            active.usbOperationPending=YES;
+            [active ensureUSBClient];
+            [active.usbClient prepareWithCompletion:^(NSError *error){
+                if(error||!weakSelf.task.running){weakSelf.usbOperationPending=NO;if(error)VIMPresentError(error,weakSelf.window);return;}
+                [weakSelf.usbClient connectDevice:device processID:weakSelf.task.processIdentifier directory:weakSelf.runtimeDirectory control:weakSelf.control completion:^(NSError *captureError){
+                    weakSelf.usbOperationPending=NO;
+                    if(captureError)VIMPresentError(captureError,weakSelf.window);
+                    else {
+                        weakSelf.usbAttached[identifier]=device[@"Name"];
+                        if(!weakSelf.usbAttachedDevices)weakSelf.usbAttachedDevices=[NSMutableDictionary dictionary];
+                        weakSelf.usbAttachedDevices[identifier]=device;
+                    }
+                }];
             }];
-        }];
-    };
-    void (^requestAccess)(void (^)(void))=^(void (^next)(void)){
-        weakSelf.usbOperationPending=YES;
-        VIMHostRequestUSBStorageAccess(device,protected,^(NSError *error){
-            weakSelf.usbOperationPending=NO;
-            if(error){VIMPresentError(error,weakSelf.window);return;}
-            if(weakSelf.task.running)next();
-        });
-    };
-    if(![storage[@"MountedVolumes"] count]){requestAccess(connect);return;}
-    NSAlert *alert=[NSAlert new];alert.messageText=[NSString stringWithFormat:VIMLocalized(@"session.connect-to-this-virtual-mac", @"Connect “%@” to this virtual Mac?"),device[@"Name"]];
-    alert.informativeText=VIMLocalized(@"session.its-disks-must-first-be-unmounted-from-this-mac-save", @"Its disks must first be unmounted from this Mac. Save your work on this device before continuing. They’ll be available to the virtual Mac instead.");
-    [alert addButtonWithTitle:VIMLocalized(@"session.unmount-and-connect", @"Unmount and Connect")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"session.force-unmount", @"Force Unmount…")];
-    VIMPresentAlert(alert,self.window,^(NSModalResponse response){
-        if(response==NSAlertSecondButtonReturn)return;
-        void (^unmount)(BOOL)=^(BOOL force){
-            requestAccess(^{
-                weakSelf.usbOperationPending=YES;
-                [weakSelf releaseUSBDisks:device protected:protected force:force completion:^{connect();}];
+        };
+        void (^requestAccess)(void (^)(void))=^(void (^next)(void)){
+            weakSelf.usbOperationPending=YES;
+            VIMHostRequestUSBStorageAccess(device,protected,^(NSError *error){
+                VIMSession *active=weakSelf;
+                if(!active)return;
+                active.usbOperationPending=NO;
+                if(error){VIMPresentError(error,active.window);return;}
+                if(active.task.running)next();
             });
         };
-        if(response==NSAlertFirstButtonReturn){unmount(NO);return;}
-        NSAlert *confirm=[NSAlert new];confirm.messageText=[NSString stringWithFormat:VIMLocalized(@"session.force-unmount-2", @"Force unmount “%@”?"),device[@"Name"]];
-        confirm.informativeText=VIMLocalized(@"session.unsaved-changes-on-this-device-may-be-lost-close-apps", @"Unsaved changes on this device may be lost. Close apps using it first if possible.");
-        [confirm addButtonWithTitle:VIMLocalized(@"session.force-unmount-and-connect", @"Force Unmount and Connect")];[confirm addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
-        VIMPresentAlert(confirm,weakSelf.window,^(NSModalResponse answer){if(answer==NSAlertFirstButtonReturn)unmount(YES);});
-    });
+        if(![storage[@"MountedVolumes"] count]){requestAccess(connect);return;}
+        NSAlert *alert=[NSAlert new];alert.messageText=[NSString stringWithFormat:VIMLocalized(@"session.connect-to-this-virtual-mac", @"Connect “%@” to this virtual machine?"),device[@"Name"]];
+        alert.informativeText=VIMLocalized(@"session.its-disks-must-first-be-unmounted-from-this-mac-save", @"Its disks must first be unmounted from this Mac. Save your work on this device before continuing. They’ll be available to the virtual machine instead.");
+        [alert addButtonWithTitle:VIMLocalized(@"session.unmount-and-connect", @"Unmount and Connect")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"session.force-unmount", @"Force Unmount…")];
+        VIMPresentAlert(alert,session.window,^(NSModalResponse response){
+            if(response==NSAlertSecondButtonReturn)return;
+            void (^unmount)(BOOL)=^(BOOL force){
+                if(!weakSelf.task.running)return;
+                weakSelf.usbOperationPending=YES;
+                [weakSelf ensureUSBClient];
+                [weakSelf.usbClient verifyGuestRunningWithControl:weakSelf.control completion:^(NSError *stillRunningError){
+                    VIMSession *active=weakSelf;
+                    if(!active)return;
+                    active.usbOperationPending=NO;
+                    if(stillRunningError){VIMPresentError(stillRunningError,active.window);return;}
+                    if(!active.task.running)return;
+                    requestAccess(^{
+                        VIMSession *ready=weakSelf;
+                        if(!ready||!ready.task.running)return;
+                        ready.usbOperationPending=YES;
+                        [ready ensureUSBClient];
+                        [ready.usbClient verifyGuestRunningWithControl:ready.control completion:^(NSError *postAuthError){
+                            VIMSession *live=weakSelf;
+                            if(!live)return;
+                            if(postAuthError){live.usbOperationPending=NO;VIMPresentError(postAuthError,live.window);return;}
+                            if(!live.task.running){live.usbOperationPending=NO;return;}
+                            [live releaseUSBDisks:device protected:protected force:force completion:^{connect();}];
+                        }];
+                    });
+                }];
+            };
+            if(response==NSAlertFirstButtonReturn){unmount(NO);return;}
+            NSAlert *confirm=[NSAlert new];confirm.messageText=[NSString stringWithFormat:VIMLocalized(@"session.force-unmount-2", @"Force unmount “%@”?"),device[@"Name"]];
+            confirm.informativeText=VIMLocalized(@"session.unsaved-changes-on-this-device-may-be-lost-close-apps", @"Unsaved changes on this device may be lost. Close apps using it first if possible.");
+            [confirm addButtonWithTitle:VIMLocalized(@"session.force-unmount-and-connect", @"Force Unmount and Connect")];[confirm addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+            VIMPresentAlert(confirm,weakSelf.window,^(NSModalResponse answer){if(answer==NSAlertFirstButtonReturn)unmount(YES);});
+        });
+    }];
 }
 - (void)releaseUSBDisks:(NSDictionary *)device protected:(NSArray *)protected force:(BOOL)force completion:(void (^)(void))completion {
     __weak VIMSession *weakSelf=self;
@@ -6299,12 +8436,18 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         if(!error){completion();return;}
         if(force){VIMPresentError(error,session.window);return;}
         NSAlert *alert=[NSAlert new];alert.messageText=[NSString stringWithFormat:VIMLocalized(@"session.couldn-t-be-unmounted", @"“%@” couldn’t be unmounted"),device[@"Name"]];
-        alert.informativeText=VIMLocalized(@"session.close-apps-using-this-device-and-try-again-or-force", @"Close apps using this device and try again, or force unmount it to connect it to the virtual Mac. Forcing an unmount can lose unsaved changes on the device.");
+        alert.informativeText=VIMLocalized(@"session.close-apps-using-this-device-and-try-again-or-force", @"Close apps using this device and try again, or force unmount it to connect it to the virtual machine. Forcing an unmount can lose unsaved changes on the device.");
         [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"session.force-unmount-and-connect", @"Force Unmount and Connect")];
         VIMPresentAlert(alert,session.window,^(NSModalResponse answer){
             if(answer==NSAlertSecondButtonReturn&&weakSelf.task.running) {
                 weakSelf.usbOperationPending=YES;
-                [weakSelf releaseUSBDisks:device protected:protected force:YES completion:completion];
+                [weakSelf ensureUSBClient];
+                [weakSelf.usbClient verifyGuestRunningWithControl:weakSelf.control completion:^(NSError *recheckError){
+                    if(!weakSelf)return;
+                    if(recheckError){weakSelf.usbOperationPending=NO;VIMPresentError(recheckError,weakSelf.window);return;}
+                    if(!weakSelf.task.running){weakSelf.usbOperationPending=NO;return;}
+                    [weakSelf releaseUSBDisks:device protected:protected force:YES completion:completion];
+                }];
             }
         });
     });
@@ -6368,6 +8511,39 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         if(response==NSAlertSecondButtonReturn)restartToFirmware();
     });
 }
+- (IBAction)restartToBIOSBootMenu:(nullable id)sender {
+    [self bootToUEFIFirmware:sender];
+}
+- (void)startBootMenuKeyInjection {
+    __weak VIMSession *weakSelf=self;
+    if(self.bootToFirmwareOnStart) {
+        self.firmwareBootStep=0;
+        [self.firmwareBootTimer invalidate];
+        BOOL seaBIOS=self.supportsSeaBIOSBootMenu;
+        self.firmwareBootTimer=[NSTimer scheduledTimerWithTimeInterval:(seaBIOS?0.20:0.25) repeats:YES block:^(NSTimer *timer){
+            VIMSession *s=weakSelf;
+            if(!s||!s.task.running||s.shutdownRequested){[timer invalidate];s.firmwareBootTimer=nil;return;}
+            if(s.isPaused||s.pauseTransitionPending)return;
+            NSUInteger step=s.firmwareBootStep++;
+            NSString *key=nil;
+            if(seaBIOS) {
+                if(step<15)key=@"f2";
+                else {[timer invalidate];s.firmwareBootTimer=nil;return;}
+            } else {
+                if(step<14)key=@"f2";
+                else if(step==14)key=@"up";
+                else if(step==15)key=@"ret";
+                else {[timer invalidate];s.firmwareBootTimer=nil;return;}
+            }
+            [s.control execute:@"send-key" arguments:@{@"keys":@[@{@"type":@"qcode",@"data":key}],@"hold-time":@50} completion:^(id res,NSError *err){}];
+        }];
+    }
+}
+- (void)stopBootMenuKeyInjection {
+    [self.firmwareBootTimer invalidate];
+    self.firmwareBootTimer=nil;
+    self.bootToFirmwareOnStart=NO;
+}
 - (void)changeRetinaMode:(NSMenuItem *)sender {
     if(sender.tag<0||sender.tag>2||self.displayModePending)return;
     if(self.diagnosticPending){VIMPresentError(VIMSessionError(VIMLocalized(@"session.wait-for-the-current-guest-operation-to-finish-then-change", @"Wait for the current guest operation to finish, then change the resolution again.")),self.window);return;}
@@ -6395,11 +8571,10 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     return v?v.boolValue:VIMWindowsGuestSupportsLiveHiDPI(self.machine.guest);
 }
 - (CGFloat)windowsEffectiveBackingScale {
-    if(!self.windowsRetinaEnabled)return 1.0;
-    CGFloat backing=self.window.backingScaleFactor;
-    if(backing<=0)backing=self.window.screen.backingScaleFactor;
-    if(backing<=0)backing=NSScreen.mainScreen.backingScaleFactor;
-    return backing>0?backing:1.0;
+    CGFloat backing=VIMEffectiveBackingScale(self.window);
+    if(self.machine.configuration[@"GuestBuild"])
+        return VIMWindowsEffectiveRetinaScaleForConfiguration(self.machine.guest,self.machine.editableConfiguration,self.windowsRetinaEnabled,backing);
+    return self.windowsRetinaEnabled?backing:1.0;
 }
 - (NSSize)windowsRequestedPixelSizeForFactor:(CGFloat)factor {
     BOOL isXP=VIMIsXPWindowsGuest(self.machine.guest);
@@ -6430,7 +8605,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     if(!self.machine.windowsGuest||VIMIsXPWindowsGuest(self.machine.guest))return;
     BOOL next=!self.windowsRetinaEnabled;
     NSError *error=nil;
-    if(![self.machine saveSettings:@{@"RetinaEnabled":@(next),@"DisplayMode":next?@"retina":@"scaled"} error:&error]) {
+    if(![self.machine saveSettings:@{@"RetinaEnabled":@(next),@"DisplayMode":next?@"space":@"scaled"} error:&error]) {
         VIMPresentError(error,self.window);return;
     }
     [VIMSession windowsDisplayPreferencesChangedForMachine:self.machine];
@@ -6448,12 +8623,23 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     [self toggleAutoFitResolution:sender];
 }
 - (NSString *)machineIdentifier {return SessionKey(self.machine);}
+- (BOOL)windowsGuest {return self.machine.windowsGuest;}
 - (BOOL)dynamicResolutionEnabled {
-    return VIMWindowsPreferenceEnabled(self.machine.editableConfiguration,@"AutoFitEnabled");
+    NSDictionary *config=self.machine.editableConfiguration;
+    NSNumber *fit=config[@"AutoFitEnabled"]?:config[@"DynamicResolutionEnabled"];
+    return fit?fit.boolValue:YES;
 }
 - (NSString *)displayRefreshRate {
-    NSString *v=self.machine.editableConfiguration[@"DisplayRefreshRate"];
-    return [v isKindOfClass:NSString.class]?v:@"auto";
+    return VIMDisplayRefreshRatePreference(self.machine.editableConfiguration);
+}
+- (NSUInteger)activeRefreshRateHz {
+    uint32_t mhz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
+    return (mhz+500)/1000;
+}
+- (NSUInteger)detectedHostRefreshRateHz {
+    uint32_t detectedMHz=60000u;
+    VIMScreenRefreshPeriodNs(self.window.screen?:NSScreen.mainScreen,&detectedMHz);
+    return (detectedMHz+500)/1000;
 }
 - (void)observeWindowsDisplayReset {
     __weak VIMSession *weakSelf=self;
@@ -6479,6 +8665,8 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         }
         return;
     }
+    if(changed&&self.windowsAgent.isConnected&&!self.vmwareTools.guestResolutionCapable)
+        [self.windowsAgent sendSetDisplayModeWidth:(NSInteger)pixels.width height:(NSInteger)pixels.height bpp:32];
     if(changed) {
         self.lastRequestedSize=pixels;
         [self.displayConnection requestWidth:pixels.width height:pixels.height density:0];
@@ -6502,14 +8690,28 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         [self.displayConnection requestRefreshRateMHz:mhz];
     }
     [self.displayView updateWindowVisibility];
+    [self updateInputCoalescerInterval];
 }
-- (NSString *)displayScalingFilter {return VIMDisplayScalingFilter(self.machine.editableConfiguration);}
 - (NSInteger)displayFSRSharpness {return VIMDisplayFSRSharpness(self.machine.editableConfiguration);}
 - (BOOL)displayAdaptiveRefresh {return VIMDisplayAdaptiveRefresh(self.machine.editableConfiguration);}
+- (NSString *)displayScalingFilter {return VIMDisplayScalingFilterPreference(self.machine.editableConfiguration);}
+- (NSString *)effectiveDisplayScalingFilter {return VIMEffectiveDisplayScalingFilter(self.machine.editableConfiguration,[VIMMetalView supportsMetalFXScaling]);}
+- (NSString *)automaticDisplayScalingFilter {return VIMAutomaticDisplayScalingFilter(self.machine.editableConfiguration,[VIMMetalView supportsMetalFXScaling]);}
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];
-    session.displayView.scalingFilter=VIMScalingFilterFromString(session.displayScalingFilter);
-    session.displayView.fsrSharpness=(float)session.displayFSRSharpness/100.0f;
+    session.displayView.scalingFilter=VIMScalingFilterFromString(session.effectiveDisplayScalingFilter);
+    session.displayView.metalFXSharpness=(float)VIMDisplayMetalFXSharpness(machine.editableConfiguration)/100.0f;
+    session.displayView.fsrSharpness=(float)VIMDisplayFSRSharpness(machine.editableConfiguration)/100.0f;
+}
++ (void)previewMetalFXSharpness:(NSInteger)percent forMachine:(VIMMachine *)machine {
+    VIMSession *session=sessions[SessionKey(machine)];
+    if(!session)return;
+    session.displayView.metalFXSharpness=(float)MAX(0,MIN(100,percent))/100.0f;
+}
++ (void)previewFSRSharpness:(NSInteger)percent forMachine:(VIMMachine *)machine {
+    VIMSession *session=sessions[SessionKey(machine)];
+    if(!session)return;
+    session.displayView.fsrSharpness=(float)MAX(0,MIN(100,percent))/100.0f;
 }
 + (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];
@@ -6519,7 +8721,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
 + (void)windowsDisplayPreferencesChangedForMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];
     if(session&&session.machine.windowsGuest) {
-        session.displayMode=session.windowsRetinaEnabled?@"retina":@"scaled";
+        session.displayMode=session.windowsRetinaEnabled?@"space":@"scaled";
         session.retinaEnabled=session.windowsRetinaEnabled;
         if(session.task.running) {
             CGFloat factor=session.windowsEffectiveBackingScale;
@@ -6532,30 +8734,80 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
 + (nullable VIMVMwareToolsController *)runningVMwareToolsForMachine:(VIMMachine *)machine {
     return sessions[SessionKey(machine)].vmwareTools;
 }
++ (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine {
+    VIMSession *session=sessions[SessionKey(machine)];
+    if(session.dynamicResolutionEnabled){session.lastRequestedSize=NSZeroSize;[session scheduleResize];}
+}
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];
     if(!session)return;
     [session.displayView releaseInputCapture];
-    session.tabletTrim=VIMConfiguredTabletTrim(machine.editableConfiguration,session.automaticTabletTrim);
+    if(session.machine.windowsGuest) {
+        session.tabletTrim=0;
+        session.displayView.windowsKeyboardMapping=VIMWindowsKeyboardMappingFromConfig(machine.editableConfiguration);
+    } else {
+        session.tabletTrim=VIMConfiguredTabletTrim(machine.editableConfiguration,session.automaticTabletTrim);
+    }
     session.displayView.releaseWithControlOption=![machine.editableConfiguration[@"InputReleaseShortcut"] isEqual:@"command-option"];
-    if(machine.editableConfiguration[@"RelativeMouseRawInput"])
-        session.displayView.relativeMouseRawInput=[machine.editableConfiguration[@"RelativeMouseRawInput"] boolValue];
+    session.displayView.relativeMouseRawInput=machine.relativeMouseRawInputEnabled;
+    if(session.machine.windowsGuest&&session.task.running&&session.windowsAgent.isConnected) {
+        [session.windowsAgent sendSetMouseAccel:!machine.relativeMouseRawInputEnabled];
+    }
 }
 - (void)changeDisplayScalingFilter:(NSMenuItem *)sender {
     NSString *filter=sender.representedObject;
-    if(![@[@"linear",@"nearest",@"fsr1"] containsObject:filter])return;
+    if(![@[@"auto",@"linear",@"nearest",@"metalfx",@"fsr1"] containsObject:filter])return;
     NSError *error=nil;
     if(![self.machine saveSettings:@{@"DisplayScalingFilter":filter} error:&error]){VIMPresentError(error,self.window);return;}
     [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
+}
+- (void)changeDisplayRefreshRate:(NSMenuItem *)sender {
+    NSString *rate=sender.representedObject;
+    if(![@[@"auto",@"60",@"75",@"90",@"120",@"144"] containsObject:rate])return;
+    NSError *error=nil;
+    if(![self.machine saveSettings:@{@"DisplayRefreshRate":rate} error:&error]){VIMPresentError(error,self.window);return;}
+    [VIMSession displayRefreshPreferencesChangedForMachine:self.machine];
+}
+- (void)toggleDynamicResolution:(id)sender {
+    if(self.machine.windowsGuest){[self toggleWindowsAutoFit:sender];return;}
+    BOOL next=!self.dynamicResolutionEnabled;
+    NSError *error=nil;
+    if(![self.machine saveSettings:@{@"DynamicResolutionEnabled":@(next)} error:&error]){VIMPresentError(error,self.window);return;}
+    if(next){self.lastRequestedSize=NSZeroSize;[self scheduleResize];}
+}
+- (void)resetToRecommendedWindowSize:(id)sender {
+    if(!self.window||(self.window.styleMask&NSWindowStyleMaskFullScreen))return;
+    NSScreen *screen=self.window.screen?:NSScreen.mainScreen;
+    CGFloat chrome=NSHeight(self.window.frame)-NSHeight(self.window.contentView.frame);
+    NSSize chosen=self.machine.windowsGuest?
+        VIMDefaultWindowsContentSize(screen.visibleFrame.size,chrome):
+        VIMDefaultGuestContentSize(screen.visibleFrame.size,chrome);
+    [self.window setContentSize:chosen];
+    [self.window center];
+    [self.window setFrame:[self.window constrainFrameRect:self.window.frame toScreen:screen] display:YES];
+    self.preservingPersistedAutoFitTarget=NO;
+    self.lastRequestedSize=NSZeroSize;
+    [self scheduleResize];
 }
 - (void)applyDisplayMode:(NSString *)mode completion:(void (^)(NSDictionary *,NSError *))completion {
     if(![@[@"space",@"retina",@"scaled"] containsObject:mode]){completion(nil,VIMSessionError(VIMLocalized(@"session.choose-more-space-retina-or-scaled", @"Choose More Space, Retina or Scaled.")));return;}
     if([mode isEqual:@"retina"]&&!self.supportsRetinaDisplay){completion(nil,VIMSessionError(VIMLocalized(@"session.this-version-of-mac-os-x-supports-more-space-and", @"This version of Mac OS X supports More Space and Scaled, but not Retina resolution.")));return;}
     NSError *error=nil;
-    NSDictionary *settings=@{@"DisplayMode":mode,@"RetinaEnabled":@(![mode isEqual:@"scaled"])};
-    if(!self.task.running) {
+    BOOL nextRetina=![mode isEqual:@"scaled"];
+    NSMutableDictionary *settings=[@{@"DisplayMode":mode,@"RetinaEnabled":@(nextRetina)} mutableCopy];
+    if(self.machine.windowsGuest&&nextRetina) {
+        settings[@"AutoDisplayScalingEnabled"]=@YES;
+    }
+    if(!self.task.running||self.machine.windowsGuest) {
         if(![self.machine saveSettings:settings error:&error]){completion(nil,error);return;}
-        self.displayMode=mode;self.retinaEnabled=![mode isEqual:@"scaled"];
+        self.displayMode=mode;self.retinaEnabled=nextRetina;
+        self.displayView.scalingFilter=VIMScalingFilterFromString(self.effectiveDisplayScalingFilter);
+        if(self.task.running&&self.machine.windowsGuest){
+            self.preservingPersistedAutoFitTarget=YES;
+            self.lastRequestedSize=NSZeroSize;
+            [self scheduleResize];
+            [self syncWindowsGuestDPIIfNeeded];
+        }
         completion(nil,nil);return;
     }
     if(!self.resizeArmed||self.preparing||self.guestPending||self.preparationRequested||self.clipboardPending||self.bootPolicyPending||self.displayModePending) {
@@ -6601,7 +8853,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
                 BOOL verified=[observed isKindOfClass:NSDictionary.class]&&[observed[@"PixelWidth"] isEqual:@(width)]&&
                     [observed[@"PixelHeight"] isEqual:@(height)]&&[observed[@"Scale"] isEqual:([mode isEqual:@"retina"]?@2:@1)];
                 NSString *explanation=self.displayPolicyRestartRequired&&[mode isEqual:@"retina"]?
-                    VIMLocalized(@"session.restart-this-virtual-mac-once-to-finish-enabling-retina-display", @"Restart this virtual Mac once to finish enabling Retina display modes."):
+                    VIMLocalized(@"session.restart-this-virtual-mac-once-to-finish-enabling-retina-display", @"Restart this virtual machine once to finish enabling Retina display modes."):
                     [VIMLocalized(@"session.macos-couldn-t-apply-and-verify-that-display-resolution", @"macOS couldn’t apply and verify that display resolution. ") stringByAppendingString:detail.length?detail:VIMLocalized(@"session.try-again-after-the-desktop-appears", @"Try again after the desktop appears.")];
                 NSError *error=issue?:([reply[@"exitcode"] isEqual:@0]&&verified?nil:VIMSessionError(explanation));
                 finished(verified?observed:nil,error);
@@ -6636,6 +8888,2083 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     }];
 }
 - (void)showNetworkSettings:(id)sender {[VIMMachineSettings showForMachine:self.machine section:@"Hardware" category:@"Network" window:self.window];}
++ (void)clipboardPreferencesChangedForMachine:(VIMMachine *)machine {
+    VIMSession *session=sessions[SessionKey(machine)];
+    if(!session)return;
+    if(session.machine.windowsGuest) {
+        NSDictionary *settings=session.machine.editableConfiguration;
+        session.clipboardSharingEnabled=VIMWindowsPreferenceEnabled(settings,@"ClipboardSyncEnabled");
+        return;
+    }
+    [session updateClipboardForBoot:session.usernameBoot];
+}
++ (void)sharedFoldersChangedForMachine:(VIMMachine *)machine {
+    VIMSession *session=sessions[SessionKey(machine)];
+    if(!session||!session.machine.windowsGuest)return;
+    session.windowsSharesRetryCount=0;
+    [session.windowsSharesRetryTimer invalidate];session.windowsSharesRetryTimer=nil;
+    session.windowsSharesLastError=nil;
+    [session syncWindowsSharedFoldersWithCompletion:nil];
+}
+- (void)machineSettingsChanged:(NSNotification *)note {
+    NSString *identifier=note.userInfo[@"Identifier"];
+    if(!self.machine||![identifier isEqual:SessionKey(self.machine)])return;
+    NSSet *keys=[note.userInfo[@"Keys"] isKindOfClass:NSSet.class]?note.userInfo[@"Keys"]:nil;
+    if(!keys.count)return;
+    NSDictionary *editable=self.machine.editableConfiguration;
+    if([keys containsObject:@"WindowsKeyboardMapping"]&&self.machine.windowsGuest) {
+        self.displayView.windowsKeyboardMapping=VIMWindowsKeyboardMappingFromConfig(editable);
+    }
+    if([keys containsObject:@"InputReleaseShortcut"]||[keys containsObject:@"MouseRegionAccommodation"]||
+       [keys containsObject:@"RelativeMouseRawInput"]) {
+        self.displayView.releaseWithControlOption=![editable[@"InputReleaseShortcut"] isEqual:@"command-option"];
+        self.displayView.relativeMouseRawInput=self.machine.relativeMouseRawInputEnabled;
+        if(self.machine.windowsGuest) {
+            self.tabletTrim=0;
+            if([keys containsObject:@"RelativeMouseRawInput"]&&self.task.running&&self.windowsAgent.isConnected) {
+                [self.windowsAgent sendSetMouseAccel:!self.machine.relativeMouseRawInputEnabled];
+            }
+        } else self.tabletTrim=VIMConfiguredTabletTrim(editable,self.automaticTabletTrim);
+    }
+    if([keys containsObject:@"DisplayScalingFilter"]||[keys containsObject:@"DisplayMetalFXSharpness"]||
+       [keys containsObject:@"DisplayFSRSharpness"]||
+       [keys containsObject:@"DisplayMode"]||[keys containsObject:@"RetinaEnabled"]) {
+        self.displayView.scalingFilter=VIMScalingFilterFromString(self.effectiveDisplayScalingFilter);
+        self.displayView.metalFXSharpness=(float)VIMDisplayMetalFXSharpness(editable)/100.0f;
+        self.displayView.fsrSharpness=(float)VIMDisplayFSRSharpness(editable)/100.0f;
+    }
+    if([keys containsObject:@"DisplayRefreshRate"]&&self.machine.windowsGuest) {
+        [self syncWindowsRefreshRate];
+    }
+    // Handle both spellings once here, including direct settings writes.
+    if(([keys containsObject:@"AutoFitEnabled"]||[keys containsObject:@"DynamicResolutionEnabled"])&&self.machine.windowsGuest) {
+        BOOL enabled=VIMWindowsPreferenceEnabled(editable,@"AutoFitEnabled");
+        self.vmwareTools.autoFitEnabled=enabled;
+        if(enabled&&self.task.running) {
+            self.lastRequestedSize=NSZeroSize;
+            [self scheduleResize];
+        } else {
+            [self.resizeTimer invalidate];
+            self.resizeTimer=nil;
+        }
+    }
+    if(([keys containsObject:@"DisplayMode"]||[keys containsObject:@"RetinaEnabled"])&&self.machine.windowsGuest) {
+        BOOL nextRetina=VIMWindowsRetinaEnabled(editable);
+        NSString *nextMode=VIMWindowsDisplayMode(editable);
+        BOOL changed=(nextRetina!=self.retinaEnabled)||![nextMode isEqual:self.displayMode];
+        self.displayMode=nextMode;
+        self.retinaEnabled=nextRetina;
+        if(self.task.running) {
+            if(changed) {
+                self.preservingPersistedAutoFitTarget=YES;
+                self.lastRequestedSize=NSZeroSize;
+                [self scheduleResize];
+            }
+            [self syncWindowsGuestDPIIfNeeded];
+        }
+    } else if([keys containsObject:@"AutoDisplayScalingEnabled"]&&self.machine.windowsGuest&&self.task.running) {
+        [self syncWindowsGuestDPIIfNeeded];
+    }
+    if([keys containsObject:@"ClipboardEnabled"]||[keys containsObject:@"ClipboardSyncEnabled"]) {
+        [VIMSession clipboardPreferencesChangedForMachine:self.machine];
+    }
+    if(([keys containsObject:@"SharedFolders"]||[keys containsObject:@"SharedFoldersEnabled"])&&self.machine.windowsGuest&&self.task.running) {
+        // Revoke HTTP access immediately, even if a previous agent request is outstanding.
+        if(!VIMActiveWindowsShares(editable).count)self.sharedFolderServer.folders=@[];
+        self.windowsSharesRetryCount=0;
+        [self.windowsSharesRetryTimer invalidate];self.windowsSharesRetryTimer=nil;
+        self.windowsSharesLastError=nil;
+        if(self.windowsSharesSyncInFlight)self.windowsSharesSyncPending=YES;
+        else [self syncWindowsSharedFoldersWithCompletion:nil];
+    }
+    if([keys containsObject:@"ModernHTTPSEnabled"]&&self.machine.windowsGuest&&self.task.running) {
+        if([editable[@"ModernHTTPSEnabled"] boolValue]&&self.windowsAgent.isConnected&&
+           !self.windowsAgent.guestInstallerRunning&&!self.windowsTLSFixInFlight&&
+           VIMGuestOSRequiresLegacyModernHTTPS(self.windowsAgent.guestOSVersion,self.windowsAgent.guestOS,self.machine.guest,self.machine.configuration)) {
+            BOOL tlsEnabled=self.windowsAgent.guestTLS12RegistryEnabled||self.windowsAgent.guestTLS12Enabled;
+            NSDictionary *bundled=[VIMSession bundledGuestToolsVersionInfo];
+            NSString *bundledCertVer=[bundled[@"root_cert_bundle_version"] isKindOfClass:NSString.class]?bundled[@"root_cert_bundle_version"]:@"";
+            NSString *guestCertVer=self.windowsAgent.guestRootCertBundleVersion?:@"";
+            BOOL certsOutdated=(bundledCertVer.length>0&&![bundledCertVer isEqualToString:guestCertVer]);
+            if(!tlsEnabled||certsOutdated) {
+                self.windowsTLSFixAttempted=NO;
+                [self applyWindowsModernHTTPSInteractive:NO window:self.window completion:nil];
+            }
+        }
+    }
+    if([keys containsObject:@"DiskGiB"]&&!self.task.running&&self.machine.URL) {
+        VIMMachine *fresh=[VIMMachine loadURL:self.machine.URL error:nil];
+        if(fresh)self.machine=fresh;
+    }
+    if(([keys containsObject:@"CPUBackend"]||[keys containsObject:@"NeptuneBackend"]||
+        [keys containsObject:@"DisplayScalingFilter"]||[keys containsObject:@"DisplayRefreshRate"])&&
+       self.performancePopover.shown) {
+        [self refreshPerformanceHUD];
+    }
+}
+- (void)applyModernHTTPSNotification:(NSNotification *)note {
+    if(!self.machine||!note.object)return;
+    BOOL matches=(note.object==self.machine)||
+        ([note.object isKindOfClass:VIMMachine.class]&&[SessionKey((VIMMachine *)note.object) isEqual:SessionKey(self.machine)]);
+    if(!matches)return;
+    [self applyWindowsModernHTTPSInteractive:YES window:self.window completion:nil];
+}
+- (void)hostWorkspaceDidWake:(NSNotification *)note {
+    (void)note;
+    if(self.machine.windowsGuest&&self.task.running&&!self.isPaused) {
+        [self scheduleWindowsGuestClockSync];
+    }
+}
+- (void)applicationDidBecomeActive:(NSNotification *)note {
+    (void)note;
+    if(self.window.isKeyWindow&&self.task.running&&!self.isPaused&&!self.pauseTransitionPending) {
+        self.hadKeyFocusForClipboard=YES;
+        [self.displayView syncCapsLockIfNeededWithFlags:NSEvent.modifierFlags];
+    }
+}
+- (void)applicationDidResignActive:(NSNotification *)note {
+    (void)note;
+    if(self.hadKeyFocusForClipboard&&self.machine.windowsGuest&&self.task.running) {
+        self.lastFocusLostUptime=NSProcessInfo.processInfo.systemUptime;
+        [self.windowsAgent noteFocusLost];
+    }
+}
+- (void)scheduleWindowsGuestClockSync {
+    if(!self.machine.windowsGuest||!self.task.running||self.isPaused)return;
+    [self.clockSyncTimer invalidate];
+    __weak VIMSession *weakSelf=self;
+    self.clockSyncTimer=[NSTimer scheduledTimerWithTimeInterval:1.5 repeats:NO block:^(NSTimer *timer){
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        s.clockSyncTimer=nil;
+        if(!s.task.running||s.isPaused||!s.windowsAgent.isConnected)return;
+        [s.windowsAgent syncClockWithUnixSeconds:NSDate.date.timeIntervalSince1970 completion:^(BOOL ok,int64_t driftMs,NSString *err){
+            VIMSession *live=weakSelf;
+            if(!live)return;
+            if(ok) {
+                [live.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Guest clock sync completed (drift %lld ms)\n",(long long)driftMs] dataUsingEncoding:NSUTF8StringEncoding]];
+            } else if(err.length) {
+                [live.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Guest clock sync failed: %@\n",err] dataUsingEncoding:NSUTF8StringEncoding]];
+            }
+        }];
+    }];
+}
+- (NSSize)storedAutoFitLogicalSize {
+    NSDictionary *cfg=self.machine.editableConfiguration;
+    NSNumber *w=cfg[@"AutoFitWidth"],*h=cfg[@"AutoFitHeight"];
+    if(![w isKindOfClass:NSNumber.class]||![h isKindOfClass:NSNumber.class])return NSZeroSize;
+    return VIMNormalizedAutoFitLogicalSize(NSMakeSize(w.doubleValue,h.doubleValue));
+}
+- (void)showWindowsDPISignOutBannerForDPI:(NSInteger)appliedDPI {
+    if(self.diagnosticDirectory.length)return;
+    NSUInteger appliedPct=(appliedDPI>=192)?200:((appliedDPI>=144)?150:((appliedDPI>=120)?125:100));
+    __weak VIMSession *weakSelf=self;
+    [self showWindowsBannerWithID:@"dpi-signout"
+                         priority:70
+                             icon:@"display"
+                            title:VIMLocalized(@"session.dpi.sign-out-title", @"Windows Display Scaling Updated")
+                           detail:[NSString stringWithFormat:VIMLocalized(@"session.dpi.sign-out-detail", @"Windows text size was set to %lu%% (%ld DPI). Sign out and sign back in to Windows to apply the new scaling."), (unsigned long)appliedPct, (long)appliedDPI]
+                     primaryTitle:VIMLocalized(@"session.dpi.sign-out-now", @"Sign Out Now")
+                    primaryAction:^{
+                        VIMSession *s=weakSelf;
+                        if(!s||!s.task.running||!s.windowsAgent.isConnected)return;
+                        [s.windowsAgent logOffGuestWithCompletion:^(BOOL ok,NSString *err){
+                            VIMSession *live=weakSelf;
+                            if(!live)return;
+                            if(!ok&&err.length) {
+                                [live.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Guest sign-out failed: %@\n",err] dataUsingEncoding:NSUTF8StringEncoding]];
+                            }
+                        }];
+                    }
+                   secondaryTitle:VIMLocalized(@"session.banner.later", @"Later")
+                  secondaryAction:nil
+                    dismissAction:nil];
+}
+- (void)syncWindowsGuestDPIIfNeeded {
+    if(!self.machine.windowsGuest||!self.task.running||!self.windowsAgent.isConnected||self.expressState.isActive)return;
+    NSDictionary *editable=self.machine.editableConfiguration;
+    if(!VIMWindowsAutoDisplayScalingEnabled(editable))return;
+    CGFloat backingScale=VIMEffectiveBackingScale(self.window);
+    NSInteger desiredDPI=(NSInteger)VIMWindowsDesiredDPIForConfiguration(self.machine.guest,editable,self.retinaEnabled,backingScale);
+    NSInteger activeDPI=self.windowsAgent.guestActiveDPI;
+    if(self.windowsAgent.guestDPI==desiredDPI) {
+        self.lastRequestedWindowsDPI=desiredDPI;
+        if(activeDPI>0&&activeDPI!=desiredDPI) {
+            if(![self hasWindowsBannerWithID:@"dpi-signout"]) {
+                [self showWindowsDPISignOutBannerForDPI:desiredDPI];
+            }
+        } else if([self hasWindowsBannerWithID:@"dpi-signout"]) {
+            [self dismissWindowsBannerWithID:@"dpi-signout" invokeDismissBlock:NO];
+        }
+        return;
+    }
+    if(self.windowsDPISyncInFlight||self.lastRequestedWindowsDPI==desiredDPI)return;
+    self.windowsDPISyncInFlight=YES;
+    self.lastRequestedWindowsDPI=desiredDPI;
+    __weak VIMSession *weakSelf=self;
+    [self.windowsAgent setGuestDPI:desiredDPI completion:^(BOOL ok,NSInteger appliedDPI,BOOL signOutRequired,NSString *err){
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        s.windowsDPISyncInFlight=NO;
+        if(!ok) {
+            s.lastRequestedWindowsDPI=0;
+            [s.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Windows DPI sync (%ld) failed: %@\n",(long)desiredDPI,err?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+            return;
+        }
+        [s.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Windows DPI updated to %ld (signOutRequired=%d)\n",(long)appliedDPI,signOutRequired] dataUsingEncoding:NSUTF8StringEncoding]];
+        if(signOutRequired) {
+            [s showWindowsDPISignOutBannerForDPI:appliedDPI];
+        } else if([s hasWindowsBannerWithID:@"dpi-signout"]) {
+            [s dismissWindowsBannerWithID:@"dpi-signout" invokeDismissBlock:NO];
+        }
+    }];
+}
+- (void)restartWindowsGuestInteractive:(BOOL)interactive {
+    if(!self.machine.windowsGuest||!self.task.running)return;
+    if(!self.windowsAgent.isConnected) {
+        if(interactive) {
+            VIMPresentError(VIMSessionError(VIMLocalized(@"session.tls.agent-not-connected.title", @"Windows Guest Agent Not Connected")),self.window?:NSApp.mainWindow);
+        }
+        return;
+    }
+    __weak VIMSession *weakSelf=self;
+    [self.windowsAgent requestRestartWithCompletion:^(BOOL ok,NSString *errorMessage){
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        if(ok) {
+            [s dismissWindowsBannerWithID:@"tls-reboot" invokeDismissBlock:NO];
+            [s.log writeData:[@"\n[ChimeraVM] Requested graceful Windows restart via Guest Agent\n" dataUsingEncoding:NSUTF8StringEncoding]];
+        } else {
+            [s.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Guest restart request failed: %@\n",errorMessage?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+            if(interactive&&errorMessage.length)VIMPresentError(VIMSessionError(errorMessage),s.window?:NSApp.mainWindow);
+        }
+    }];
+}
+- (void)applyWindowsModernHTTPSInteractive:(BOOL)interactive {
+    [self applyWindowsModernHTTPSInteractive:interactive window:self.window completion:nil];
+}
+- (void)applyWindowsModernHTTPSInteractive:(BOOL)interactive
+                                    window:(nullable NSWindow *)presentWindow
+                                completion:(void (^_Nullable)(BOOL ok,NSString *_Nullable message))completion {
+    if(!self.machine.windowsGuest){if(completion)completion(NO,nil);return;}
+    NSWindow *hostWindow=presentWindow?:self.window?:NSApp.mainWindow;
+    if(!self.task.running) {
+        NSString *msg=VIMLocalized(@"session.tls.start-vm-detail", @"Start this Windows virtual machine before applying Modern HTTPS (TLS 1.2 and Root CA) settings.");
+        if(interactive) {
+            NSAlert *alert=[NSAlert new];
+            alert.messageText=VIMLocalized(@"session.tls.start-vm-title", @"Start Virtual Machine First");
+            alert.informativeText=msg;
+            [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+            VIMPresentAlert(alert,hostWindow,nil);
+        }
+        if(completion)completion(NO,msg);
+        return;
+    }
+    if(!self.windowsAgent.isConnected) {
+        NSString *msg=VIMLocalized(@"session.tls.agent-not-connected.detail", @"Mount the Guest Tools disc and run Setup.exe in Windows to enable Modern HTTPS.");
+        if(!interactive){if(completion)completion(NO,msg);return;}
+        NSAlert *alert=[NSAlert new];
+        alert.messageText=VIMLocalized(@"session.tls.agent-not-connected.title", @"Windows Guest Agent Not Connected");
+        alert.informativeText=msg;
+        [alert addButtonWithTitle:VIMLocalized(@"session.tls.mount-tools-cd", @"Mount Guest Tools CD")];
+        [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+        VIMPresentAlert(alert,hostWindow,^(NSModalResponse response){
+            if(response!=NSAlertFirstButtonReturn){if(completion)completion(NO,nil);return;}
+            [self mountGuestToolsWithCompletion:^(NSString *isoPath,NSUInteger slot,NSError *error){
+                if(error){VIMPresentError(error,hostWindow);if(completion)completion(NO,error.localizedDescription);return;}
+                NSAlert *done=[NSAlert new];
+                done.messageText=VIMLocalized(@"session.guest-tools-cd-inserted", @"Guest Tools CD Inserted");
+                done.informativeText=VIMLocalized(@"session.tls.manual-instructions", @"Open the ChimeraVM Tools drive in Windows Explorer and run Setup.exe to enable TLS 1.2 and update root certificates.");
+                [done addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+                VIMPresentAlert(done,hostWindow,nil);
+                if(completion)completion(NO,nil);
+            }];
+        });
+        return;
+    }
+    if(self.windowsTLSFixInFlight){if(completion)completion(NO,nil);return;}
+    self.windowsTLSFixInFlight=YES;
+    self.windowsTLSFixAttempted=YES;
+    __weak VIMSession *weakSelf=self;
+    [self.windowsAgent applyTLSFixWithCompletion:^(BOOL ok,BOOL tls12Enabled,BOOL rebootRequired,NSString *err){
+        VIMSession *s=weakSelf;
+        if(!s){if(completion)completion(ok,err);return;}
+        s.windowsTLSFixInFlight=NO;
+        [s persistWindowsGuestToolsStatus];
+        [s.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Apply Modern HTTPS: ok=%d tls12=%d reboot=%d err=%@\n",ok,tls12Enabled,rebootRequired,err?:@""] dataUsingEncoding:NSUTF8StringEncoding]];
+        if(ok) {
+            NSString *detailMsg=rebootRequired
+                ?VIMLocalized(@"session.tls.applied.reboot-detail", @"TLS 1.2 and trusted root certificates were updated in Windows. Restart Windows for all apps to use the new settings.")
+                :VIMLocalized(@"session.tls.applied.detail", @"TLS 1.2 and trusted root certificates are now enabled in Windows.");
+            if(completion)completion(YES,detailMsg);
+            if(interactive) {
+                NSAlert *alert=[NSAlert new];
+                alert.messageText=VIMLocalized(@"session.tls.applied.title", @"Modern HTTPS Enabled");
+                alert.informativeText=detailMsg;
+                if(rebootRequired) {
+                    [alert addButtonWithTitle:VIMLocalized(@"session.banner.restart-now", @"Restart Now")];
+                    [alert addButtonWithTitle:VIMLocalized(@"session.banner.later", @"Later")];
+                    VIMPresentAlert(alert,hostWindow,^(NSModalResponse response){
+                        if(response==NSAlertFirstButtonReturn) {
+                            [s restartWindowsGuestInteractive:YES];
+                        } else if(!s.diagnosticDirectory.length) {
+                            [s showWindowsTLSRebootBanner];
+                        }
+                    });
+                } else {
+                    [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+                    VIMPresentAlert(alert,hostWindow,nil);
+                }
+            } else if(rebootRequired&&!s.diagnosticDirectory.length) {
+                [s showWindowsTLSRebootBanner];
+            }
+        } else {
+            if(completion)completion(NO,err);
+            if(interactive) {
+                NSAlert *alert=[NSAlert new];
+                alert.alertStyle=NSAlertStyleWarning;
+                alert.messageText=VIMLocalized(@"session.tls.failed.title", @"Modern HTTPS Could Not Be Applied Automatically");
+                alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"session.tls.failed.detail", @"%@\n\nYou can mount the Guest Tools disc and run Setup.exe inside Windows."),err?:VIMLocalized(@"session.tls.failed.unknown", @"The guest agent could not apply the TLS 1.2 configuration.")];
+                [alert addButtonWithTitle:VIMLocalized(@"session.tls.mount-tools-cd", @"Mount Guest Tools CD")];
+                [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+                VIMPresentAlert(alert,hostWindow,^(NSModalResponse response){
+                    if(response==NSAlertFirstButtonReturn) {
+                        [s mountGuestToolsWithCompletion:^(NSString *isoPath,NSUInteger slot,NSError *mountErr){
+                            if(mountErr)VIMPresentError(mountErr,hostWindow);
+                        }];
+                    }
+                });
+            }
+        }
+    }];
+}
+- (void)showWindowsTLSRebootBanner {
+    __weak VIMSession *weakSelf=self;
+    [self showWindowsBannerWithID:@"tls-reboot"
+                         priority:80
+                             icon:@"lock.shield"
+                            title:VIMLocalized(@"session.tls.applied.title", @"Modern HTTPS Enabled")
+                           detail:VIMLocalized(@"session.tls.applied.reboot-detail", @"TLS 1.2 and trusted root certificates were updated in Windows. Restart Windows for all apps to use the new settings.")
+                     primaryTitle:VIMLocalized(@"session.banner.restart-now", @"Restart Now")
+                    primaryAction:^{
+                        VIMSession *s=weakSelf;
+                        if(s)[s restartWindowsGuestInteractive:YES];
+                    }
+                   secondaryTitle:nil
+                  secondaryAction:nil
+                    dismissAction:nil];
+}
+- (BOOL)hasWindowsBannerWithID:(NSString *)bannerID {
+    if(!bannerID.length)return NO;
+    if([self.activeBannerItem.bannerID isEqualToString:bannerID])return YES;
+    for(VIMSessionBannerItem *item in self.bannerQueue) {
+        if([item.bannerID isEqualToString:bannerID])return YES;
+    }
+    return NO;
+}
+- (void)detachActiveBannerAccessory {
+    if(self.windowsBannerController&&self.window) {
+        NSUInteger idx=[self.window.titlebarAccessoryViewControllers indexOfObjectIdenticalTo:self.windowsBannerController];
+        if(idx!=NSNotFound) {
+            self.suppressBannerResize=YES;
+            [self.window removeTitlebarAccessoryViewControllerAtIndex:idx];
+            self.suppressBannerResize=NO;
+        }
+    }
+    self.windowsBannerController=nil;
+    self.activeBannerItem=nil;
+}
+- (void)presentBannerItem:(VIMSessionBannerItem *)item {
+    if(!item||!self.window||!self.task.running||self.diagnosticDirectory.length)return;
+    [self detachActiveBannerAccessory];
+    VIMSessionBannerAccessoryController *controller=[[VIMSessionBannerAccessoryController alloc] initWithBannerItem:item];
+    NSString *bannerID=item.bannerID;
+    __weak VIMSession *weakSelf=self;
+    controller.onPrimary=^{
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        dispatch_block_t action=item.primaryBlock;
+        [s dismissWindowsBannerWithID:bannerID invokeDismissBlock:NO];
+        if(action)action();
+        if(s.window.isKeyWindow&&s.displayView&&!s.window.attachedSheet&&!s.expressInputLocked)[s.window makeFirstResponder:s.displayView];
+    };
+    controller.onSecondary=^{
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        dispatch_block_t action=item.secondaryBlock;
+        [s dismissWindowsBannerWithID:bannerID invokeDismissBlock:NO];
+        if(action)action();
+        if(s.window.isKeyWindow&&s.displayView&&!s.window.attachedSheet&&!s.expressInputLocked)[s.window makeFirstResponder:s.displayView];
+    };
+    controller.onDismiss=^{
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        [s dismissWindowsBannerWithID:bannerID invokeDismissBlock:YES];
+        if(s.window.isKeyWindow&&s.displayView&&!s.window.attachedSheet&&!s.expressInputLocked)[s.window makeFirstResponder:s.displayView];
+    };
+    self.activeBannerItem=item;
+    self.windowsBannerController=controller;
+    self.suppressBannerResize=YES;
+    [self.window addTitlebarAccessoryViewController:controller];
+    self.suppressBannerResize=NO;
+}
+- (void)insertBannerIntoQueue:(VIMSessionBannerItem *)item {
+    if(!self.bannerQueue)self.bannerQueue=[NSMutableArray new];
+    NSUInteger insertIdx=self.bannerQueue.count;
+    for(NSUInteger i=0;i<self.bannerQueue.count;i++) {
+        if(item.priority>self.bannerQueue[i].priority){insertIdx=i;break;}
+    }
+    [self.bannerQueue insertObject:item atIndex:insertIdx];
+}
+- (void)dismissWindowsBannerWithID:(NSString *)bannerID invokeDismissBlock:(BOOL)invokeDismissBlock {
+    if(!bannerID.length)return;
+    if([self.activeBannerItem.bannerID isEqualToString:bannerID]) {
+        dispatch_block_t dismissBlock=invokeDismissBlock?self.activeBannerItem.dismissBlock:nil;
+        [self detachActiveBannerAccessory];
+        if(dismissBlock)dismissBlock();
+        if(self.bannerQueue.count>0&&self.task.running&&!self.diagnosticDirectory.length) {
+            VIMSessionBannerItem *next=self.bannerQueue.firstObject;
+            [self.bannerQueue removeObjectAtIndex:0];
+            [self presentBannerItem:next];
+        }
+        return;
+    }
+    for(NSInteger i=(NSInteger)self.bannerQueue.count-1;i>=0;i--) {
+        if([self.bannerQueue[(NSUInteger)i].bannerID isEqualToString:bannerID]) {
+            [self.bannerQueue removeObjectAtIndex:(NSUInteger)i];
+        }
+    }
+}
+- (void)dismissAllWindowsBanners {
+    [self.bannerQueue removeAllObjects];
+    [self detachActiveBannerAccessory];
+}
+- (void)showWindowsBannerWithID:(NSString *)bannerID
+                       priority:(NSInteger)priority
+                           icon:(NSString *)symbolName
+                          title:(NSString *)title
+                         detail:(NSString *)detail
+                   primaryTitle:(nullable NSString *)primaryTitle
+                  primaryAction:(nullable dispatch_block_t)primaryAction
+                 secondaryTitle:(nullable NSString *)secondaryTitle
+                secondaryAction:(nullable dispatch_block_t)secondaryAction
+                  dismissAction:(nullable dispatch_block_t)dismissAction {
+    if(!bannerID.length||!self.window||!self.task.running||self.diagnosticDirectory.length)return;
+    if(self.expressState.isActive&&![bannerID hasPrefix:@"express-"])return;
+    VIMSessionBannerItem *item=[VIMSessionBannerItem new];
+    item.bannerID=bannerID;
+    item.priority=priority;
+    item.icon=symbolName?:@"info.circle";
+    item.title=title?:@"";
+    item.detail=detail?:@"";
+    item.primaryTitle=primaryTitle;
+    item.primaryBlock=primaryAction;
+    item.secondaryTitle=secondaryTitle;
+    item.secondaryBlock=secondaryAction;
+    item.dismissBlock=dismissAction;
+    // Deduplicate queued entries with the same bannerID.
+    for(NSInteger i=(NSInteger)self.bannerQueue.count-1;i>=0;i--) {
+        if([self.bannerQueue[(NSUInteger)i].bannerID isEqualToString:bannerID]) {
+            [self.bannerQueue removeObjectAtIndex:(NSUInteger)i];
+        }
+    }
+    if(!self.activeBannerItem||[self.activeBannerItem.bannerID isEqualToString:bannerID]) {
+        [self presentBannerItem:item];
+        return;
+    }
+    if(item.priority>self.activeBannerItem.priority) {
+        VIMSessionBannerItem *preempted=self.activeBannerItem;
+        [self insertBannerIntoQueue:preempted];
+        [self presentBannerItem:item];
+        return;
+    }
+    [self insertBannerIntoQueue:item];
+}
+- (void)promptToEjectWindowsInstallerISOIfNeeded {
+    if(!self.machine.windowsGuest||!self.task.running||self.windowsInstallerEjectPrompted||self.diagnosticDirectory.length)return;
+    NSString *slot0Path=self.insertedMediaPath;
+    if(!slot0Path.length||[self.insertedMediaFormat isEqual:@"dmg"])return;
+    if([VIMSession isGuestToolsISOPath:slot0Path])return;
+    self.windowsInstallerEjectPrompted=YES;
+    __weak VIMSession *weakSelf=self;
+    [self showWindowsBannerWithID:@"installer-iso"
+                         priority:40
+                             icon:@"opticaldisc"
+                            title:VIMLocalized(@"session.installer-iso.title", @"Installer Disc Still Connected")
+                           detail:[NSString stringWithFormat:VIMLocalized(@"session.installer-iso.detail", @"“%@” is still connected to CD/DVD drive 1. Eject it so future restarts boot straight into Windows."),slot0Path.lastPathComponent]
+                     primaryTitle:VIMLocalized(@"session.installer-iso.eject", @"Eject Disc")
+                    primaryAction:^{
+                        VIMSession *s=weakSelf;
+                        if(s)[VIMSession ejectImageForMachine:s.machine slot:0 window:s.window];
+                    }
+                   secondaryTitle:nil
+                  secondaryAction:nil
+                    dismissAction:nil];
+}
++ (nullable NSDictionary<NSString *, id> *)readPersistedGuestToolsStatusForMachine:(VIMMachine *)machine {
+    if(!machine.URL)return nil;
+    NSURL *url=[machine.URL URLByAppendingPathComponent:@"State/GuestToolsStatus.plist"];
+    NSDictionary *dict=[NSDictionary dictionaryWithContentsOfURL:url];
+    return [dict isKindOfClass:NSDictionary.class]?dict:nil;
+}
+- (nullable NSDictionary<NSString *, id> *)readPersistedGuestToolsStatus {
+    return [VIMSession readPersistedGuestToolsStatusForMachine:self.machine];
+}
+- (BOOL)hasWindowsGuestToolsInstalledRecord {
+    NSDictionary *persisted=[self readPersistedGuestToolsStatus];
+    if(!persisted)return NO;
+    if([persisted[@"InstalledOnce"] boolValue])return YES;
+    NSString *drv=[persisted[@"DriverVersion"] isKindOfClass:NSString.class]?persisted[@"DriverVersion"]:@"";
+    NSString *agt=[persisted[@"AgentVersion"] isKindOfClass:NSString.class]?persisted[@"AgentVersion"]:@"";
+    return drv.length>0||agt.length>0;
+}
+- (BOOL)isWindowsOSInstallerISOMountedInSlot0 {
+    if(self.insertedMediaPath.length&&![self.insertedMediaFormat isEqual:@"dmg"]&&
+       ![VIMSession isGuestToolsISOPath:self.insertedMediaPath]) {
+        return YES;
+    }
+    NSDictionary *slot0=[VIMSession imageRecordForMachine:self.machine slot:0];
+    NSString *slot0Path=[slot0[@"Path"] isKindOfClass:NSString.class]?slot0[@"Path"]:@"";
+    NSString *slot0Fmt=[slot0[@"Format"] isKindOfClass:NSString.class]?slot0[@"Format"]:nil;
+    if(slot0Path.length&&![slot0Fmt isEqual:@"dmg"]&&![slot0Path.pathExtension.lowercaseString isEqualToString:@"dmg"]&&
+       ![VIMSession isGuestToolsISOPath:slot0Path]) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)isWindowsWDDMGraphicsActive {
+    if(!self.machine.windowsGuest||![self.launchedWindowsGPU isEqual:@"virtio-gpu"])return NO;
+    NSDictionary *cursorDiag=[self.displayView cursorDiagnostics];
+    return [cursorDiag[@"GlyphUpdates"] unsignedIntegerValue]>0;
+}
+- (void)scheduleWindowsGuestToolsFirstRunPrompt {
+    [self.windowsGuestToolsPromptTimer invalidate];
+    self.windowsGuestToolsPromptTimer=nil;
+    if(!self.machine.windowsGuest||!self.task.running||self.diagnosticDirectory.length||
+       self.windowsGuestToolsBannerDismissed||self.machine.guestToolsFirstRunPromptDismissed)return;
+    if([self hasWindowsGuestToolsInstalledRecord])return;
+    if([self isWindowsOSInstallerISOMountedInSlot0])return;
+    __weak VIMSession *weakSelf=self;
+    self.windowsGuestToolsPromptTimer=[NSTimer scheduledTimerWithTimeInterval:45.0 repeats:NO block:^(NSTimer *timer){
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        s.windowsGuestToolsPromptTimer=nil;
+        if(!s.task.running||s.isPaused||s.windowsAgent.isConnected||s.windowsGuestToolsBannerDismissed||
+           s.machine.guestToolsFirstRunPromptDismissed||s.diagnosticDirectory.length)return;
+        if([s hasWindowsGuestToolsInstalledRecord])return;
+        if([s isWindowsOSInstallerISOMountedInSlot0])return;
+        if([s isWindowsWDDMGraphicsActive])return;
+        for(NSDictionary *img in [VIMSession connectedImagesForMachine:s.machine]) {
+            if([VIMSession isGuestToolsISOPath:img[@"Path"]])return;
+        }
+        [s showWindowsBannerWithID:@"guest-tools-firstrun"
+                          priority:30
+                              icon:@"opticaldisc"
+                             title:VIMLocalized(@"session.guest-tools-banner.title", @"Install Guest Tools")
+                            detail:VIMLocalized(@"session.guest-tools-banner.detail", @"Install Guest Tools for 3D graphics, clipboard sharing, shared folders, and drag-and-drop.")
+                      primaryTitle:VIMLocalized(@"menu.install-guest-tools", @"Install Guest Tools…")
+                     primaryAction:^{
+                         VIMSession *live=weakSelf;
+                         if(live)[live installGuestTools:live];
+                     }
+                    secondaryTitle:nil
+                   secondaryAction:nil
+                     dismissAction:^{
+                         VIMSession *live=weakSelf;
+                         if(!live)return;
+                         live.windowsGuestToolsBannerDismissed=YES;
+                         if([live.machine respondsToSelector:@selector(saveSettings:error:)])
+                             [live.machine saveSettings:@{@"GuestToolsFirstRunPromptDismissed":@YES} error:nil];
+                     }];
+    }];
+}
+- (void)revealSharedFolderFromMenu:(NSMenuItem *)sender {
+    NSString *path=[sender.representedObject isKindOfClass:NSString.class]?sender.representedObject:nil;
+    if(!path.length||![NSFileManager.defaultManager fileExistsAtPath:path])return;
+    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path]]];
+}
+- (void)retryWindowsSharedFolders:(id)sender {
+    (void)sender;
+    if(!self.machine.windowsGuest||!self.task.running)return;
+    self.windowsSharesRetryCount=0;
+    [self.windowsSharesRetryTimer invalidate];self.windowsSharesRetryTimer=nil;
+    self.windowsSharesLastError=nil;
+    [self syncWindowsSharedFoldersWithCompletion:^(BOOL ok,NSString *err){
+        if(!ok&&err.length)VIMPresentError(VIMSessionError(err),self.window);
+    }];
+}
+- (void)addSharedFolderQuickAction:(id)sender {
+    (void)sender;
+    if(!self.machine.windowsGuest)return;
+    NSOpenPanel *panel=[NSOpenPanel openPanel];
+    panel.canChooseDirectories=YES;
+    panel.canChooseFiles=NO;
+    panel.allowsMultipleSelection=NO;
+    panel.prompt=VIMLocalized(@"session.sharing.add-button", @"Share");
+    panel.message=VIMLocalized(@"session.sharing.choose-folder-message", @"Choose a folder on this Mac to share with Windows (mounted on Z:).");
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
+        if(response!=NSModalResponseOK||!panel.URL.isFileURL)return;
+        [self commitSharingEdit:VIMAddSharedFolder(panel.URL)];
+    }];
+}
+- (void)startWindowsGuestAgent {
+    if(!self.machine.windowsGuest||!self.task.running||self.windowsAgent)return;
+    NSDictionary *settings=self.machine.editableConfiguration;
+    self.clipboardSharingEnabled=VIMWindowsPreferenceEnabled(settings,@"ClipboardSyncEnabled");
+    self.windowsAgentWasConnected=NO;
+    VIMWindowsGuestAgent *agent=[VIMWindowsGuestAgent new];
+    agent.devRpcAllowed=(self.diagnosticDirectory.length>0);
+    self.windowsAgent=agent;
+    __weak VIMSession *weakSelf=self;
+    agent.exchangeAllowed=^BOOL{
+        VIMSession *s=weakSelf;
+        if(!s||!s.task.running||s.displayView.displaySleeping||!s.clipboardSharingEnabled)return NO;
+        if(s.windowsDiagnosticClipboardBypass)return YES;
+        if(s.expressInputLocked)return NO;
+        return NSApp.active&&s.window.keyWindow;
+    };
+    agent.receiveAllowed=^BOOL{
+        VIMSession *s=weakSelf;
+        if(!s||!s.task.running||s.displayView.displaySleeping||!s.clipboardSharingEnabled)return NO;
+        if(s.windowsDiagnosticClipboardBypass)return YES;
+        if(s.expressInputLocked)return NO;
+        if(NSApp.active&&s.window.keyWindow)return YES;
+        NSTimeInterval grace=s.windowsAgent.clipboardReceiveGraceInterval;
+        if(grace>0.0&&s.lastFocusLostUptime>0.0)
+            return (NSProcessInfo.processInfo.systemUptime-s.lastFocusLostUptime)<=grace;
+        return NO;
+    };
+    agent.onExpressEvent=^(NSDictionary<NSString *, id> *event){
+        VIMSession *s=weakSelf;
+        if(!s||!s.task.running||!s.expressState||!s.expressState.isActive)return;
+        [s handleIncomingExpressEvent:event];
+    };
+    agent.onDropProgress=^(NSString *dropID,uint64_t bytesTransferred,uint64_t totalBytes,NSString *currentName){
+        [weakSelf updateFileTransferProgressForDropID:dropID bytesTransferred:bytesTransferred totalBytes:totalBytes currentName:currentName];
+    };
+    agent.statusDidChange=^{
+        VIMSession *s=weakSelf;
+        if(!s||!s.task.running)return;
+        BOOL wasConnected=s.windowsAgentWasConnected;
+        BOOL nowConnected=s.windowsAgent.isConnected;
+        s.windowsAgentWasConnected=nowConnected;
+        s.guestIPAddresses=s.windowsAgent.guestIPAddresses;
+        [s refreshGuestStatus];
+        [NSNotificationCenter.defaultCenter postNotificationName:@"VIMNetworkChanged" object:s.machine];
+        if(nowConnected) {
+            [s stopBootMenuKeyInjection];
+            [s.windowsGuestToolsPromptTimer invalidate];s.windowsGuestToolsPromptTimer=nil;
+            [s dismissWindowsBannerWithID:@"guest-tools-firstrun" invokeDismissBlock:NO];
+            BOOL installerRunning=s.windowsAgent.guestInstallerRunning;
+            if(s.windowsInstallerWasRunning&&!installerRunning) {
+                s.guestToolsISOMountedThisBoot=NO;
+                s.windowsToolsUpdateChecked=NO;
+            }
+            s.windowsInstallerWasRunning=installerRunning;
+            [s persistWindowsGuestToolsStatus];
+            if(!wasConnected) {
+                [s scheduleWindowsGuestClockSync];
+                if(!s.expressState.isActive)[s promptToEjectWindowsInstallerISOIfNeeded];
+                [s.windowsAgent sendSetMouseAccel:!s.machine.relativeMouseRawInputEnabled];
+                [s syncWindowsRefreshRate];
+                if([s.launchedWindowsGPU isEqual:@"virtio-gpu"] && s.dynamicResolutionEnabled) {
+                    // The guest driver initially commits its 1024x768
+                    // fallback. Reassert the real window target once the
+                    // agent is up so QEMU can deliver a fresh display event
+                    // even though the dimensions match lastRequestedSize.
+                    s.lastRequestedSize=NSZeroSize;
+                    [s scheduleResize];
+                }
+            }
+            if(s.expressState.isActive) {
+                [s handleExpressAgentStatusUpdate];
+            } else if((installerRunning||s.windowsAgent.guestUpdatesPending)&&s.expressInstallCleanupTimer) {
+                [s.expressInstallCleanupTimer invalidate];
+                s.expressInstallCleanupTimer=nil;
+            } else if(!installerRunning&&!s.windowsAgent.guestUpdatesPending&&!s.expressInstallCleanupDone&&!s.expressInstallCleanupInFlight&&!s.expressInstallCleanupTimer&&
+                      [s.machine.configuration[@"InstallState"] isEqual:@"express-installing"]) {
+                s.expressInstallCleanupTimer=[NSTimer scheduledTimerWithTimeInterval:15.0 repeats:NO block:^(NSTimer *timer){
+                    (void)timer;
+                    VIMSession *live=weakSelf;
+                    if(!live)return;
+                    live.expressInstallCleanupTimer=nil;
+                    if(!live.task.running||!live.windowsAgent.isConnected||
+                       live.windowsAgent.guestInstallerRunning||live.windowsAgent.guestUpdatesPending||live.expressInstallCleanupDone||live.expressInstallCleanupInFlight||
+                       ![live.machine.configuration[@"InstallState"] isEqual:@"express-installing"])return;
+                    live.expressInstallCleanupInFlight=YES;
+                    void (^writeLog)(NSString *)=^(NSString *msg){
+                        if(live.log&&msg.length)[live.log writeData:[msg dataUsingEncoding:NSUTF8StringEncoding]];
+                    };
+                    void (^finalizeExpress)(void)=^{
+                        live.expressInstallCleanupInFlight=NO;
+                        NSError *cleanupErr=nil;
+                        if([live.machine completeWindowsExpressInstall:&cleanupErr]) {
+                            live.expressInstallCleanupDone=YES;
+                            [live dismissWindowsBannerWithID:@"express-manual" invokeDismissBlock:NO];
+                            writeLog(@"\n[ChimeraVM] Express setup completed (vag-agent ready); retired temporary setup media.\n");
+                        } else if(cleanupErr) {
+                            writeLog([NSString stringWithFormat:@"\n[ChimeraVM] Express setup cleanup deferred: %@\n",cleanupErr.localizedDescription]);
+                        }
+                    };
+                    void (^ejectFloppyThenFinalize)(void)=^{
+                        if(live.expressFloppyAttached) {
+                            live.expressFloppyAttached=NO;
+                            [live.control execute:@"eject" arguments:@{@"id":@"express-floppy-device",@"force":@YES} completion:^(id ignored2,NSError *ejectErr2){
+                                (void)ignored2;
+                                if(ejectErr2)writeLog([NSString stringWithFormat:@"\n[ChimeraVM] Warning: QMP eject of express-floppy-device failed: %@\n",ejectErr2.localizedDescription]);
+                                finalizeExpress();
+                            }];
+                        } else {
+                            finalizeExpress();
+                        }
+                    };
+                    if(live.expressSetupISOAttached) {
+                        live.expressSetupISOAttached=NO;
+                        [live.control execute:@"eject" arguments:@{@"id":@"express-setup-device",@"force":@YES} completion:^(id ignored,NSError *ejectErr){
+                            (void)ignored;
+                            if(ejectErr)writeLog([NSString stringWithFormat:@"\n[ChimeraVM] Warning: QMP eject of express-setup-device failed: %@\n",ejectErr.localizedDescription]);
+                            ejectFloppyThenFinalize();
+                        }];
+                    } else {
+                        ejectFloppyThenFinalize();
+                    }
+                }];
+            }
+            if(!s.expressState.isActive) {
+                [s syncWindowsGuestDPIIfNeeded];
+                [s applyDeferredWindowsModernHTTPSCheck];
+            }
+        }
+        if(nowConnected&&!s.expressState.isActive) {
+            [s evaluateVirtioFSStateAndBanners];
+        }
+        if(nowConnected&&!s.windowsSharesSyncInFlight) {
+            NSArray *folders=VIMActiveWindowsShares(s.machine.editableConfiguration);
+            NSString *transport=[s effectiveSharedFolderTransport];
+            NSString *vfsState=[s effectiveVirtioFSState];
+            BOOL retryGuarded=(s.windowsSharesRetryTimer!=nil||s.windowsSharesRetryCount>0);
+            if([transport isEqual:@"virtiofs"]) {
+                NSUInteger validShareCount=[s qmpVirtioFSSharesPayloadFromConfigFolders:folders].count;
+                NSInteger vfsCount=s.windowsAgent.virtioFsShareCount;
+                BOOL countMismatch=(vfsCount>=0&&(NSUInteger)vfsCount!=validShareCount);
+                BOOL stateMismatch=(validShareCount>0&&[vfsState isEqual:@"idle"])||
+                    (validShareCount==0&&[vfsState isEqual:@"active"]);
+                BOOL needsVirtioSync=s.windowsSharesSyncPending||
+                    ((stateMismatch||countMismatch)&&!retryGuarded);
+                if(needsVirtioSync) {
+                    [s syncWindowsSharedFoldersWithCompletion:nil];
+                }
+            } else if([transport isEqual:@"webdav"]) {
+                BOOL shouldMount=folders.count>0&&s.sharedFolderServer.port>0&&s.networkLinkConnected&&[VIMNetworkMode(s.machine.configuration) isEqual:@"shared"];
+                BOOL isMounted=s.windowsAgent.mountedDrive.length>0;
+                if(s.windowsSharesSyncPending||(shouldMount!=isMounted&&!retryGuarded)) {
+                    [s syncWindowsSharedFoldersWithCompletion:nil];
+                }
+            }
+        }
+        if(!nowConnected) {
+            s.windowsToolsUpdateChecked=NO;
+            s.windowsToolsCheckedVersion=nil;
+            s.windowsInstallerWasRunning=NO;
+            [s.expressInstallCleanupTimer invalidate];
+            s.expressInstallCleanupTimer=nil;
+            [s.expressLogonCompleteGraceTimer invalidate];
+            s.expressLogonCompleteGraceTimer=nil;
+        } else {
+            NSString *agentVer=s.windowsAgent.agentVersion?:@"";
+            NSString *driverVer=s.windowsAgent.driverVersion?:@"";
+            if(agentVer.length||driverVer.length) {
+                NSString *reported=[NSString stringWithFormat:@"%@|%@",driverVer,agentVer];
+                if(s.windowsToolsUpdateChecked&&![s.windowsToolsCheckedVersion isEqualToString:reported]) {
+                    s.windowsToolsUpdateChecked=NO;
+                }
+                if(!s.expressState.isActive&&!s.windowsToolsUpdateChecked&&!s.windowsAgent.guestInstallerRunning) {
+                    [s checkWindowsGuestToolsVersion];
+                }
+            }
+        }
+        if(nowConnected&&!s.pointerDeviceSynced) {
+            s.pointerDeviceSynced=YES;
+            [s selectPointerDevice];
+        }
+    };
+    NSError *err=nil;
+    if(![agent startWithSocketPath:[self.runtimeDirectory stringByAppendingPathComponent:@"win-agent"] error:&err]) {
+        [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Windows Guest Agent socket connect deferred: %@\n",err.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+    }
+}
++ (nullable NSDictionary<NSString *, id> *)bundledGuestToolsVersionInfo {
+    NSMutableArray<NSString *> *candidates=[NSMutableArray new];
+    NSString *bundled=[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/GuestToolsVersion.json"];
+    if(bundled.length)[candidates addObject:bundled];
+    NSString *root=VIMDevelopmentSourceRoot();
+    if(root.length) {
+        for(NSString *name in @[@"ChimeraVMTools.version.json",@"VirtualAeroGlassTools.version.json"]) {
+            [candidates addObject:[[root stringByAppendingPathComponent:@"Build/Win7-Drivers"] stringByAppendingPathComponent:name]];
+            [candidates addObject:[[root stringByAppendingPathComponent:@"Source/Build/Win7-Drivers"] stringByAppendingPathComponent:name]];
+        }
+    }
+    for(NSString *path in candidates) {
+        NSData *data=[NSData dataWithContentsOfFile:path];
+        if(!data.length)continue;
+        id obj=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if([obj isKindOfClass:NSDictionary.class])return obj;
+    }
+    return nil;
+}
+- (nullable NSDictionary<NSString *, id> *)bundledGuestToolsVersionInfo {
+    return [VIMSession bundledGuestToolsVersionInfo];
+}
+- (void)persistWindowsGuestToolsStatus {
+    if(!self.machine.windowsGuest||!self.machine.URL||!self.windowsAgent.isConnected)return;
+    NSString *agentVer=self.windowsAgent.agentVersion?:@"";
+    NSString *driverVer=self.windowsAgent.driverVersion?:@"";
+    NSString *osVer=self.windowsAgent.guestOSVersion?:@"";
+    NSString *rootCertVer=self.windowsAgent.guestRootCertBundleVersion?:@"";
+    BOOL tls12=(self.windowsAgent.guestTLS12RegistryEnabled||self.windowsAgent.guestTLS12Enabled);
+    NSDictionary *existingPersisted=[self readPersistedGuestToolsStatus];
+    NSMutableDictionary *snapshot=[NSMutableDictionary new];
+    snapshot[@"InstalledOnce"]=@YES;
+    if(agentVer.length)snapshot[@"AgentVersion"]=agentVer;
+    if(driverVer.length)snapshot[@"DriverVersion"]=driverVer;
+    if(osVer.length)snapshot[@"GuestOSVersion"]=osVer;
+    snapshot[@"TLS12Enabled"]=@(tls12);
+    snapshot[@"KB3140245Present"]=@(self.windowsAgent.guestKB3140245Present);
+    snapshot[@"KB4019276Present"]=@(self.windowsAgent.guestKB4019276Present);
+    snapshot[@"KB4474419Present"]=@(self.windowsAgent.guestKB4474419Present);
+    snapshot[@"KB4490628Present"]=@(self.windowsAgent.guestKB4490628Present);
+    if([existingPersisted[@"PendingGuestToolsVirtioFsInstall"] boolValue]) {
+        snapshot[@"PendingGuestToolsVirtioFsInstall"]=@YES;
+    }
+    if(rootCertVer.length)snapshot[@"RootCertBundleVersion"]=rootCertVer;
+    if(self.lastPersistedGuestToolsSnapshot&&[self.lastPersistedGuestToolsSnapshot isEqualToDictionary:snapshot])return;
+    self.lastPersistedGuestToolsSnapshot=[snapshot copy];
+    snapshot[@"UpdatedAt"]=NSDate.date;
+    NSData *plist=[NSPropertyListSerialization dataWithPropertyList:snapshot format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
+    if(plist)[plist writeToURL:[self.machine.URL URLByAppendingPathComponent:@"State/GuestToolsStatus.plist"] options:NSDataWritingAtomic error:NULL];
+}
+- (NSDictionary<NSString *, id> *)guestToolsUpdateState {
+    NSDictionary *bundled=[self bundledGuestToolsVersionInfo];
+    if(!bundled)return @{@"Bundled":@{},@"Available":@NO,@"Signature":@""};
+    NSString *bundledAgent=[bundled[@"agent_version"] isKindOfClass:NSString.class]?bundled[@"agent_version"]:@"";
+    NSString *bundledDriver=[bundled[@"driver_version"] isKindOfClass:NSString.class]?bundled[@"driver_version"]:@"";
+    NSString *guestAgent=self.windowsAgent.agentVersion?:@"";
+    NSString *guestDriver=self.windowsAgent.driverVersion?:@"";
+    BOOL agentOutdated=bundledAgent.length&&guestAgent.length&&
+        ([VIMUpdateChecker compareVersion:bundledAgent toVersion:guestAgent]==NSOrderedDescending);
+    BOOL driverMissing=self.windowsAgent.isConnected&&bundledDriver.length&&!guestDriver.length&&
+        (!self.launchedWindowsGPU.length||[self.launchedWindowsGPU isEqual:@"virtio-gpu"]);
+    BOOL driverOutdated=driverMissing||(bundledDriver.length&&guestDriver.length&&
+        ([VIMUpdateChecker compareVersion:bundledDriver toVersion:guestDriver]==NSOrderedDescending));
+    NSString *sig=[NSString stringWithFormat:@"%@|%@",bundledDriver,bundledAgent];
+    return @{@"Bundled":bundled,@"Available":@(agentOutdated||driverOutdated),@"Signature":sig};
+}
+- (BOOL)guestToolsUpdateAvailable {
+    if(!self.machine.windowsGuest)return NO;
+    return [[VIMSession guestToolsStatusForMachine:self.machine][@"UpdateAvailable"] boolValue];
+}
++ (NSDictionary<NSString *, id> *)guestToolsStatusForMachine:(VIMMachine *)machine {
+    VIMSession *session=machine?sessions[SessionKey(machine)]:nil;
+    BOOL running=(session!=nil&&session.task.running);
+    BOOL connected=(running&&session.windowsAgent.isConnected);
+    NSDictionary *bundled=[self bundledGuestToolsVersionInfo];
+    NSString *bundledDriver=[bundled[@"driver_version"] isKindOfClass:NSString.class]?bundled[@"driver_version"]:@"";
+    NSString *bundledAgent=[bundled[@"agent_version"] isKindOfClass:NSString.class]?bundled[@"agent_version"]:@"";
+    NSString *bundledRootCert=[bundled[@"root_cert_bundle_version"] isKindOfClass:NSString.class]?bundled[@"root_cert_bundle_version"]:@"";
+    NSDictionary *persisted=machine?[self readPersistedGuestToolsStatusForMachine:machine]:nil;
+    NSString *persistedDriver=[persisted[@"DriverVersion"] isKindOfClass:NSString.class]?persisted[@"DriverVersion"]:@"";
+    NSString *persistedAgent=[persisted[@"AgentVersion"] isKindOfClass:NSString.class]?persisted[@"AgentVersion"]:@"";
+    NSString *persistedOS=[persisted[@"GuestOSVersion"] isKindOfClass:NSString.class]?persisted[@"GuestOSVersion"]:@"";
+    NSString *persistedRootCert=[persisted[@"RootCertBundleVersion"] isKindOfClass:NSString.class]?persisted[@"RootCertBundleVersion"]:@"";
+
+    NSString *driverVer=connected?(session.windowsAgent.driverVersion?:@""):persistedDriver;
+    NSString *agentVer=connected?(session.windowsAgent.agentVersion?:@""):persistedAgent;
+    NSString *guestOSVer=@"";
+    if(connected&&session.windowsAgent.guestOSVersion.length)guestOSVer=session.windowsAgent.guestOSVersion;
+    else if(persistedOS.length)guestOSVer=persistedOS;
+    else guestOSVer=VIMWindowsDefaultOSVersionStringForConfiguration(machine.guest,machine.configuration);
+
+    BOOL installed=connected||[persisted[@"InstalledOnce"] boolValue]||driverVer.length>0||agentVer.length>0;
+    BOOL agentOutdated=bundledAgent.length&&agentVer.length&&
+        ([VIMUpdateChecker compareVersion:bundledAgent toVersion:agentVer]==NSOrderedDescending);
+    BOOL driverMissing=connected&&bundledDriver.length&&!driverVer.length&&
+        (!session.launchedWindowsGPU.length||[session.launchedWindowsGPU isEqual:@"virtio-gpu"]);
+    BOOL driverOutdated=driverMissing||(bundledDriver.length&&driverVer.length&&
+        ([VIMUpdateChecker compareVersion:bundledDriver toVersion:driverVer]==NSOrderedDescending));
+    BOOL updateAvailable=installed&&(agentOutdated||driverOutdated);
+
+    BOOL tls12Enabled=connected?(session.windowsAgent.guestTLS12RegistryEnabled||session.windowsAgent.guestTLS12Enabled):
+        [persisted[@"TLS12Enabled"] boolValue];
+    BOOL tlsRebootRequired=connected?session.windowsAgent.guestTLSRebootRequired:NO;
+    BOOL kb3140245Present=connected?session.windowsAgent.guestKB3140245Present:[persisted[@"KB3140245Present"] boolValue];
+    BOOL kb4019276Present=connected?session.windowsAgent.guestKB4019276Present:[persisted[@"KB4019276Present"] boolValue];
+    NSString *rootCertVer=connected?(session.windowsAgent.guestRootCertBundleVersion?:@""):persistedRootCert;
+    BOOL rootCertsOutdated=(bundledRootCert.length>0&&installed&&![bundledRootCert isEqualToString:rootCertVer]);
+    BOOL installerRunning=connected?session.windowsAgent.guestInstallerRunning:NO;
+
+    return @{
+        @"Running":@(running),
+        @"Connected":@(connected),
+        @"Installed":@(installed),
+        @"UpdateAvailable":@(updateAvailable),
+        @"DriverVersion":driverVer?:@"",
+        @"AgentVersion":agentVer?:@"",
+        @"BundledDriverVersion":bundledDriver?:@"",
+        @"BundledAgentVersion":bundledAgent?:@"",
+        @"BundledRootCertVersion":bundledRootCert?:@"",
+        @"GuestOSVersion":guestOSVer?:@"",
+        @"TLS12Enabled":@(tls12Enabled),
+        @"TLSRebootRequired":@(tlsRebootRequired),
+        @"KB3140245Present":@(kb3140245Present),
+        @"KB4019276Present":@(kb4019276Present),
+        @"RootCertBundleVersion":rootCertVer?:@"",
+        @"RootCertsOutdated":@(rootCertsOutdated),
+        @"InstallerRunning":@(installerRunning),
+    };
+}
++ (void)applyModernHTTPSForMachine:(VIMMachine *)machine window:(NSWindow *)window completion:(void (^_Nullable)(BOOL ok, NSString *_Nullable message))completion {
+    NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
+    if(!machine||!machine.windowsGuest){if(completion)completion(NO,nil);return;}
+    VIMSession *session=sessions[SessionKey(machine)];
+    NSWindow *presentWindow=window?:session.window?:NSApp.mainWindow;
+    if(!session||!session.task.running) {
+        NSString *msg=VIMLocalized(@"session.tls.start-vm-detail", @"Start this Windows virtual machine before applying Modern HTTPS (TLS 1.2 and Root CA) settings.");
+        NSAlert *alert=[NSAlert new];
+        alert.messageText=VIMLocalized(@"session.tls.start-vm-title", @"Start Virtual Machine First");
+        alert.informativeText=msg;
+        [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+        VIMPresentAlert(alert,presentWindow,nil);
+        if(completion)completion(NO,msg);
+        return;
+    }
+    [session applyWindowsModernHTTPSInteractive:YES window:presentWindow completion:completion];
+}
++ (void)restartGuestForMachine:(VIMMachine *)machine {
+    NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
+    if(!machine)return;
+    VIMSession *session=sessions[SessionKey(machine)];
+    if(!session||!session.task.running)return;
+    [session restartWindowsGuestInteractive:YES];
+}
++ (void)installGuestToolsForMachine:(VIMMachine *)machine window:(NSWindow *)window {
+    NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
+    if(!machine||!machine.windowsGuest)return;
+    VIMSession *session=sessions[SessionKey(machine)];
+    NSWindow *presentWindow=window?:session.window?:NSApp.mainWindow;
+    if(session&&session.task.running) {
+        [session presentInstallGuestToolsInWindow:presentWindow];
+        return;
+    }
+    NSString *isoPath=[self guestToolsISOPath];
+    if(!isoPath.length) {
+        VIMPresentError(VIMSessionError(VIMLocalized(@"session.guest-tools-iso-missing", @"Guest Tools disc image is missing from this app.")),presentWindow);
+        return;
+    }
+    for(NSDictionary *img in [self connectedImagesForMachine:machine]) {
+        if([img[@"Path"] isEqualToString:isoPath]) {
+            NSAlert *alert=[NSAlert new];
+            alert.messageText=VIMLocalized(@"session.guest-tools-cd-inserted", @"Guest Tools CD Inserted");
+            alert.informativeText=VIMLocalized(@"session.guest-tools-cd-inserted-info", @"Open the ChimeraVM Tools drive in Windows Explorer and run Setup.exe to install graphics drivers and integration tools.");
+            [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+            VIMPresentAlert(alert,presentWindow,nil);
+            return;
+        }
+    }
+    NSUInteger targetSlot=NSNotFound;
+    for(NSUInteger slot=0;slot<VIMImageSlotCount;slot++) {
+        if(![self imageRecordForMachine:machine slot:slot]){targetSlot=slot;break;}
+    }
+    if(targetSlot==NSNotFound) {
+        VIMPresentError(VIMSessionError(VIMLocalized(@"session.all-cd-slots-in-use", @"All four CD/DVD image slots are in use. Disconnect an image first.")),presentWindow);
+        return;
+    }
+    [self insertImage:isoPath slot:targetSlot machine:machine completion:^(NSError *error){
+        if(error){VIMPresentError(error,presentWindow);return;}
+        NSAlert *alert=[NSAlert new];
+        alert.messageText=VIMLocalized(@"session.guest-tools-cd-inserted", @"Guest Tools CD Inserted");
+        alert.informativeText=VIMLocalized(@"session.guest-tools-cd-inserted-info", @"Open the ChimeraVM Tools drive in Windows Explorer and run Setup.exe to install graphics drivers and integration tools.");
+        [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+        VIMPresentAlert(alert,presentWindow,nil);
+    }];
+}
+- (void)autoEjectBundledGuestToolsISOIfMounted {
+    if(!self.machine.windowsGuest||!self.task.running||self.mediaChangePending)return;
+    if(self.windowsAgent.guestInstallerRunning||self.guestToolsISOMountedThisBoot)return;
+    for(NSDictionary *img in [VIMSession connectedImagesForMachine:self.machine]) {
+        NSString *imgPath=img[@"Path"];
+        if([VIMSession isGuestToolsISOPath:imgPath]) {
+            NSUInteger slot=[img[@"Slot"] unsignedIntegerValue];
+            __weak VIMSession *weakSelf=self;
+            [VIMSession insertImage:@"" slot:slot machine:self.machine completion:^(NSError *err){
+                VIMSession *s=weakSelf;
+                if(!s)return;
+                if(!err) {
+                    [s.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Auto-ejected up-to-date Guest Tools ISO from slot %lu\n",(unsigned long)slot] dataUsingEncoding:NSUTF8StringEncoding]];
+                } else {
+                    [s.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Auto-eject Guest Tools ISO skipped: %@\n",err.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+                }
+            }];
+            break;
+        }
+    }
+}
+- (void)checkWindowsGuestToolsVersion {
+    if(self.windowsToolsUpdateChecked||self.windowsAgent.guestInstallerRunning)return;
+    self.windowsToolsUpdateChecked=YES;
+    NSString *agentVer=self.windowsAgent.agentVersion?:@"";
+    NSString *driverVer=self.windowsAgent.driverVersion?:@"";
+    self.windowsToolsCheckedVersion=(agentVer.length||driverVer.length)?[NSString stringWithFormat:@"%@|%@",driverVer,agentVer]:nil;
+    [self persistWindowsGuestToolsStatus];
+    NSDictionary *state=[self guestToolsUpdateState];
+    if(![state[@"Available"] boolValue]) {
+        [self dismissWindowsBannerWithID:@"guest-tools-update" invokeDismissBlock:NO];
+        [self autoEjectBundledGuestToolsISOIfMounted];
+        return;
+    }
+    if(self.guestToolsISOMountedThisBoot)return;
+    NSString *sig=state[@"Signature"]?:@"";
+    if(self.diagnosticDirectory.length||!sig.length)return;
+    if([self.windowsToolsUpdateAlertedSignature isEqualToString:sig])return;
+    NSString *dismissed=[self.machine.editableConfiguration[@"DismissedGuestToolsVersion"] isKindOfClass:NSString.class]?self.machine.editableConfiguration[@"DismissedGuestToolsVersion"]:nil;
+    if([dismissed isEqualToString:sig])return;
+    self.windowsToolsUpdateAlertedSignature=sig;
+    NSDictionary *bundled=state[@"Bundled"];
+    NSString *bundledDriver=[bundled[@"driver_version"] isKindOfClass:NSString.class]?bundled[@"driver_version"]:@"";
+    NSString *bundledAgent=[bundled[@"agent_version"] isKindOfClass:NSString.class]?bundled[@"agent_version"]:@"";
+    __weak VIMSession *weakSelf=self;
+    [self showWindowsBannerWithID:@"guest-tools-update"
+                         priority:50
+                             icon:@"arrow.down.circle"
+                            title:VIMLocalized(@"session.guest-tools-banner.update-title", @"Guest Tools Update Available")
+                           detail:[NSString stringWithFormat:
+                               VIMLocalized(@"session.guest-tools-banner.update-detail", @"Guest Tools %@ (driver %@) is ready to install."),
+                               bundledAgent.length?bundledAgent:@"-",bundledDriver.length?bundledDriver:@"-"]
+                     primaryTitle:VIMLocalized(@"session.guest-tools-banner.update-action", @"Update Guest Tools…")
+                    primaryAction:^{
+                        VIMSession *live=weakSelf;
+                        if(live)[live installGuestTools:live];
+                    }
+                   secondaryTitle:nil
+                  secondaryAction:nil
+                    dismissAction:^{
+                        VIMSession *live=weakSelf;
+                        if(!live)return;
+                        if([live.machine respondsToSelector:@selector(saveSettings:error:)])
+                            [live.machine saveSettings:@{@"DismissedGuestToolsVersion":sig} error:nil];
+                    }];
+}
+- (NSArray<NSDictionary<NSString *, id> *> *)qmpVirtioFSSharesPayloadFromConfigFolders:(NSArray *)folders {
+    NSMutableArray<NSDictionary<NSString *, id> *> *out=[NSMutableArray array];
+    NSMutableSet<NSString *> *seenNames=[NSMutableSet set];
+    for(id item in folders) {
+        if(![item isKindOfClass:NSDictionary.class])continue;
+        NSString *name=[item[@"Name"] isKindOfClass:NSString.class]?item[@"Name"]:@"";
+        NSString *folderPath=[item[@"Path"] isKindOfClass:NSString.class]?item[@"Path"]:@"";
+        if(!name.length||!folderPath.isAbsolutePath)continue;
+        NSString *lower=name.lowercaseString;
+        if([seenNames containsObject:lower])continue;
+        BOOL isDir=NO;
+        if(![NSFileManager.defaultManager fileExistsAtPath:folderPath isDirectory:&isDir]||!isDir)continue;
+        [seenNames addObject:lower];
+        [out addObject:@{@"name":name,@"path":folderPath,@"readonly":@([item[@"ReadOnly"] boolValue])}];
+    }
+    return out;
+}
+- (BOOL)writeVirtioFSSharesJSONForFolders:(NSArray *)folders error:(NSError **)error {
+    if(!self.runtimeDirectory.length)return NO;
+    NSArray *shares=[self qmpVirtioFSSharesPayloadFromConfigFolders:folders?:@[]];
+    NSData *json=[NSJSONSerialization dataWithJSONObject:@{@"shares":shares} options:0 error:error];
+    if(!json)return NO;
+    NSString *path=[self.runtimeDirectory stringByAppendingPathComponent:@"virtiofs-shares.json"];
+    return [json writeToFile:path options:NSDataWritingAtomic error:error];
+}
+- (NSString *)effectiveVirtioFSState {
+    if(!self.virtioFsDeviceAttached)return @"disabled";
+    if(!self.task.running)return @"disabled";
+    if(!self.windowsAgent.isConnected)return @"starting";
+    NSString *reported=self.windowsAgent.virtioFsState;
+    if([@[@"active",@"idle",@"starting",@"unavailable",@"disabled"] containsObject:reported?:@""]) {
+        return reported;
+    }
+    // Older Guest Tools / vag-agent predating VirtIO-FS reports no virtioFsState:
+    // treat as unavailable so WebDAV fallback works seamlessly without regression.
+    return @"unavailable";
+}
+- (NSString *)effectiveVirtioFSReason {
+    if(!self.virtioFsDeviceAttached)return @"disabled";
+    if(!self.windowsAgent.isConnected)return @"agent-not-connected";
+    if(self.windowsAgent.virtioFsReason.length)return self.windowsAgent.virtioFsReason;
+    if(!self.windowsAgent.virtioFsState.length)return @"guest-tools-outdated";
+    return @"";
+}
+- (NSString *)effectiveSharedFolderTransport {
+    NSString *state=[self effectiveVirtioFSState];
+    NSString *backend=VIMWindowsSharedFolderBackend(self.machine.guest,self.machine.editableConfiguration);
+    if([state isEqual:@"active"]||[state isEqual:@"idle"]) {
+        return @"virtiofs";
+    }
+    if([state isEqual:@"starting"]) {
+        if(self.virtioFsFallbackActive&&![backend isEqual:@"virtiofs"])return @"webdav";
+        return @"virtiofs";
+    }
+    if([backend isEqual:@"virtiofs"])return @"none";
+    return @"webdav";
+}
+- (void)setPendingGuestToolsVirtioFsInstallFlag:(BOOL)pending {
+    if(!self.machine.URL)return;
+    NSMutableDictionary *persisted=[(self.readPersistedGuestToolsStatus?:@{}) mutableCopy];
+    if(pending)persisted[@"PendingGuestToolsVirtioFsInstall"]=@YES;
+    else [persisted removeObjectForKey:@"PendingGuestToolsVirtioFsInstall"];
+    persisted[@"UpdatedAt"]=NSDate.date;
+    NSData *plist=[NSPropertyListSerialization dataWithPropertyList:persisted format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
+    if(plist)[plist writeToURL:[self.machine.URL URLByAppendingPathComponent:@"State/GuestToolsStatus.plist"] options:NSDataWritingAtomic error:NULL];
+    self.lastPersistedGuestToolsSnapshot=nil;
+}
+- (void)ejectEphemeralUpdatesISOWithCompletion:(void (^_Nullable)(void))completion {
+    NSUInteger slot=self.ephemeralUpdatesSlot;
+    NSString *isoPath=self.ephemeralUpdatesISOPath;
+    self.ephemeralUpdatesSlot=NSNotFound;
+    self.ephemeralUpdatesISOPath=nil;
+    void (^cleanupFile)(void)=^{
+        if(isoPath.length)[NSFileManager.defaultManager removeItemAtPath:isoPath error:nil];
+        if(completion)completion();
+    };
+    if(slot!=NSNotFound&&self.task.running) {
+        [self changeRemovableMedia:@"" format:nil slot:slot completion:^(NSError *ignored){
+            (void)ignored;
+            cleanupFile();
+        }];
+    } else {
+        cleanupFile();
+    }
+}
+- (void)presentPathBWindows7UpdatesDownloadFailure:(nullable NSError *)err
+                                           entries:(NSArray<VIMWindowsUpdateEntry *> *)entries {
+    if(!self.window||!self.task.running)return;
+    NSString *reason=[VIMWindowsUpdateCatalog userFriendlyReasonForError:err];
+    NSUInteger savedCount=[err.userInfo[VIMWindowsUpdateCompletedCountKey] unsignedIntegerValue];
+    NSUInteger totalCount=[err.userInfo[VIMWindowsUpdateTotalCountKey] unsignedIntegerValue]?:entries.count;
+    NSString *resumeNote=savedCount>0
+        ?[NSString stringWithFormat:VIMLocalized(@"session.win7-updates.failed-saved-partial", @"%lu of %lu updates were saved, so retrying will resume where it left off."), (unsigned long)savedCount, (unsigned long)totalCount]
+        :VIMLocalized(@"session.win7-updates.failed-saved-generic", @"Completed files are saved automatically, so retrying picks up where it left off.");
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=VIMLocalized(@"session.win7-updates.failed-title", @"Couldn’t Download Windows 7 Updates");
+    alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"session.win7-updates.failed-detail", @"%@ %@\n\nShared folders remain available in compatibility mode, and you can install updates anytime later."),reason,resumeNote];
+    [alert addButtonWithTitle:VIMLocalized(@"session.win7-updates.retry", @"Retry")];
+    [alert addButtonWithTitle:VIMLocalized(@"session.win7-updates.import-local", @"Import Local Files…")];
+    [alert addButtonWithTitle:VIMLocalized(@"session.win7-updates.keep-compat", @"Keep Compatibility Mode")];
+    __weak VIMSession *weakSelf=self;
+    VIMPresentAlert(alert,self.window,^(NSModalResponse resp){
+        VIMSession *s=weakSelf;
+        if(!s||!s.task.running)return;
+        if(resp==NSAlertFirstButtonReturn) {
+            [s startPathBWindows7UpdatesRepair];
+        } else if(resp==NSAlertSecondButtonReturn) {
+            NSOpenPanel *panel=[NSOpenPanel openPanel];
+            panel.canChooseDirectories=YES;
+            panel.canChooseFiles=NO;
+            panel.allowsMultipleSelection=NO;
+            panel.prompt=VIMLocalized(@"creation.windows-updates-import-prompt", @"Import");
+            panel.message=VIMLocalized(@"creation.updates.win7-import", @"Choose a folder containing Windows 7 SP1 update (.msu) files.");
+            [panel beginSheetModalForWindow:s.window completionHandler:^(NSModalResponse pResp){
+                VIMSession *ps=weakSelf;
+                if(!ps||!ps.task.running)return;
+                if(pResp!=NSModalResponseOK||!panel.URL) {
+                    [ps evaluateVirtioFSStateAndBanners];
+                    return;
+                }
+                NSURL *pickedURL=panel.URL;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                    NSError *impErr=nil;
+                    NSUInteger imported=[VIMWindowsUpdateCatalog importUpdatesFromDirectory:pickedURL entries:entries cacheDirectory:nil error:&impErr];
+                    dispatch_async(dispatch_get_main_queue(),^{
+                        VIMSession *live=weakSelf;
+                        if(!live||!live.task.running)return;
+                        if(imported>0) {
+                            [live startPathBWindows7UpdatesRepair];
+                        } else {
+                            NSAlert *noMatch=[NSAlert new];
+                            noMatch.messageText=VIMLocalized(@"creation.windows-updates-import-none-title", @"No Matching Updates Found");
+                            noMatch.informativeText=impErr?[VIMWindowsUpdateCatalog userFriendlyReasonForError:impErr]:VIMLocalized(@"creation.windows-updates-import-none-detail", @"No verified Windows 7 SP1 update (.msu) files were found in the selected folder.");
+                            [noMatch addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+                            VIMPresentAlert(noMatch,live.window,^(NSModalResponse ignored){
+                                (void)ignored;
+                                [live evaluateVirtioFSStateAndBanners];
+                            });
+                        }
+                    });
+                });
+            }];
+        } else {
+            s.windowsKB4474419BannerDismissed=YES;
+        }
+    });
+}
+- (void)startPathBWindows7UpdatesRepair {
+    if(!self.machine.windowsGuest||!self.task.running||self.windowsUpdatesInstallInFlight)return;
+    NSString *arch=VIMWindowsCanonicalArch(self.machine.guest,self.machine.configuration);
+    NSError *catErr=nil;
+    NSArray<VIMWindowsUpdateEntry *> *entries=[VIMWindowsUpdateCatalog entriesForGuest:@"win7" arch:arch build:7601 catalogURL:nil error:&catErr];
+    if(!entries.count) {
+        VIMPresentError(catErr?:VIMSessionError(VIMLocalized(@"session.win7-updates.catalog-missing", @"Windows 7 SP1 update catalog entries were not found.")),self.window);
+        return;
+    }
+    self.windowsUpdatesInstallInFlight=YES;
+    [self dismissWindowsBannerWithID:@"virtiofs-kb4474419-repair" invokeDismissBlock:NO];
+    [self.log writeData:[@"\n[ChimeraVM] Starting Windows 7 SP1 required updates download (KB4490628/KB4474419/KB3140245)…\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    __weak VIMSession *weakSelf=self;
+    __block NSTimeInterval lastBannerUpdate=0;
+    __block BOOL lastRetrying=NO;
+    void (^showProgressBanner)(NSString *, BOOL) = ^(NSString *detailText, BOOL allowCancel) {
+        VIMSession *ps=weakSelf;
+        if(!ps||!ps.task.running)return;
+        [ps showWindowsBannerWithID:@"virtiofs-kb4474419-progress"
+                           priority:56
+                               icon:@"arrow.down.circle"
+                              title:VIMLocalized(@"session.win7-updates.progress-title", @"Installing Windows 7 Updates")
+                             detail:detailText
+                       primaryTitle:allowCancel?VIMLocalized(@"common.cancel", @"Cancel"):nil
+                      primaryAction:allowCancel?^{
+                          VIMSession *live=weakSelf;
+                          if(live)[live.windowsUpdatesDownloadHandle cancel];
+                      }:nil
+                     secondaryTitle:nil
+                    secondaryAction:nil
+                      dismissAction:nil];
+    };
+    showProgressBanner(VIMLocalized(@"session.win7-updates.preparing", @"Preparing Windows 7 updates…"), YES);
+
+    self.windowsUpdatesDownloadHandle=[VIMWindowsUpdateCatalog ensureEntriesCached:entries cacheDirectory:nil statusProgress:^(VIMWindowsUpdateProgress *st){
+        VIMSession *s=weakSelf;
+        if(!s||!s.task.running)return;
+        NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+        if(st.retrying!=lastRetrying||(now-lastBannerUpdate)>=0.20||st.completedBytes>=st.totalBytes) {
+            lastBannerUpdate=now;
+            lastRetrying=st.retrying;
+            showProgressBanner(st.statusMessage, YES);
+        }
+    } completion:^(BOOL ok,NSArray<NSDictionary<NSString *,id> *> *staged,NSError *err){
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        s.windowsUpdatesDownloadHandle=nil;
+        if(!ok||!staged.count||!s.task.running) {
+            [s dismissWindowsBannerWithID:@"virtiofs-kb4474419-progress" invokeDismissBlock:NO];
+            s.windowsUpdatesInstallInFlight=NO;
+            if(!s.task.running)return;
+            if(err&&[err.domain isEqualToString:NSCocoaErrorDomain]&&err.code==NSUserCancelledError) {
+                [s evaluateVirtioFSStateAndBanners];
+                return;
+            }
+            [s presentPathBWindows7UpdatesDownloadFailure:err entries:entries];
+            return;
+        }
+        showProgressBanner(VIMLocalized(@"session.win7-updates.installing-in-windows", @"Installing updates inside Windows…"), NO);
+        NSString *isoPath=[s.runtimeDirectory stringByAppendingPathComponent:@"VAGWindowsUpdates.iso"];
+        NSArray<NSDictionary<NSString *,id> *> *stagedCopy=[staged copy];
+        NSString *archCopy=[arch copy];
+        // Assemble VAGWindowsUpdates.iso (copy + SHA-256 + hdiutil makehybrid) off the main thread.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+            NSError *isoErr=nil;
+            BOOL built=[VIMWindowsUpdateCatalog createTransientUpdatesISOForStagedUpdates:stagedCopy guest:@"win7" arch:archCopy build:7601 outputURL:[NSURL fileURLWithPath:isoPath] error:&isoErr];
+            dispatch_async(dispatch_get_main_queue(),^{
+                VIMSession *isoS=weakSelf;
+                if(!isoS){[NSFileManager.defaultManager removeItemAtPath:isoPath error:nil];return;}
+                if(!built||!isoS.task.running) {
+                    [NSFileManager.defaultManager removeItemAtPath:isoPath error:nil];
+                    [isoS dismissWindowsBannerWithID:@"virtiofs-kb4474419-progress" invokeDismissBlock:NO];
+                    isoS.windowsUpdatesInstallInFlight=NO;
+                    if(!built)VIMPresentError(isoErr?:VIMSessionError(@"Couldn’t prepare the Windows 7 updates disc image."),isoS.window);
+                    [isoS evaluateVirtioFSStateAndBanners];
+                    return;
+                }
+                NSUInteger freeSlot=NSNotFound;
+                for(NSUInteger slot=0;slot<VIMImageSlotCount;slot++) {
+                    if(![VIMSession imageRecordForMachine:isoS.machine slot:slot]){freeSlot=slot;break;}
+                }
+                if(freeSlot==NSNotFound) {
+                    [NSFileManager.defaultManager removeItemAtPath:isoPath error:nil];
+                    [isoS dismissWindowsBannerWithID:@"virtiofs-kb4474419-progress" invokeDismissBlock:NO];
+                    isoS.windowsUpdatesInstallInFlight=NO;
+                    VIMPresentError(VIMSessionError(VIMLocalized(@"session.all-cd-slots-in-use", @"All four CD/DVD image slots are in use. Disconnect an image first.")),isoS.window);
+                    [isoS evaluateVirtioFSStateAndBanners];
+                    return;
+                }
+                // Ephemeral hot-mount: bypasses Machine.plist persistence completely.
+                [isoS changeRemovableMedia:isoPath format:@"raw" slot:freeSlot completion:^(NSError *mountErr){
+                    VIMSession *live=weakSelf;
+                    if(!live)return;
+                    if(mountErr) {
+                        [NSFileManager.defaultManager removeItemAtPath:isoPath error:nil];
+                        [live dismissWindowsBannerWithID:@"virtiofs-kb4474419-progress" invokeDismissBlock:NO];
+                        live.windowsUpdatesInstallInFlight=NO;
+                        VIMPresentError(mountErr,live.window);
+                        [live evaluateVirtioFSStateAndBanners];
+                        return;
+                    }
+                    live.ephemeralUpdatesSlot=freeSlot;
+                    live.ephemeralUpdatesISOPath=isoPath;
+                    [live.windowsAgent requestInstallUpdatesWithCompletion:^(BOOL instOK,BOOL rebootReq,NSString *instErr){
+                        VIMSession *doneS=weakSelf;
+                        if(!doneS)return;
+                        [doneS ejectEphemeralUpdatesISOWithCompletion:^{
+                            [doneS dismissWindowsBannerWithID:@"virtiofs-kb4474419-progress" invokeDismissBlock:NO];
+                            doneS.windowsUpdatesInstallInFlight=NO;
+                            if(!instOK) {
+                                VIMPresentError(VIMSessionError(instErr?:@"Windows update installation didn’t finish. You can try again later."),doneS.window);
+                                [doneS evaluateVirtioFSStateAndBanners];
+                                return;
+                            }
+                            [doneS setPendingGuestToolsVirtioFsInstallFlag:YES];
+                            if(rebootReq&&doneS.task.running&&doneS.windowsAgent.isConnected) {
+                                NSAlert *alert=[NSAlert new];
+                                alert.messageText=VIMLocalized(@"session.win7-updates.reboot-title", @"Updates installed — restart Windows to enable fast shared folders");
+                                alert.informativeText=VIMLocalized(@"session.win7-updates.reboot-detail", @"ChimeraVM will finish setting up fast shared folders automatically after Windows restarts.");
+                                [alert addButtonWithTitle:VIMLocalized(@"session.restart-now", @"Restart Now")];
+                                [alert addButtonWithTitle:VIMLocalized(@"common.later", @"Later")];
+                                VIMPresentAlert(alert,doneS.window,^(NSModalResponse resp){
+                                    if(resp==NSAlertFirstButtonReturn&&doneS.task.running&&doneS.windowsAgent.isConnected) {
+                                        [doneS.windowsAgent requestRestartWithCompletion:nil];
+                                    }
+                                });
+                            } else if(doneS.task.running&&doneS.windowsAgent.isConnected) {
+                                [doneS evaluateVirtioFSStateAndBanners];
+                            }
+                        }];
+                    }];
+                }];
+            });
+        });
+    }];
+}
+- (void)evaluateVirtioFSStateAndBanners {
+    if(!self.machine.windowsGuest||!self.task.running)return;
+    NSDictionary *config=self.machine.editableConfiguration;
+    NSArray *folders=VIMActiveWindowsShares(config);
+    NSString *state=[self effectiveVirtioFSState];
+    NSString *reason=[self effectiveVirtioFSReason];
+    NSString *backend=VIMWindowsSharedFolderBackend(self.machine.guest,config);
+
+    if([state isEqual:@"active"]||[state isEqual:@"idle"]) {
+        // Healthy VirtIO-FS state ("idle" with 0 shares NEVER falls back to WebDAV).
+        BOOL wasFallback=self.virtioFsFallbackActive;
+        [self.virtioFsFallbackTimer invalidate];
+        self.virtioFsFallbackTimer=nil;
+        self.virtioFsFallbackActive=NO;
+        self.sharedFolderServer.folders=@[];
+        if(wasFallback) {
+            // Force a VirtIO-FS re-sync so vag-agent clears the stale WebDAV Z: fallback.
+            self.windowsSharesSyncPending=YES;
+        }
+        [self dismissWindowsBannerWithID:@"virtiofs-kb4474419-repair" invokeDismissBlock:NO];
+        NSDictionary *persisted=[self readPersistedGuestToolsStatus];
+        if([persisted[@"PendingGuestToolsVirtioFsInstall"] boolValue]) {
+            [self setPendingGuestToolsVirtioFsInstallFlag:NO];
+        }
+        return;
+    }
+
+    if([state isEqual:@"starting"]) {
+        if(!self.virtioFsFallbackActive) {
+            self.sharedFolderServer.folders=@[];
+        }
+        NSUInteger validShareCount=[self qmpVirtioFSSharesPayloadFromConfigFolders:folders].count;
+        // Start 12s fallback timer ONLY when valid shares > 0 and backend is "auto".
+        if(validShareCount>0&&[backend isEqual:@"auto"]&&!self.virtioFsFallbackActive&&!self.virtioFsFallbackTimer) {
+            __weak VIMSession *weakSelf=self;
+            self.virtioFsFallbackTimer=[NSTimer scheduledTimerWithTimeInterval:12.0 repeats:NO block:^(NSTimer *timer){
+                (void)timer;
+                VIMSession *s=weakSelf;
+                if(!s)return;
+                s.virtioFsFallbackTimer=nil;
+                if(!s.task.running||!s.windowsAgent.isConnected)return;
+                NSString *cur=[s effectiveVirtioFSState];
+                NSArray *curFolders=VIMActiveWindowsShares(s.machine.editableConfiguration);
+                if([cur isEqual:@"starting"]&&[s qmpVirtioFSSharesPayloadFromConfigFolders:curFolders].count>0&&
+                   [VIMWindowsSharedFolderBackend(s.machine.guest,s.machine.editableConfiguration) isEqual:@"auto"]) {
+                    s.virtioFsFallbackActive=YES;
+                    s.sharedFolderServer.folders=curFolders;
+                    [s syncWindowsSharedFoldersWithCompletion:nil];
+                }
+            }];
+        } else if(validShareCount==0&&self.virtioFsFallbackTimer) {
+            [self.virtioFsFallbackTimer invalidate];
+            self.virtioFsFallbackTimer=nil;
+        }
+        return;
+    }
+
+    // "unavailable" or "disabled"
+    [self.virtioFsFallbackTimer invalidate];
+    self.virtioFsFallbackTimer=nil;
+    self.sharedFolderServer.folders=[backend isEqual:@"virtiofs"]?@[] : folders;
+
+    // Path B post-reboot loop: KB4474419 is now present -> auto-install WinFsp/viofs via Guest Tools ISO.
+    NSDictionary *persisted=[self readPersistedGuestToolsStatus];
+    if([persisted[@"PendingGuestToolsVirtioFsInstall"] boolValue]&&
+       self.windowsAgent.guestKB4474419Present&&
+       [state isEqual:@"unavailable"]&&
+       ([reason isEqual:@"winfsp-not-installed"]||[reason isEqual:@"service-not-installed"]||
+        [reason isEqual:@"viofs-driver-missing"]||[reason isEqual:@"guest-tools-outdated"])&&
+       !self.windowsAgent.guestInstallerRunning&&
+       !self.pendingGuestToolsVirtioFsAutoMountTriggered) {
+        self.pendingGuestToolsVirtioFsAutoMountTriggered=YES;
+        [self setPendingGuestToolsVirtioFsInstallFlag:NO];
+        [self presentInstallGuestToolsInWindow:self.window];
+        return;
+    }
+
+    // Path B repair banner when Win7 SP1 lacks KB4474419 (SHA-2).
+    if(self.virtioFsDeviceAttached&&[state isEqual:@"unavailable"]&&[reason isEqual:@"missing-kb4474419"]&&
+       !self.windowsKB4474419BannerDismissed&&!self.windowsUpdatesInstallInFlight&&!self.diagnosticDirectory.length) {
+        __weak VIMSession *weakSelf=self;
+        [self showWindowsBannerWithID:@"virtiofs-kb4474419-repair"
+                             priority:55
+                                 icon:@"arrow.down.circle"
+                                title:VIMLocalized(@"session.win7-updates.banner-title", @"Install Windows 7 updates to enable fast shared folders")
+                               detail:VIMLocalized(@"session.win7-updates.banner-detail-clean", @"Download and install official Microsoft updates to enable fast shared folders. Compatibility mode remains available meanwhile.")
+                         primaryTitle:VIMLocalized(@"session.win7-updates.banner-install", @"Install Updates…")
+                        primaryAction:^{
+                            VIMSession *live=weakSelf;
+                            if(live)[live startPathBWindows7UpdatesRepair];
+                        }
+                       secondaryTitle:VIMLocalized(@"common.later", @"Later")
+                      secondaryAction:^{
+                          VIMSession *live=weakSelf;
+                          if(live)live.windowsKB4474419BannerDismissed=YES;
+                      }
+                        dismissAction:^{
+                            VIMSession *live=weakSelf;
+                            if(live)live.windowsKB4474419BannerDismissed=YES;
+                        }];
+    }
+}
+- (NSArray<void (^)(BOOL, NSString *_Nullable)> *)takePendingSharesSyncCompletions {
+    NSArray<void (^)(BOOL, NSString *_Nullable)> *cbs=[self.pendingSharesSyncCompletions copy]?:@[];
+    self.pendingSharesSyncCompletions=nil;
+    return cbs;
+}
+- (void)finishPendingSharesSyncCompletionsWithOK:(BOOL)ok error:(nullable NSString *)err {
+    NSArray<void (^)(BOOL, NSString *_Nullable)> *cbs=[self takePendingSharesSyncCompletions];
+    for(void (^cb)(BOOL, NSString *_Nullable) in cbs)cb(ok,err);
+}
+- (void)completeCurrentSharesSyncWithOK:(BOOL)ok
+                                  error:(nullable NSString *)err
+                             completion:(void (^_Nullable)(BOOL, NSString *_Nullable))completion {
+    self.windowsSharesSyncInFlight=NO;
+    if(completion)completion(ok,err);
+    // Snapshot queued waiters BEFORE starting any follow-up sync so waiters that
+    // arrive during the follow-up are never prematurely resolved by this batch.
+    NSArray<void (^)(BOOL, NSString *_Nullable)> *queued=[self takePendingSharesSyncCompletions];
+    if(self.windowsSharesSyncPending&&self.task.running) {
+        self.windowsSharesSyncPending=NO;
+        [self syncWindowsSharedFoldersWithCompletion:^(BOOL ok2,NSString *err2){
+            for(void (^cb)(BOOL, NSString *_Nullable) in queued)cb(ok2,err2);
+        }];
+    } else {
+        if(!self.task.running)self.windowsSharesSyncPending=NO;
+        BOOL qOK=self.task.running?ok:NO;
+        NSString *qErr=self.task.running?err:@"VM not running";
+        for(void (^cb)(BOOL, NSString *_Nullable) in queued)cb(qOK,qErr);
+    }
+}
+- (void)syncWindowsSharedFoldersWithCompletion:(void (^_Nullable)(BOOL ok,NSString *_Nullable err))completion {
+    if(!self.machine.windowsGuest||!self.task.running) {
+        self.windowsSharesSyncInFlight=NO;
+        self.windowsSharesSyncPending=NO;
+        [self finishPendingSharesSyncCompletionsWithOK:NO error:@"VM not running"];
+        if(completion)completion(NO,@"VM not running");
+        return;
+    }
+    if(self.windowsSharesSyncInFlight) {
+        self.windowsSharesSyncPending=YES;
+        if(completion) {
+            if(!self.pendingSharesSyncCompletions)self.pendingSharesSyncCompletions=[NSMutableArray array];
+            [self.pendingSharesSyncCompletions addObject:[completion copy]];
+        }
+        return;
+    }
+    NSDictionary *config=self.machine.editableConfiguration;
+    NSArray *folders=VIMActiveWindowsShares(config);
+    __weak VIMSession *weakSelf=self;
+
+    void (^syncWebDAV)(void)=^{
+        VIMSession *s=weakSelf;
+        if(!s){if(completion)completion(NO,@"VM not running");return;}
+        if(!s.task.running) {
+            [s completeCurrentSharesSyncWithOK:NO error:@"VM not running" completion:completion];
+            return;
+        }
+        NSDictionary *wdCfg=s.machine.editableConfiguration;
+        NSArray *wdFolders=VIMActiveWindowsShares(wdCfg);
+        NSString *backend=VIMWindowsSharedFolderBackend(s.machine.guest,wdCfg);
+        if([backend isEqual:@"virtiofs"]) {
+            s.sharedFolderServer.folders=@[];
+            s.windowsSharesSyncPending=NO;
+            [s completeCurrentSharesSyncWithOK:NO error:@"VirtIO-FS is unavailable and WebDAV fallback is disabled." completion:completion];
+            return;
+        }
+        s.sharedFolderServer.folders=wdFolders;
+        BOOL enabled=wdFolders.count>0&&s.sharedFolderServer.port>0&&s.networkLinkConnected&&[VIMNetworkMode(s.machine.configuration) isEqual:@"shared"];
+        NSString *url=enabled?[NSString stringWithFormat:@"http://10.0.2.2:%u/",s.sharedFolderServer.port]:nil;
+        if(!s.windowsAgent.isConnected) {
+            s.windowsSharesSyncInFlight=NO;
+            s.windowsSharesSyncPending=YES;
+            [s finishPendingSharesSyncCompletionsWithOK:NO error:@"Guest Agent not connected"];
+            if(completion)completion(NO,@"Guest Agent not connected");
+            return;
+        }
+        s.windowsSharesSyncPending=NO;
+        s.windowsSharesSyncInFlight=YES;
+        [s.windowsSharesRetryTimer invalidate];s.windowsSharesRetryTimer=nil;
+        [s.windowsAgent syncSharedFoldersURL:url enabled:enabled completion:^(BOOL ok,NSString *err){
+            VIMSession *live=weakSelf;
+            if(!live){if(completion)completion(ok,err);return;}
+            if(ok) {
+                live.windowsSharesRetryCount=0;
+                live.windowsSharesLastError=nil;
+            } else {
+                live.windowsSharesLastError=err;
+                [live.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Shared folders sync failed (attempt %lu): %@\n",(unsigned long)(live.windowsSharesRetryCount+1),err?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+                if(!live.windowsSharesSyncPending&&enabled&&live.windowsSharesRetryCount<4&&live.task.running&&live.windowsAgent.isConnected) {
+                    live.windowsSharesRetryCount++;
+                    NSTimeInterval backoff=3.0*(double)(1UL<<(live.windowsSharesRetryCount-1));
+                    live.windowsSharesRetryTimer=[NSTimer scheduledTimerWithTimeInterval:backoff repeats:NO block:^(NSTimer *timer){
+                        (void)timer;
+                        VIMSession *retryS=weakSelf;
+                        if(!retryS)return;
+                        retryS.windowsSharesRetryTimer=nil;
+                        if(retryS.task.running&&retryS.windowsAgent.isConnected&&!retryS.windowsSharesSyncInFlight)
+                            [retryS syncWindowsSharedFoldersWithCompletion:nil];
+                    }];
+                }
+            }
+            [live completeCurrentSharesSyncWithOK:ok error:err completion:completion];
+        }];
+    };
+
+    if(!self.virtioFsDeviceAttached) {
+        syncWebDAV();
+        return;
+    }
+
+    // Strict QMP-first -> COM2 ordering for 0 <-> N VirtIO-FS updates.
+    NSError *writeErr=nil;
+    [self writeVirtioFSSharesJSONForFolders:folders error:&writeErr];
+    NSArray *qmpShares=[self qmpVirtioFSSharesPayloadFromConfigFolders:folders];
+    self.windowsSharesSyncPending=NO;
+    self.windowsSharesSyncInFlight=YES;
+    [self.windowsSharesRetryTimer invalidate];self.windowsSharesRetryTimer=nil;
+    [self.control execute:@"virtiofs-update-shares" arguments:@{@"id":@"vag_virtiofs0",@"shares":qmpShares} completion:^(id result,NSError *qmpErr){
+        VIMSession *s=weakSelf;
+        if(!s){if(completion)completion(NO,@"VM not running");return;}
+        if(!s.task.running) {
+            [s completeCurrentSharesSyncWithOK:NO error:@"VM not running" completion:completion];
+            return;
+        }
+        if(qmpErr) {
+            s.windowsSharesLastError=qmpErr.localizedDescription;
+            [s.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] QMP virtiofs-update-shares failed: %@\n",qmpErr.localizedDescription?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+            [s completeCurrentSharesSyncWithOK:NO error:qmpErr.localizedDescription completion:completion];
+            return;
+        }
+        if([result isKindOfClass:NSDictionary.class]&&[result[@"generation"] isKindOfClass:NSNumber.class]) {
+            s.virtioFsSharesGeneration=[result[@"generation"] unsignedLongLongValue];
+        } else {
+            s.virtioFsSharesGeneration++;
+        }
+        [s evaluateVirtioFSStateAndBanners];
+        NSString *transport=[s effectiveSharedFolderTransport];
+        if([transport isEqual:@"webdav"]) {
+            s.windowsSharesSyncInFlight=NO;
+            syncWebDAV();
+            return;
+        }
+        s.sharedFolderServer.folders=@[];
+        if(!s.windowsAgent.isConnected) {
+            if(s.windowsSharesSyncPending) {
+                [s completeCurrentSharesSyncWithOK:YES error:nil completion:completion];
+            } else {
+                s.windowsSharesSyncInFlight=NO;
+                s.windowsSharesSyncPending=YES;
+                [s finishPendingSharesSyncCompletionsWithOK:YES error:nil];
+                if(completion)completion(YES,nil);
+            }
+            return;
+        }
+        uint64_t gen=s.virtioFsSharesGeneration;
+        [s.windowsAgent notifyVirtioFSSharesUpdatedWithGeneration:gen count:qmpShares.count completion:^(BOOL ok,NSString *state,NSString *reason,NSInteger shareCount,NSString *err){
+            (void)state;(void)reason;(void)shareCount;
+            VIMSession *live=weakSelf;
+            if(!live){if(completion)completion(ok,err);return;}
+            if(ok) {
+                live.windowsSharesRetryCount=0;
+                live.windowsSharesLastError=nil;
+                [live evaluateVirtioFSStateAndBanners];
+            } else {
+                live.windowsSharesLastError=err;
+            }
+            [live completeCurrentSharesSyncWithOK:ok error:err completion:completion];
+        }];
+    }];
+}
+- (VIMTransferHUDView *)ensureTransferHUD {
+    NSView *content=self.window.contentView;
+    if(!content||!self.displayView||self.displayView.superview!=content)return nil;
+    [self.agentTransferHUDHideTimer invalidate];self.agentTransferHUDHideTimer=nil;
+    self.agentTransferHUDGeneration++;
+    if(self.agentTransferHUD&&self.agentTransferHUD.superview==content) {
+        self.agentTransferHUD.alphaValue=1.0;
+        self.agentTransferHUD.hidden=NO;
+        return self.agentTransferHUD;
+    }
+    [self.agentTransferHUD removeFromSuperview];
+    VIMTransferHUDView *hud=[VIMTransferHUDView new];
+    hud.wantsLayer=YES;
+    hud.layer.shadowColor=NSColor.blackColor.CGColor;
+    hud.layer.shadowOpacity=0.30f;
+    hud.layer.shadowRadius=12;
+    hud.layer.shadowOffset=CGSizeMake(0,-4);
+    hud.translatesAutoresizingMaskIntoConstraints=NO;
+    NSVisualEffectView *material=[NSVisualEffectView new];
+    material.material=NSVisualEffectMaterialHUDWindow;
+    material.blendingMode=NSVisualEffectBlendingModeWithinWindow;
+    material.state=NSVisualEffectStateActive;
+    material.wantsLayer=YES;
+    material.layer.cornerRadius=12;
+    material.layer.masksToBounds=YES;
+    material.layer.borderWidth=1.0;
+    material.layer.borderColor=[NSColor.separatorColor colorWithAlphaComponent:0.25].CGColor;
+    material.translatesAutoresizingMaskIntoConstraints=NO;
+    [hud addSubview:material];
+    NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"arrow.down.doc.fill" accessibilityDescription:nil]];
+    icon.contentTintColor=NSColor.controlAccentColor;
+    icon.translatesAutoresizingMaskIntoConstraints=NO;
+    NSTextField *title=[NSTextField labelWithString:@""];
+    title.font=[NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
+    title.lineBreakMode=NSLineBreakByTruncatingMiddle;
+    [title setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSButton *cancel=[NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:VIMLocalized(@"common.cancel", @"Cancel")] target:self action:@selector(cancelActiveFileTransfer:)];
+    cancel.bordered=NO;
+    cancel.contentTintColor=NSColor.secondaryLabelColor;
+    cancel.toolTip=VIMLocalized(@"session.transfer.cancel-tooltip", @"Cancel file transfer");
+    [cancel setAccessibilityLabel:VIMLocalized(@"common.cancel", @"Cancel")];
+    cancel.translatesAutoresizingMaskIntoConstraints=NO;
+    NSStackView *topRow=[NSStackView stackViewWithViews:@[icon,title,cancel]];
+    topRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+    topRow.alignment=NSLayoutAttributeCenterY;
+    topRow.spacing=8;
+    NSProgressIndicator *bar=[NSProgressIndicator new];
+    bar.style=NSProgressIndicatorStyleBar;
+    bar.controlSize=NSControlSizeSmall;
+    bar.indeterminate=NO;
+    bar.minValue=0.0;
+    bar.maxValue=100.0;
+    bar.doubleValue=0.0;
+    bar.accessibilityLabel=VIMLocalized(@"session.transfer.progress-label", @"File transfer progress");
+    NSTextField *bytesField=[NSTextField labelWithString:@""];
+    bytesField.font=[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+    bytesField.textColor=NSColor.secondaryLabelColor;
+    NSTextField *speedField=[NSTextField labelWithString:@""];
+    speedField.font=[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+    speedField.textColor=NSColor.secondaryLabelColor;
+    speedField.alignment=NSTextAlignmentRight;
+    NSView *spacer=[NSView new];
+    [spacer setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView *bottomRow=[NSStackView stackViewWithViews:@[bytesField,spacer,speedField]];
+    bottomRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+    bottomRow.alignment=NSLayoutAttributeCenterY;
+    bottomRow.spacing=6;
+    NSStackView *stack=[NSStackView stackViewWithViews:@[topRow,bar,bottomRow]];
+    stack.orientation=NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment=NSLayoutAttributeLeading;
+    stack.spacing=6;
+    stack.translatesAutoresizingMaskIntoConstraints=NO;
+    [material addSubview:stack];
+    [content addSubview:hud positioned:NSWindowAbove relativeTo:self.displayView];
+    [NSLayoutConstraint activateConstraints:@[
+        [hud.widthAnchor constraintEqualToConstant:320],
+        [hud.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-20],
+        [hud.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-20],
+        [material.leadingAnchor constraintEqualToAnchor:hud.leadingAnchor],
+        [material.trailingAnchor constraintEqualToAnchor:hud.trailingAnchor],
+        [material.topAnchor constraintEqualToAnchor:hud.topAnchor],
+        [material.bottomAnchor constraintEqualToAnchor:hud.bottomAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:material.leadingAnchor constant:14],
+        [stack.trailingAnchor constraintEqualToAnchor:material.trailingAnchor constant:-14],
+        [stack.topAnchor constraintEqualToAnchor:material.topAnchor constant:12],
+        [stack.bottomAnchor constraintEqualToAnchor:material.bottomAnchor constant:-12],
+        [topRow.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
+        [bar.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
+        [bottomRow.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
+        [icon.widthAnchor constraintEqualToConstant:16],
+        [icon.heightAnchor constraintEqualToConstant:16],
+        [cancel.widthAnchor constraintEqualToConstant:20],
+        [cancel.heightAnchor constraintEqualToConstant:20],
+    ]];
+    hud.displayView=self.displayView;
+    hud.iconView=icon;
+    hud.titleField=title;
+    hud.cancelButton=cancel;
+    hud.progressBar=bar;
+    hud.bytesField=bytesField;
+    hud.speedField=speedField;
+    self.agentTransferHUD=hud;
+    [self.displayView refreshNativeCursor];
+    return hud;
+}
+- (void)hideTransferHUDAfterDelay:(NSTimeInterval)delay {
+    [self.agentTransferHUDHideTimer invalidate];
+    NSUInteger gen=self.agentTransferHUDGeneration;
+    __weak VIMSession *weakSelf=self;
+    self.agentTransferHUDHideTimer=[NSTimer scheduledTimerWithTimeInterval:delay repeats:NO block:^(NSTimer *timer){
+        VIMSession *s=weakSelf;
+        if(!s||s.agentTransferHUDGeneration!=gen)return;
+        s.agentTransferHUDHideTimer=nil;
+        VIMTransferHUDView *hud=s.agentTransferHUD;
+        if(!hud)return;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx){
+            ctx.duration=0.25;
+            hud.animator.alphaValue=0.0;
+        } completionHandler:^{
+            VIMSession *live=weakSelf;
+            if(live&&live.agentTransferHUDGeneration==gen&&live.agentTransferHUD==hud) {
+                [hud removeFromSuperview];
+                live.agentTransferHUD=nil;
+                [live.displayView refreshNativeCursor];
+            }
+        }];
+    }];
+}
+- (void)refreshTransferHUD {
+    if(!self.activeFileDrops.count)return;
+    VIMTransferHUDView *hud=[self ensureTransferHUD];
+    if(!hud)return;
+    uint64_t total=0,transferred=0;
+    NSUInteger itemCount=0;
+    NSString *singleTitle=nil;
+    double totalBPS=0.0;
+    for(NSMutableDictionary *drop in self.activeFileDrops.allValues) {
+        total+=[drop[@"totalBytes"] unsignedLongLongValue];
+        transferred+=[drop[@"transferred"] unsignedLongLongValue];
+        itemCount+=[drop[@"fileCount"] unsignedIntegerValue];
+        if(!singleTitle)singleTitle=drop[@"title"];
+        totalBPS+=[drop[@"bps"] doubleValue];
+    }
+    hud.iconView.image=[NSImage imageWithSystemSymbolName:@"arrow.down.doc.fill" accessibilityDescription:nil];
+    hud.iconView.contentTintColor=NSColor.controlAccentColor;
+    hud.cancelButton.hidden=NO;
+    if(self.activeFileDrops.count==1&&singleTitle.length) {
+        hud.titleField.stringValue=singleTitle;
+    } else {
+        hud.titleField.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.transfer.items-count", @"Transferring %lu items…"),(unsigned long)MAX((NSUInteger)1,itemCount)];
+    }
+    if(total>0) {
+        if(hud.progressBar.indeterminate){[hud.progressBar stopAnimation:nil];hud.progressBar.indeterminate=NO;}
+        double pct=MIN(100.0,((double)transferred/(double)total)*100.0);
+        hud.progressBar.doubleValue=pct;
+        hud.bytesField.stringValue=[NSString stringWithFormat:@"%@ / %@",VIMFormatByteCount(MIN(transferred,total)),VIMFormatByteCount(total)];
+    } else {
+        if(!hud.progressBar.indeterminate){hud.progressBar.indeterminate=YES;[hud.progressBar startAnimation:nil];}
+        hud.bytesField.stringValue=VIMLocalized(@"session.transfer.preparing", @"Preparing…");
+    }
+    if(totalBPS>=1024.0) {
+        hud.speedField.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.transfer.rate-per-sec", @"%@/s"),VIMFormatByteCount((uint64_t)totalBPS)];
+    } else {
+        hud.speedField.stringValue=@"";
+    }
+}
+- (void)updateFileTransferProgressForDropID:(NSString *)dropID
+                           bytesTransferred:(uint64_t)bytesTransferred
+                                 totalBytes:(uint64_t)totalBytes
+                                currentName:(nullable NSString *)currentName {
+    if(!dropID.length)return;
+    NSMutableDictionary *drop=self.activeFileDrops[dropID];
+    if(!drop||[drop[@"cancelled"] boolValue])return;
+    uint64_t prev=[drop[@"transferred"] unsignedLongLongValue];
+    uint64_t next=MAX(prev,bytesTransferred);
+    uint64_t knownTotal=[drop[@"totalBytes"] unsignedLongLongValue];
+    if(totalBytes>knownTotal){knownTotal=totalBytes;drop[@"totalBytes"]=@(knownTotal);}
+    if(knownTotal>0&&next>knownTotal)next=knownTotal;
+    drop[@"transferred"]=@(next);
+    if(currentName.length&&[drop[@"fileCount"] unsignedIntegerValue]==1)drop[@"title"]=currentName.lastPathComponent;
+    NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+    NSTimeInterval lastTime=[drop[@"lastRateTime"] doubleValue];
+    uint64_t lastBytes=[drop[@"lastRateBytes"] unsignedLongLongValue];
+    NSTimeInterval startTime=[drop[@"startTime"] doubleValue];
+    if(lastTime>0&&(now-lastTime)>=0.15&&next>=lastBytes) {
+        double inst=(double)(next-lastBytes)/(now-lastTime);
+        double oldBPS=[drop[@"bps"] doubleValue];
+        drop[@"bps"]=@(oldBPS>0?(0.35*inst+0.65*oldBPS):inst);
+        drop[@"lastRateTime"]=@(now);
+        drop[@"lastRateBytes"]=@(next);
+    } else if(startTime>0&&(now-startTime)>=0.10&&next>0&&[drop[@"bps"] doubleValue]<=0) {
+        drop[@"bps"]=@((double)next/(now-startTime));
+        drop[@"lastRateTime"]=@(now);
+        drop[@"lastRateBytes"]=@(next);
+    }
+    [self refreshTransferHUD];
+}
+- (void)finishFileTransferForDropID:(NSString *)dropID succeeded:(BOOL)succeeded cancelled:(BOOL)cancelled {
+    NSMutableDictionary *drop=dropID.length?self.activeFileDrops[dropID]:nil;
+    uint64_t finishedTotal=[drop[@"totalBytes"] unsignedLongLongValue];
+    NSUInteger finishedCount=[drop[@"fileCount"] unsignedIntegerValue];
+    if(dropID.length)[self.activeFileDrops removeObjectForKey:dropID];
+    if(self.activeFileDrops.count>0) {
+        [self refreshTransferHUD];
+        return;
+    }
+    if(!succeeded&&!cancelled) {
+        [self.agentTransferHUDHideTimer invalidate];self.agentTransferHUDHideTimer=nil;
+        [self.agentTransferHUD removeFromSuperview];self.agentTransferHUD=nil;
+        return;
+    }
+    VIMTransferHUDView *hud=[self ensureTransferHUD];
+    if(!hud)return;
+    if(hud.progressBar.indeterminate){[hud.progressBar stopAnimation:nil];hud.progressBar.indeterminate=NO;}
+    hud.cancelButton.hidden=YES;
+    hud.speedField.stringValue=@"";
+    if(cancelled) {
+        hud.iconView.image=[NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:nil];
+        hud.iconView.contentTintColor=NSColor.secondaryLabelColor;
+        hud.titleField.stringValue=VIMLocalized(@"session.transfer.cancelled", @"Transfer Cancelled");
+        hud.bytesField.stringValue=@"";
+        [self hideTransferHUDAfterDelay:1.2];
+    } else {
+        hud.iconView.image=[NSImage imageWithSystemSymbolName:@"checkmark.circle.fill" accessibilityDescription:nil];
+        hud.iconView.contentTintColor=NSColor.systemGreenColor;
+        hud.titleField.stringValue=VIMLocalized(@"session.transfer.complete", @"Transfer Complete");
+        hud.progressBar.doubleValue=100.0;
+        hud.bytesField.stringValue=finishedTotal>0?VIMFormatByteCount(finishedTotal):
+            [NSString stringWithFormat:VIMLocalized(@"session.transfer.completed-items", @"%lu items transferred"),(unsigned long)MAX((NSUInteger)1,finishedCount)];
+        [self hideTransferHUDAfterDelay:1.8];
+    }
+}
+- (void)cancelActiveFileTransfer:(id)sender {
+    (void)sender;
+    NSArray<NSString *> *dropIDs=[self.activeFileDrops.allKeys copy];
+    for(NSString *dropID in dropIDs) {
+        NSMutableDictionary *drop=self.activeFileDrops[dropID];
+        drop[@"cancelled"]=@YES;
+        if([drop[@"isWebDAV"] boolValue])[self.sharedFolderServer revokeDropToken:dropID];
+        [self.windowsAgent sendCancelDropWithID:dropID];
+    }
+    [self.activeFileDrops removeAllObjects];
+    [self finishFileTransferForDropID:nil succeeded:NO cancelled:YES];
+    [self.window makeFirstResponder:self.displayView];
+}
+- (void)handleDroppedHostFiles:(NSArray<NSURL *> *)urls atNormalizedPoint:(CGPoint)normalizedPoint {
+    (void)normalizedPoint;
+    if(!self.machine.windowsGuest)return;
+    [self performWindowsFileDrop:urls completion:nil];
+}
+- (void)performWindowsFileDrop:(NSArray<NSURL *> *)urls completion:(void (^_Nullable)(BOOL ok,NSArray<NSString *> *_Nullable saved,NSString *_Nullable err))completion {
+    if(!self.task.running||!urls.count){if(completion)completion(NO,nil,@"No files");return;}
+    if(!self.windowsAgent.isConnected) {
+        if(completion)completion(NO,nil,@"Windows Guest Agent is not connected");
+        else VIMPresentError(VIMSessionError(VIMLocalized(@"session.install-guest-tools-to-drop-files", @"Install and start ChimeraVM Guest Tools in Windows to drag and drop files.")),self.window);
+        return;
+    }
+    BOOL canHTTP=self.sharedFolderServer.port>0&&self.networkLinkConnected&&[VIMNetworkMode(self.machine.configuration) isEqual:@"shared"];
+    VIMSharedFolderServer *server=self.sharedFolderServer;
+    NSArray<NSURL *> *urlsCopy=[urls copy];
+    __weak VIMSession *weakSelf=self;
+    if(canHTTP&&server) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+            NSArray<NSDictionary *> *entries=nil;
+            uint64_t totalBytes=0;
+            NSString *dropID=[server registerDropTokenForURLs:urlsCopy entries:&entries totalBytes:&totalBytes];
+            dispatch_async(dispatch_get_main_queue(),^{
+                VIMSession *s=weakSelf;
+                if(!s||!s.task.running||!dropID.length||!entries.count) {
+                    if(dropID.length)[server revokeDropToken:dropID];
+                    if(completion)completion(NO,nil,@"No transferable files");
+                    return;
+                }
+                NSUInteger fileCount=0;
+                NSString *firstName=nil;
+                for(NSDictionary *e in entries) {
+                    if(![e[@"dir"] boolValue]) {
+                        fileCount++;
+                        if(!firstName)firstName=[e[@"rel"] lastPathComponent];
+                    }
+                }
+                if(!firstName)firstName=[entries.firstObject[@"rel"] lastPathComponent]?:@"";
+                NSUInteger topCount=urlsCopy.count;
+                NSString *displayTitle=(topCount==1&&fileCount<=1)?firstName:
+                    [NSString stringWithFormat:VIMLocalized(@"session.transfer.items-count", @"Transferring %lu items…"),(unsigned long)MAX((NSUInteger)1,fileCount?:topCount)];
+                NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+                NSMutableDictionary *dropState=[@{
+                    @"isWebDAV":@YES,
+                    @"totalBytes":@(totalBytes),
+                    @"transferred":@0ULL,
+                    @"fileCount":@(MAX((NSUInteger)1,fileCount?:topCount)),
+                    @"title":displayTitle,
+                    @"startTime":@(now),
+                    @"lastRateTime":@(now),
+                    @"lastRateBytes":@0ULL,
+                    @"bps":@0.0,
+                    @"cancelled":@NO,
+                } mutableCopy];
+                s.activeFileDrops[dropID]=dropState;
+                [s refreshTransferHUD];
+                NSString *baseURL=[NSString stringWithFormat:@"http://10.0.2.2:%u/_vag_drop/%@/",server.port,dropID];
+                [s.windowsAgent sendDroppedFiles:entries baseURL:baseURL dropID:dropID completion:^(BOOL ok,NSArray<NSString *> *saved,NSString *err){
+                    [server revokeDropToken:dropID];
+                    VIMSession *live=weakSelf;
+                    BOOL wasCancelled=[dropState[@"cancelled"] boolValue];
+                    if(live)[live finishFileTransferForDropID:dropID succeeded:ok&&!wasCancelled cancelled:wasCancelled];
+                    if(!ok&&!wasCancelled&&!completion)
+                        VIMPresentError(VIMSessionError(err?:VIMLocalized(@"session.drop-files-failed", @"Could not transfer dropped files.")),live.window);
+                    if(completion)completion(ok&&!wasCancelled,saved,err);
+                }];
+            });
+        });
+        return;
+    }
+    // Non-shared or offline network: backpressured inline COM2 fallback for a single <= 16 MiB file (no /tmp copy).
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSMutableArray<NSURL *> *regularFiles=[NSMutableArray new];
+        BOOL hasDir=NO;
+        uint64_t singleSize=0;
+        for(NSURL *url in urlsCopy) {
+            if(!url.isFileURL)continue;
+            struct stat st;
+            if(lstat(url.path.fileSystemRepresentation,&st)!=0||S_ISLNK(st.st_mode))continue;
+            if(S_ISDIR(st.st_mode)){hasDir=YES;break;}
+            if(S_ISREG(st.st_mode)){[regularFiles addObject:url];singleSize=(uint64_t)st.st_size;}
+        }
+        NSData *inlineData=nil;
+        NSString *relName=nil;
+        BOOL eligible=(!hasDir&&regularFiles.count==1&&singleSize<=16ULL*1024ULL*1024ULL);
+        NSError *readErr=nil;
+        if(eligible) {
+            NSURL *fileURL=regularFiles.firstObject;
+            relName=fileURL.path.lastPathComponent;
+            inlineData=[NSData dataWithContentsOfURL:fileURL options:0 error:&readErr];
+        }
+        dispatch_async(dispatch_get_main_queue(),^{
+            VIMSession *s=weakSelf;
+            if(!s||!s.task.running){if(completion)completion(NO,nil,@"VM not running");return;}
+            if(!hasDir&&!regularFiles.count){if(completion)completion(NO,nil,@"No transferable files");return;}
+            if(!eligible) {
+                NSString *msg=VIMLocalized(@"session.drop-requires-shared-network", @"Connect Shared Network to drop folders or files larger than 16 MB.");
+                if(!completion)VIMPresentError(VIMSessionError(msg),s.window);
+                if(completion)completion(NO,nil,msg);
+                return;
+            }
+            if(!inlineData) {
+                NSString *msg=readErr.localizedDescription?:VIMLocalized(@"session.drop-file-failed", @"Could not transfer dropped file.");
+                if(!completion)VIMPresentError(VIMSessionError(msg),s.window);
+                if(completion)completion(NO,nil,msg);
+                return;
+            }
+            NSString *dropID=NSUUID.UUID.UUIDString;
+            NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+            NSMutableDictionary *dropState=[@{
+                @"isWebDAV":@NO,
+                @"totalBytes":@(inlineData.length),
+                @"transferred":@0ULL,
+                @"fileCount":@1,
+                @"title":relName?:@"",
+                @"startTime":@(now),
+                @"lastRateTime":@(now),
+                @"lastRateBytes":@0ULL,
+                @"bps":@0.0,
+                @"cancelled":@NO,
+            } mutableCopy];
+            s.activeFileDrops[dropID]=dropState;
+            [s refreshTransferHUD];
+            [s.windowsAgent sendDroppedFileInline:inlineData relativePath:relName dropID:dropID completion:^(BOOL ok,NSArray<NSString *> *saved,NSString *err){
+                VIMSession *live=weakSelf;
+                BOOL wasCancelled=[dropState[@"cancelled"] boolValue];
+                if(live)[live finishFileTransferForDropID:dropID succeeded:ok&&!wasCancelled cancelled:wasCancelled];
+                if(!ok&&!wasCancelled&&!completion)
+                    VIMPresentError(VIMSessionError(err?:VIMLocalized(@"session.drop-file-failed", @"Could not transfer dropped file.")),live.window);
+                if(completion)completion(ok&&!wasCancelled,saved,err);
+            }];
+        });
+    });
+}
++ (nullable NSString *)guestToolsISOPath {
+    NSString *envPath=NSProcessInfo.processInfo.environment[@"VIM_GUEST_TOOLS_ISO"];
+    if(envPath.length&&[NSFileManager.defaultManager isReadableFileAtPath:envPath])return envPath;
+    NSMutableArray *directories=[NSMutableArray array];
+    NSString *resources=NSBundle.mainBundle.resourcePath;
+    if(resources.length)[directories addObject:[resources stringByAppendingPathComponent:@"Runtime"]];
+    NSString *root=VIMDevelopmentSourceRoot();
+    if(root.length) {
+        [directories addObject:[root stringByAppendingPathComponent:@"Build/Win7-Drivers"]];
+        [directories addObject:[root stringByAppendingPathComponent:@"Source/Build/Win7-Drivers"]];
+    }
+    for(NSString *directory in directories) {
+        for(NSString *name in @[@"ChimeraVMTools.iso",@"VirtualAeroGlassTools.iso"]) {
+            NSString *candidate=[directory stringByAppendingPathComponent:name];
+            if([NSFileManager.defaultManager isReadableFileAtPath:candidate])return candidate;
+        }
+    }
+    return nil;
+}
++ (BOOL)isGuestToolsISOPath:(nullable NSString *)path {
+    if(!path.length)return NO;
+    NSString *toolsISO=[self guestToolsISOPath];
+    if(toolsISO.length&&[path isEqualToString:toolsISO])return YES;
+    return [@[@"chimeravmtools.iso",@"virtualaeroglasstools.iso"] containsObject:path.lastPathComponent.lowercaseString];
+}
+- (NSString *)guestToolsISOPath {
+    return [VIMSession guestToolsISOPath];
+}
+- (void)mountGuestToolsWithCompletion:(void (^)(NSString *_Nullable isoPath,NSUInteger slot,NSError *_Nullable error))completion {
+    NSString *isoPath=[self guestToolsISOPath];
+    if(!isoPath.length) {
+        completion(nil,NSNotFound,VIMSessionError(VIMLocalized(@"session.guest-tools-iso-missing", @"Guest Tools disc image is missing from this app.")));
+        return;
+    }
+    if(!self.windowsAgent.isConnected&&self.control) {
+        __weak VIMSession *archWeak=self;
+        VIMProbeWindowsArchitecture(self.control,^(NSString *arch){
+            VIMSession *s=archWeak;
+            if(!s||!s.log)return;
+            [s.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Probed Windows kernel architecture before mounting Guest Tools: %@\n",arch?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+        });
+    }
+    for(NSDictionary *img in [VIMSession connectedImagesForMachine:self.machine]) {
+        if([img[@"Path"] isEqualToString:isoPath]) {
+            self.guestToolsISOMountedThisBoot=YES;
+            completion(isoPath,[img[@"Slot"] unsignedIntegerValue],nil);
+            return;
+        }
+    }
+    NSUInteger targetSlot=NSNotFound;
+    for(NSUInteger slot=0;slot<VIMImageSlotCount;slot++) {
+        if(![VIMSession imageRecordForMachine:self.machine slot:slot]){targetSlot=slot;break;}
+    }
+    if(targetSlot==NSNotFound) {
+        completion(nil,NSNotFound,VIMSessionError(VIMLocalized(@"session.all-cd-slots-in-use", @"All four CD/DVD image slots are in use. Disconnect an image first.")));
+        return;
+    }
+    __weak VIMSession *weakSelf=self;
+    [VIMSession insertImage:isoPath slot:targetSlot machine:self.machine completion:^(NSError *error){
+        VIMSession *s=weakSelf;
+        if(!error&&s)s.guestToolsISOMountedThisBoot=YES;
+        completion(error?nil:isoPath,targetSlot,error);
+    }];
+}
+- (void)presentInstallGuestToolsInWindow:(nullable NSWindow *)presentWindow {
+    if(!self.machine.windowsGuest||!self.task.running)return;
+    NSWindow *hostWindow=presentWindow?:self.window?:NSApp.mainWindow;
+    [self mountGuestToolsWithCompletion:^(NSString *isoPath,NSUInteger slot,NSError *error){
+        if(error){VIMPresentError(error,hostWindow);return;}
+        NSAlert *alert=[NSAlert new];
+        alert.messageText=VIMLocalized(@"session.guest-tools-cd-inserted", @"Guest Tools CD Inserted");
+        alert.informativeText=VIMLocalized(@"session.guest-tools-cd-inserted-info", @"Open the ChimeraVM Tools drive in Windows Explorer and run Setup.exe to install graphics drivers and integration tools.");
+        [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+        VIMPresentAlert(alert,hostWindow,nil);
+    }];
+}
+- (IBAction)installGuestTools:(id)sender {
+    (void)sender;
+    [self presentInstallGuestToolsInWindow:self.window];
+}
 - (void)updateClipboardForBoot:(NSString *)boot {
     [self updateBridgeForBoot:boot displayPowerOnly:YES];
     [self updateBridgeForBoot:boot displayPowerOnly:NO];
@@ -6743,6 +11072,12 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         if(!error){session.networkLinkConnected=connected;if(!connected)session.guestIPAddresses=nil;
             [NSNotificationCenter.defaultCenter postNotificationName:@"VIMNetworkChanged" object:machine];
             if(connected)[session refreshGuestStatus];
+            if(session.machine.windowsGuest&&![[session effectiveSharedFolderTransport] isEqual:@"virtiofs"]) {
+                session.windowsSharesRetryCount=0;
+                [session.windowsSharesRetryTimer invalidate];session.windowsSharesRetryTimer=nil;
+                session.windowsSharesLastError=nil;
+                if(session.windowsAgent.isConnected)[session syncWindowsSharedFoldersWithCompletion:nil];
+            }
         }completion(error);
     }];
 }
@@ -6900,14 +11235,21 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     if(!tool.length){completion(VIMSessionError(VIMLocalized(@"session.open-the-complete-virtual-intel-mac-app-to-connect-disk", @"Open the complete ChimeraVM app to connect disk images.")));return;}
     VIMCheckOpticalImage(path,format,[tool stringByAppendingPathComponent:@"qemu-img"],apply);
 }
-- (void)ensureImageDevice:(NSUInteger)slot completion:(void (^)(NSError *))completion {
-    if(!slot||[self.imageDevices containsObject:@(slot)]){completion(nil);return;}
-    NSString *transport=[NSString stringWithFormat:@"image-usb-%lu",(unsigned long)slot];
-    NSString *backend=[NSString stringWithFormat:@"image-backend-%lu",(unsigned long)slot];
+- (void)ensureImageDevice:(NSUInteger)slot format:(NSString *)format completion:(void (^)(NSError *))completion {
+    NSDictionary *config=self.machine.configuration;
+    BOOL winUSB3=self.machine.windowsGuest&&VIMWindowsUsesUSB3ForConfiguration(self.machine.guest,config);
+    BOOL dynamicSlot0DMG=(!slot&&self.machine.windowsGuest&&[format isEqual:@"dmg"]&&![self.imageDevices containsObject:@0]);
+    if((!slot&&!dynamicSlot0DMG)||[self.imageDevices containsObject:@(slot)]){completion(nil);return;}
+    BOOL windowsOptical=!dynamicSlot0DMG&&self.machine.windowsGuest&&![format isEqual:@"dmg"];
+    NSString *transport=dynamicSlot0DMG?@"image-usb":[NSString stringWithFormat:@"image-usb-%lu",(unsigned long)slot];
+    NSString *backend=dynamicSlot0DMG?@"removable-image":[NSString stringWithFormat:@"image-backend-%lu",(unsigned long)slot];
+    NSString *usbBus=VIMImageUSBBusForConfiguration(self.machine.guest,config);
+    NSUInteger firstPort=dynamicSlot0DMG?VIMImageUSBPortForConfiguration(self.machine.guest,config,0):VIMImageUSBPortForConfiguration(self.machine.guest,config,1);
+    NSUInteger lastPort=dynamicSlot0DMG?(winUSB3?7:6):VIMImageUSBPortForConfiguration(self.machine.guest,config,VIMImageSlotCount-1);
     // QMP blockdev-add creates a media node, not an empty BlockBackend.
     // QEMU's fixed native drive_add command creates that removable backend;
     // no shell, user-supplied monitor text or filename is passed through HMP.
-    NSString *add=[NSString stringWithFormat:@"drive_add 0 id=%@,if=none,media=disk,readonly=on",backend];
+    NSString *add=[NSString stringWithFormat:@"drive_add 0 id=%@,if=none,media=%@,readonly=on",backend,windowsOptical?@"cdrom":@"disk"];
     [self.control execute:@"human-monitor-command" arguments:@{@"command-line":add} completion:^(id result,NSError *error){
         if(!error&&(![result isKindOfClass:NSString.class]||![[result stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqual:@"OK"]))
             error=VIMSessionError(VIMLocalized(@"session.the-virtual-image-drive-could-not-be-created", @"The virtual image drive could not be created."));
@@ -6923,23 +11265,24 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         };
         __block void (^claimPort)(NSUInteger);
         claimPort=^(NSUInteger port){
-          [self.control execute:@"device_add" arguments:@{@"driver":@"usb-bot",@"id":transport,@"bus":VIMImageUSBBus(self.machine.guest),@"port":@(port).stringValue} completion:^(id result,NSError *failure){
+          [self.control execute:@"device_add" arguments:@{@"driver":@"usb-bot",@"id":transport,@"bus":usbBus,@"port":@(port).stringValue} completion:^(id result,NSError *failure){
             // Explicit root ports avoid QEMU silently adding its USB1 hub on
             // the last free port. Only retry actual occupied-port errors.
-            if(failure&&port<VIMImageUSBPort(self.machine.guest,VIMImageSlotCount-1)&&[failure.localizedDescription containsString:@"not found (in use?)"]){claimPort(port+1);return;}
+            if(failure&&port<lastPort&&[failure.localizedDescription containsString:@"not found (in use?)"]){claimPort(port+1);return;}
             claimPort=nil;
             if(failure){finish(failure);return;}
             transportCreated=YES;
-            [self.control execute:@"device_add" arguments:@{@"driver":@"scsi-hd",@"id":VIMImageSlotDevice(slot,@"raw"),
-                @"bus":[transport stringByAppendingString:@".0"],@"drive":backend,
-                @"removable":@YES,@"logical_block_size":@512,@"physical_block_size":@512} completion:^(id result,NSError *failure){
+            NSDictionary *deviceArgs=windowsOptical?
+                @{@"driver":@"scsi-cd",@"id":VIMImageSlotDevice(slot,format?:@"raw"),@"bus":[transport stringByAppendingString:@".0"],@"drive":backend}:
+                @{@"driver":@"scsi-hd",@"id":VIMImageSlotDevice(slot,dynamicSlot0DMG?@"dmg":@"raw"),@"bus":[transport stringByAppendingString:@".0"],@"drive":backend,@"removable":@YES,@"logical_block_size":@512,@"physical_block_size":@512};
+            [self.control execute:@"device_add" arguments:deviceArgs completion:^(id result,NSError *failure){
                 if(failure){finish(failure);return;}
                 // Hot-plugged usb-bot stays detached until its child is ready.
                 [self.control execute:@"qom-set" arguments:@{@"path":[@"/machine/peripheral/" stringByAppendingString:transport],@"property":@"attached",@"value":@YES}
                     completion:^(id result,NSError *failure){finish(failure);}];
             }];
           }];
-        };claimPort(VIMImageUSBPort(self.machine.guest,1));
+        };claimPort(firstPort);
     }];
 }
 - (void)changeRemovableMedia:(NSString *)path format:(NSString *)format slot:(NSUInteger)slot completion:(void (^)(NSError *))completion {
@@ -6982,7 +11325,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         }];return;
     }
     if(oldPath.length){finish([oldPath isEqual:path]?nil:VIMSessionError(VIMLocalized(@"session.disconnect-this-drive-s-current-image-before-choosing-another", @"Disconnect this drive’s current image before choosing another.")));return;}
-    [self ensureImageDevice:slot completion:^(NSError *failure){
+    [self ensureImageDevice:slot format:format completion:^(NSError *failure){
         if(failure){finish(failure);return;}
         insert(path,format,^(NSError *error){if(!error)record(path,format);finish(error);});
     }];
@@ -7304,7 +11647,12 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     NSString *diskFormat=[cfg[@"DiskFormat"] isKindOfClass:NSString.class]?cfg[@"DiskFormat"]:@"";
     NSDictionary *disp=self.displayView?[self.displayView livePerformanceSnapshot]:@{};
     uint32_t scalePct=self.vmwareTools.lastAppliedDisplayScalePercent?:self.lastRequestedScalePercent;
+    uint64_t cpuNanos=0,footprint=0;
+    BOOL sampled=self.task.running&&VIMSampleProcessTreeCPUAndFootprint(self.task.processIdentifier,&cpuNanos,&footprint);
     return @{
+        @"hostTreeSampled":@(sampled),
+        @"hostTreeCPUNanos":@(cpuNanos),
+        @"hostTreeFootprintBytes":@(footprint),
         @"running":@(self.task.running),
         @"runState":self.lastRunState?:(self.task.running?@"running":@"stopped"),
         @"vmPaused":@(self.isPaused),
@@ -7416,16 +11764,23 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
 - (IBAction)startAgain:(id)sender {
     NSError *error=nil;if(![VIMSession openMachine:self.machine error:&error])VIMPresentError(error,self.window);
 }
+- (IBAction)showSnapshots:(id)sender {
+    if(VIMSnapshotsEnabled())[VIMSnapshotWindow showForMachine:self.machine];
+}
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     [self.displayView releaseInputCapture];
     if(self.networkStarting){[self cleanUp];return YES;}
     if(!self.task.running)return YES;
-    NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"session.close-this-mac-s-window", @"Close this Mac’s window?");
+    NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"session.close-this-mac-s-window", @"Close this virtual machine’s window?");
     VIMSetAppAlertIcon(alert);
-    alert.informativeText=VIMLocalized(@"session.keep-it-running-in-the-background-or-shut-down-macos", @"Keep it running in the background, or shut down macOS. Save your work inside this Mac before shutting down. You can return to it from the library.");
+    if(self.expressState.isActive) {
+        alert.informativeText=VIMLocalized(@"session.express-close-window-detail", @"Windows setup is still running. Keep it running in the background or shut down to continue later from the library.");
+    } else {
+        alert.informativeText=self.machine.windowsGuest?[NSString stringWithFormat:VIMLocalized(@"session.keep-it-running-or-shut-down-os", @"Keep it running in the background, or shut down %@. Save your work inside %@ before shutting down. You can return to it from the library."),VIMOperatingSystemName(self.machine.guest),VIMOperatingSystemName(self.machine.guest)]:VIMLocalized(@"session.keep-it-running-in-the-background-or-shut-down-macos", @"Keep it running in the background, or shut down macOS. Save your work inside this virtual machine before shutting down. You can return to it from the library.");
+    }
     [alert addButtonWithTitle:VIMLocalized(@"session.keep-running", @"Keep Running")];[alert addButtonWithTitle:VIMLocalized(@"menu.shut-down", @"Shut Down")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result){
-        if(result==NSAlertFirstButtonReturn){[self.window orderOut:nil];[self.displayView updateWindowVisibility];[self updateVMActivity];}
+        if(result==NSAlertFirstButtonReturn){if(self.performancePopover.shown)[self.performancePopover close];[self captureLibraryThumbnailForced:YES];[self.window orderOut:nil];[self.displayView updateWindowVisibility];[self updateVMActivity];}
         else if(result==NSAlertSecondButtonReturn){self.closeAfterShutdown=YES;[self shutdown:self];}
     }];return NO;
 }
@@ -7458,36 +11813,104 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         }
     }];
 }
+- (void)captureLibraryThumbnailForced:(BOOL)forced {
+    if(!self.machine.windowsGuest||!self.task.running||self.displayView.displaySleeping||!self.machine.URL||self.thumbnailCaptureInFlight)return;
+    NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+    if(!forced&&self.lastThumbnailCaptureUptime>0&&(now-self.lastThumbnailCaptureUptime)<30.0)return;
+    self.lastThumbnailCaptureUptime=now;
+    self.thumbnailCaptureInFlight=YES;
+    NSURL *thumbURL=VIMMachineThumbnailURL(self.machine.URL);
+    __weak typeof(self) weakSelf=self;
+    [self.displayView capturePNG:^(NSData *png){
+        if(!png.length){typeof(self) s=weakSelf;if(s)s.thumbnailCaptureInFlight=NO;return;}
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{@autoreleasepool{
+            BOOL saved=NO;
+            CGImageSourceRef src=CGImageSourceCreateWithData((__bridge CFDataRef)png,NULL);
+            if(src) {
+                CGImageRef full=CGImageSourceCreateImageAtIndex(src,0,NULL);
+                if(full) {
+                    uint8_t sample[16*10*4]={0};
+                    CGColorSpaceRef cs=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                    CGContextRef ctx=CGBitmapContextCreate(sample,16,10,8,16*4,cs,(CGBitmapInfo)kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
+                    if(ctx) {
+                        CGContextSetInterpolationQuality(ctx,kCGInterpolationMedium);
+                        CGContextDrawImage(ctx,CGRectMake(0,0,16,10),full);
+                        double lum=0;
+                        for(size_t i=0;i<16*10;i++){uint8_t *p=sample+i*4;lum+=0.299*p[0]+0.587*p[1]+0.114*p[2];}
+                        lum/=160.0;
+                        if(lum>=4.0) {
+                            CGImageRef thumb=CGImageSourceCreateThumbnailAtIndex(src,0,(__bridge CFDictionaryRef)@{
+                                (id)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
+                                (id)kCGImageSourceCreateThumbnailWithTransform:@YES,
+                                (id)kCGImageSourceThumbnailMaxPixelSize:@640});
+                            if(thumb) {
+                                NSMutableData *jpeg=[NSMutableData data];
+                                CGImageDestinationRef dest=CGImageDestinationCreateWithData((__bridge CFMutableDataRef)jpeg,CFSTR("public.jpeg"),1,NULL);
+                                if(dest) {
+                                    CGImageDestinationAddImage(dest,thumb,(__bridge CFDictionaryRef)@{(id)kCGImageDestinationLossyCompressionQuality:@0.82});
+                                    if(CGImageDestinationFinalize(dest)) {
+                                        [NSFileManager.defaultManager createDirectoryAtURL:thumbURL.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+                                        saved=[jpeg writeToURL:thumbURL atomically:YES];
+                                    }
+                                    CFRelease(dest);
+                                }
+                                CGImageRelease(thumb);
+                            }
+                        }
+                        CGContextRelease(ctx);
+                    }
+                    if(cs)CGColorSpaceRelease(cs);
+                    CGImageRelease(full);
+                }
+                CFRelease(src);
+            }
+            dispatch_async(dispatch_get_main_queue(),^{
+                typeof(self) s=weakSelf;if(s)s.thumbnailCaptureInFlight=NO;
+                if(saved)[NSNotificationCenter.defaultCenter postNotificationName:@"VIMMachineThumbnailUpdated" object:thumbURL];
+            });
+        }});
+    }];
+}
 - (void)shutdown:(id)sender {
-    if(!self.task.running||self.shutdownRequested||self.preparing)return;
+    if(!self.task.running||self.shutdownRequested||self.preparing||self.startupCoordinationPending)return;
+    [self captureLibraryThumbnailForced:YES];
     self.relaunchForGraphics=NO;
     self.forceResetRequested=NO;self.shutdownRequested=YES;self.shutdownButton.enabled=NO;[self.displayView releasePressedKeys];
-    if(self.machine.windowsGuest) {
-        self.guestStatus.stringValue=VIMLocalized(@"session.asking-windows-to-shut-down", @"Asking Windows to shut down…");
-        void (^powerdown)(void)=^{
-            [self.control execute:@"system_powerdown" arguments:@{} completion:^(id result,NSError *error){
-                if(!self.task.running)return;
-                if(error){self.shutdownRequested=NO;self.shutdownButton.enabled=YES;}
-                self.guestStatus.stringValue=error?VIMLocalized(@"session.windows-shutdown-unconfirmed", @"Shutdown has not been confirmed. Wait for Windows to finish, or use Force Stop if it is unresponsive."):[NSString stringWithFormat:VIMLocalized(@"session.is-shutting-down", @"%@ is shutting down…"),VIMOperatingSystemName(self.machine.guest)];
-            }];
-        };
-        if([self.lastRunState isEqual:@"paused"]||[self.lastRunState isEqual:@"suspended"]) {
-            [self.control execute:[self.lastRunState isEqual:@"paused"]?@"cont":@"system_wakeup" arguments:@{} completion:^(id result,NSError *error){
-                if(error){self.shutdownRequested=NO;self.shutdownButton.enabled=YES;VIMPresentError(error,self.window);return;}
-                powerdown();
-            }];
-        } else powerdown();
-        return;
-    }
-    self.guestStatus.stringValue=VIMLocalized(@"session.asking-macos-to-shut-down", @"Asking macOS to shut down…");
-    void (^request)(void)=^{[self.guestAgent connectWithCompletion:^(NSError *connectionError){
+    self.guestStatus.stringValue=self.machine.windowsGuest?[NSString stringWithFormat:VIMLocalized(@"session.asking-os-to-shut-down", @"Asking %@ to shut down…"),VIMOperatingSystemName(self.machine.guest)]:VIMLocalized(@"session.asking-macos-to-shut-down", @"Asking macOS to shut down…");
+    void (^request)(void)=^{
+        if(self.machine.windowsGuest) {
+            void (^sendACPI)(void)=^{
+                [self.control execute:@"system_powerdown" arguments:@{} completion:^(id result,NSError *error){
+                    if(!self.task.running)return;
+                    if(error) {
+                        self.shutdownRequested=NO;self.shutdownButton.enabled=YES;
+                        self.guestStatus.stringValue=VIMLocalized(@"session.windows-shutdown-failed", @"The shutdown request couldn’t be sent. Choose Shut Down inside Windows, or use Force Stop.");
+                        self.guestStatus.toolTip=error.localizedDescription;
+                        [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] ACPI shutdown failed: %@\n",error.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+                        return;
+                    }
+                    self.guestStatus.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.is-shutting-down", @"%@ is shutting down…"),VIMOperatingSystemName(self.machine.guest)];
+                }];
+            };
+            if(self.windowsAgent.isConnected) {
+                [self.windowsAgent requestShutdownWithCompletion:^(NSError *agentErr){
+                    if(!self.task.running)return;
+                    if(agentErr){sendACPI();return;}
+                    self.guestStatus.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.is-shutting-down", @"%@ is shutting down…"),VIMOperatingSystemName(self.machine.guest)];
+                }];
+            } else {
+                sendACPI();
+            }
+            return;
+        }
+        [self.guestAgent connectWithCompletion:^(NSError *connectionError){
         if(!self.task.running)return;
         if(connectionError) {
             self.shutdownRequested=NO;self.shutdownButton.enabled=YES;
             // The agent can disappear before QMP reports guest shutdown. A
             // transport error is not proof that tools are missing, and a
             // modal alert here can outlive an otherwise successful shutdown.
-            self.guestStatus.stringValue=VIMLocalized(@"session.the-shutdown-request-couldn-t-be-confirmed-this-mac-may", @"The shutdown request couldn’t be confirmed. This Mac may already be shutting down. If it stays on, choose Shut Down inside the virtual Mac, or use Force Stop.");
+            self.guestStatus.stringValue=VIMLocalized(@"session.the-shutdown-request-couldn-t-be-confirmed-this-mac-may", @"The shutdown request couldn’t be confirmed. This Mac may already be shutting down. If it stays on, choose Shut Down inside the virtual machine, or use Force Stop.");
             self.guestStatus.toolTip=connectionError.localizedDescription;
             [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Shutdown connection: %@\n",connectionError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
             return;
@@ -7496,7 +11919,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
             if(!self.task.running)return;
             // Do not send a second shutdown or an ACPI sleep request after an
             // ambiguous agent disconnect. The task's exit is the completion.
-            self.guestStatus.stringValue=error?VIMLocalized(@"session.shutdown-has-not-been-confirmed-wait-for-your-virtual-mac", @"Shutdown has not been confirmed. Wait for your virtual Mac to finish, or use Force Stop if it is unresponsive."):[NSString stringWithFormat:VIMLocalized(@"session.is-shutting-down", @"%@ is shutting down…"),VIMOperatingSystemName(self.machine.guest)];
+            self.guestStatus.stringValue=error?VIMLocalized(@"session.shutdown-has-not-been-confirmed-wait-for-your-virtual-mac", @"Shutdown has not been confirmed. Wait for your virtual machine to finish, or use Force Stop if it is unresponsive."):[NSString stringWithFormat:VIMLocalized(@"session.is-shutting-down", @"%@ is shutting down…"),VIMOperatingSystemName(self.machine.guest)];
         }];
     }];};
     if([self.lastRunState isEqual:@"paused"]||[self.lastRunState isEqual:@"suspended"]) {
@@ -7510,10 +11933,11 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     if(!self.task.running)return;
     void (^stop)(void)=^{
         if(!self.task.running)return;
-        self.forceResetRequested=NO;self.relaunchToFirmware=NO;self.relaunchForGraphics=NO;self.relaunchForGuestReboot=NO;self.shutdownRequested=YES;VIMForceTerminateTask(self.task);
+        [self captureLibraryThumbnailForced:YES];
+        self.forceResetRequested=NO;self.relaunchForGraphics=NO;self.relaunchForGuestReboot=NO;self.shutdownRequested=YES;VIMForceTerminateTask(self.task);
     };
     if(VIMSkipsDevelopmentPowerConfirmation()){stop();return;}
-    NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"session.force-stop-this-mac", @"Force stop this Mac?");
+    NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"session.force-stop-this-mac", @"Force stop this virtual machine?");
     VIMSetAppAlertIcon(alert);
     alert.informativeText=VIMLocalized(@"session.unsaved-work-will-be-lost-try-shut-down-first", @"Unsaved work will be lost. Try Shut Down first.");
     [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"session.force-stop-2", @"Force Stop")];
@@ -7584,15 +12008,66 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
 - (NSError *)cleanUp {
     self.previewSetupNotice=NO;
     [self dismissSetupNotice];
+    [self dismissAllWindowsBanners];
+    [self stopBootMenuKeyInjection];
+    [self.clockSyncTimer invalidate];self.clockSyncTimer=nil;
+    [self.windowsSharesRetryTimer invalidate];self.windowsSharesRetryTimer=nil;
+    [self.virtioFsFallbackTimer invalidate];self.virtioFsFallbackTimer=nil;
+    self.virtioFsFallbackActive=NO;self.virtioFsDeviceAttached=NO;self.virtioFsSharesGeneration=0;
+    self.launchedWindowsVRAMMiB=0;
+    self.windowsKB4474419BannerDismissed=NO;self.windowsUpdatesInstallInFlight=NO;
+    self.pendingGuestToolsVirtioFsAutoMountTriggered=NO;
+    [self.windowsUpdatesDownloadHandle cancel];self.windowsUpdatesDownloadHandle=nil;
+    if(self.ephemeralUpdatesISOPath.length)[NSFileManager.defaultManager removeItemAtPath:self.ephemeralUpdatesISOPath error:nil];
+    self.ephemeralUpdatesISOPath=nil;self.ephemeralUpdatesSlot=NSNotFound;
+    self.windowsSharesRetryCount=0;self.windowsSharesLastError=nil;
+    [self.windowsGuestToolsPromptTimer invalidate];self.windowsGuestToolsPromptTimer=nil;
+    self.windowsGuestToolsBannerDismissed=NO;
+    self.expressSetupISOAttached=NO;
+    self.expressFloppyAttached=NO;
+    self.expressInstallCleanupInFlight=NO;
+    self.expressInstallCleanupDone=NO;
+    [self.expressInstallCleanupTimer invalidate];self.expressInstallCleanupTimer=nil;
+    [self.expressTickTimer invalidate];self.expressTickTimer=nil;
+    [self stopExpressOVMFCDKeyInjection];
+    [self.expressLogonCompleteGraceTimer invalidate];self.expressLogonCompleteGraceTimer=nil;
+    self.expressEarlyMediaPurgeInFlight=NO;
+    self.expressPendingRebootScrim=NO;
+    self.expressArchProbeInFlight=NO;
+    self.expressBlockStatsInFlight=NO;
+    self.guestToolsISOMountedThisBoot=NO;
+    self.windowsInstallerWasRunning=NO;
+    self.lastPersistedGuestToolsSnapshot=nil;
+    self.windowsInstallerEjectPrompted=NO;
+    self.windowsAgentWasConnected=NO;
+    self.hadKeyFocusForClipboard=NO;self.lastFocusLostUptime=0;
+    self.windowsDPISyncInFlight=NO;self.lastRequestedWindowsDPI=0;
+    self.windowsTLSFixInFlight=NO;self.windowsTLSFixAttempted=NO;
+    self.launchedWindowsGPU=nil;self.launchedWindowsFirmware=nil;self.launchedNeptuneBackend=nil;self.launchedCPUBackend=nil;
+    self.preservingPersistedAutoFitTarget=NO;
+    [self.agentTransferHUDHideTimer invalidate];self.agentTransferHUDHideTimer=nil;
+    self.agentTransferHUDGeneration++;
+    [self.agentTransferHUD removeFromSuperview];self.agentTransferHUD=nil;
+    for(NSString *dropID in [self.activeFileDrops.allKeys copy]) {
+        NSMutableDictionary *drop=self.activeFileDrops[dropID];
+        if([drop[@"isWebDAV"] boolValue])[self.sharedFolderServer revokeDropToken:dropID];
+    }
+    [self.activeFileDrops removeAllObjects];
     void (^waitingCompletion)(NSError *)=self.pendingHostConnectionCompletion;
     self.pendingHostConnectionURL=nil;self.pendingHostConnectionCompletion=nil;
     if(waitingCompletion)waitingCompletion(VIMSessionError(VIMLocalized(@"session.the-virtual-mac-stopped-before-the-connection-could-open-start", @"The virtual Mac stopped before the connection could open. Start it and try again.")));
     [self.controlRetryTimer invalidate];self.controlRetryTimer=nil;
-    [self.firmwareBootTimer invalidate];self.firmwareBootTimer=nil;self.bootToFirmwareOnStart=NO;
     self.bootPolicyPending=NO;self.bootPolicyCheckedBoot=nil;self.mojaveAppPolicyBoot=nil;
     self.networkStarting=NO;[self.networkClient stop];self.networkClient=nil;self.guestIPAddresses=nil;
-    [self.usbClient stop];self.usbClient=nil;self.usbOperationPending=NO;self.usbAttached=nil;
+    [self.usbClient stop];self.usbClient=nil;self.usbOperationPending=NO;self.startupCoordinationPending=NO;self.usbAttached=nil;self.usbAttachedDevices=nil;self.pendingBootUSBAttachments=nil;self.preservedUSBDevices=nil;
     [self.smbService stop];self.smbService=nil;
+    [self.sharedFolderServer stop];self.sharedFolderServer=nil;
+    self.windowsAgent.devRpcAllowed=NO;
+    [self.windowsAgent stop];self.windowsAgent=nil;
+    self.windowsSharesSyncPending=NO;self.windowsSharesSyncInFlight=NO;
+    [self finishPendingSharesSyncCompletionsWithOK:NO error:@"VM stopped"];
+    self.windowsToolsUpdateChecked=NO;
+    self.windowsToolsCheckedVersion=nil;self.windowsToolsUpdateAlertedSignature=nil;
     [self.clipboard stop];self.clipboard=nil;self.clipboardPending=NO;self.clipboardConfiguredBoot=nil;
     [self.powerBridge stop];self.powerBridge=nil;self.powerConfiguredBoot=nil;self.powerRetryAfter=nil;
     self.sleepActivity=nil;
@@ -7607,6 +12082,12 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     [self.guestTimer invalidate];self.guestTimer=nil;[self.guestAgent close];
     [self.statusTimer invalidate];self.statusTimer=nil;
     [self.resizeTimer invalidate];self.resizeTimer=nil;
+    [self.performanceTimer invalidate];self.performanceTimer=nil;
+    self.perfLastCPUNanos=0;self.perfLastSampleTime=0;self.perfLastCPUPct=-1.0;
+    [self.thumbnailTimer invalidate];self.thumbnailTimer=nil;
+    if(self.performancePopover.shown)[self.performancePopover close];
+    self.displayView.fileDropHandler=nil;
+    self.displayView.framePresentedObserver=nil;
     self.displayView.guestPixelSizeChanged=nil;
     [self.vmwareTools stop];self.vmwareTools=nil;
     [self.precisionTouchpad stop];self.precisionTouchpad=nil;
@@ -7653,6 +12134,10 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"ptp.sock"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"swtpm.log"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"display-surface-endpoint.plist"].fileSystemRepresentation);
+        unlink([self.runtimeDirectory stringByAppendingPathComponent:@"win-agent"].fileSystemRepresentation);
+        unlink([self.runtimeDirectory stringByAppendingPathComponent:@"boot-menu-key"].fileSystemRepresentation);
+        [NSFileManager.defaultManager removeItemAtPath:[self.runtimeDirectory stringByAppendingPathComponent:@"drops"] error:nil];
+        unlink([self.runtimeDirectory stringByAppendingPathComponent:@"virtiofs-shares.json"].fileSystemRepresentation);
         rmdir(self.runtimeDirectory.fileSystemRepresentation);
     }
     // Only called before launch or after NSTask reports termination.
@@ -7676,6 +12161,10 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     return publicationError;
 }
 - (void)windowDidBecomeKey:(NSNotification *)notification {
+    self.hadKeyFocusForClipboard=YES;
+    if(self.window.styleMask&NSWindowStyleMaskFullScreen)[self applyFullScreenMenuBarPreference];
+    if(self.task.running&&!self.isPaused&&!self.pauseTransitionPending)
+        [self.displayView syncCapsLockIfNeededWithFlags:NSEvent.modifierFlags];
     [self.displayView updateWindowVisibility];
     [self updateVMActivity];
     if(self.machine.windowsGuest&&self.task.running) {
@@ -7684,6 +12173,11 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     }
 }
 - (void)windowDidResignKey:(NSNotification *)notification {
+    if(self.machine.windowsGuest&&self.task.running&&self.clipboardSharingEnabled) {
+        self.lastFocusLostUptime=NSProcessInfo.processInfo.systemUptime;
+        [self.windowsAgent noteFocusLost];
+    }
+    self.hadKeyFocusForClipboard=NO;
     [self.displayView releasePressedKeys];
     [self.displayView updateWindowVisibility];
     [self updateVMActivity];
@@ -7693,16 +12187,21 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     }
 }
 - (void)windowDidBecomeMain:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self updateVMActivity]; }
-- (void)windowDidResignMain:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self updateVMActivity]; }
-- (void)windowDidMiniaturize:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self updateVMActivity]; }
+- (void)windowDidResignMain:(NSNotification *)notification { [self captureLibraryThumbnailForced:NO];[self.displayView updateWindowVisibility];[self updateVMActivity]; }
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    if(self.performancePopover.shown)[self.performancePopover close];
+}
+- (void)windowDidMiniaturize:(NSNotification *)notification {
+    if(self.performancePopover.shown)[self.performancePopover close];
+    [self.displayView updateWindowVisibility];
+    [self updateVMActivity];
+}
 - (void)windowDidDeminiaturize:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self updateVMActivity]; }
 - (void)windowDidChangeOcclusionState:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self.displayView refreshNativeCursor];[self updateVMActivity]; }
-- (void)windowDidChangeScreen:(NSNotification *)notification {
-    [self syncWindowsRefreshRate];
-    [self.displayView updateWindowVisibility];
-    [self scheduleResize];
-}
 - (void)windowDidResize:(NSNotification *)notification {
+    if(self.suppressBannerResize)return;
+    self.preservingPersistedAutoFitTarget=NO;
     if(self.machine.windowsGuest&&self.window.inLiveResize) {
         if(!self.resizeArmed||self.displayModePending||self.hostAssemblyDisplayBootstrap||!self.dynamicResolutionEnabled)return;
         CFTimeInterval now=CACurrentMediaTime();
@@ -7720,10 +12219,594 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     }
     [self scheduleResize];
 }
-- (void)windowDidChangeBackingProperties:(NSNotification *)notification { [self scheduleResize]; }
-- (void)windowDidEndLiveResize:(NSNotification *)notification { self.lastLiveResizeSentAt=0;[self scheduleResize]; }
+- (void)windowDidChangeBackingProperties:(NSNotification *)notification {
+    [self scheduleResize];
+    if(self.machine.windowsGuest)[self syncWindowsGuestDPIIfNeeded];
+}
+- (void)windowDidChangeScreen:(NSNotification *)notification {
+    [self syncWindowsRefreshRate];
+    [self.displayView updateWindowVisibility];
+    [self scheduleResize];
+    if(self.machine.windowsGuest)[self syncWindowsGuestDPIIfNeeded];
+}
+- (void)windowDidEndLiveResize:(NSNotification *)notification {
+    self.lastLiveResizeSentAt=0;self.preservingPersistedAutoFitTarget=NO;
+    [self scheduleResize];
+}
++ (void)fullScreenMenuBarPreferenceChanged {
+    for(VIMSession *session in sessions.allValues)
+        [session applyFullScreenMenuBarPreference];
+}
+- (NSApplicationPresentationOptions)fullScreenPresentationOptionsFrom:(NSApplicationPresentationOptions)options {
+    NSApplicationPresentationOptions base=options|NSApplicationPresentationFullScreen;
+    if(!(base&(NSApplicationPresentationHideDock|NSApplicationPresentationAutoHideDock)))
+        base|=NSApplicationPresentationAutoHideDock;
+    if([NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]) {
+        return (base&~(NSApplicationPresentationAutoHideMenuBar|NSApplicationPresentationAutoHideToolbar))
+            |NSApplicationPresentationHideMenuBar;
+    }
+    return (base&~NSApplicationPresentationHideMenuBar)|NSApplicationPresentationAutoHideToolbar|NSApplicationPresentationAutoHideMenuBar;
+}
+- (void)applyFullScreenMenuBarPreference {
+    BOOL fullScreen=(self.window.styleMask&NSWindowStyleMaskFullScreen)!=0;
+    if(!fullScreen)return;
+    BOOL hideMenuBar=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"];
+    if(hideMenuBar) {
+        if(self.window.toolbar.visible){self.restoreToolbarAfterFullScreen=YES;self.window.toolbar.visible=NO;}
+    } else if(self.restoreToolbarAfterFullScreen) {
+        self.window.toolbar.visible=YES;self.restoreToolbarAfterFullScreen=NO;
+    }
+    if(self.window.isKeyWindow||self.window.isMainWindow) {
+        @try { NSApp.presentationOptions=[self fullScreenPresentationOptionsFrom:NSApp.presentationOptions]; }
+        @catch(NSException *ignored) {}
+    }
+}
+- (void)windowWillEnterFullScreen:(NSNotification *)notification {
+    if([NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]&&self.window.toolbar.visible) {
+        self.restoreToolbarAfterFullScreen=YES;self.window.toolbar.visible=NO;
+    }
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)notification {
+    [self applyFullScreenMenuBarPreference];
+    dispatch_async(dispatch_get_main_queue(),^{ [self applyFullScreenMenuBarPreference]; });
+}
+- (void)windowDidExitFullScreen:(NSNotification *)notification {
+    if(self.restoreToolbarAfterFullScreen) {
+        self.window.toolbar.visible=YES;self.restoreToolbarAfterFullScreen=NO;
+    }
+}
 - (NSApplicationPresentationOptions)window:(NSWindow *)window willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)options {
-    return options|NSApplicationPresentationAutoHideToolbar|NSApplicationPresentationAutoHideMenuBar;
+    return [self fullScreenPresentationOptionsFrom:options];
+}
+- (IBAction)closePerformanceHUD:(id)sender {
+    (void)sender;
+    if(self.performancePopover.shown)[self.performancePopover close];
+}
+- (void)updatePerformancePinButtonAppearance {
+    if(!self.perfPinButton)return;
+    BOOL pinned=self.performancePopoverPinned;
+    NSString *tip=pinned
+        ?VIMLocalized(@"session.perf.unpin", @"Unpin Performance Monitor")
+        :VIMLocalized(@"session.perf.pin", @"Keep Performance Monitor Open");
+    NSImage *sym=[NSImage imageWithSystemSymbolName:pinned?@"pin.fill":@"pin" accessibilityDescription:tip];
+    NSImageSymbolConfiguration *cfg=[NSImageSymbolConfiguration configurationWithPointSize:12.0 weight:NSFontWeightMedium];
+    self.perfPinButton.image=[sym imageWithSymbolConfiguration:cfg]?:sym;
+    self.perfPinButton.contentTintColor=pinned?NSColor.controlAccentColor:NSColor.secondaryLabelColor;
+    self.perfPinButton.toolTip=tip;
+    [self.perfPinButton setAccessibilityLabel:tip];
+    if(self.performancePopover) {
+        self.performancePopover.behavior=pinned?NSPopoverBehaviorApplicationDefined:NSPopoverBehaviorSemitransient;
+    }
+}
+- (IBAction)togglePerformanceHUDPin:(id)sender {
+    (void)sender;
+    self.performancePopoverPinned=!self.performancePopoverPinned;
+    [self updatePerformancePinButtonAppearance];
+}
+- (nullable NSToolbarItem *)visibleToolbarItemWithIdentifier:(NSToolbarItemIdentifier)identifier {
+    if(!identifier.length||!self.window.toolbar.visible)return nil;
+    NSArray<NSToolbarItem *> *visible=self.window.toolbar.visibleItems;
+    for(NSToolbarItem *item in visible) {
+        if([item.itemIdentifier isEqualToString:identifier])return item;
+        if([item isKindOfClass:NSToolbarItemGroup.class]) {
+            for(NSToolbarItem *sub in ((NSToolbarItemGroup *)item).subitems) {
+                if([sub.itemIdentifier isEqualToString:identifier])return sub;
+            }
+        }
+    }
+    return nil;
+}
+- (nullable VIMDeviceToolbarControl *)visibleDeviceToolbarControl {
+    if(!self.window.toolbar.visible)return nil;
+    for(NSToolbarItem *item in self.window.toolbar.visibleItems) {
+        if([item.view isKindOfClass:VIMDeviceToolbarControl.class]) {
+            return (VIMDeviceToolbarControl *)item.view;
+        }
+    }
+    return nil;
+}
+- (VIMHUDCardView *)makePerformanceKPICardWithTitle:(NSString *)caption
+                                          valueLabel:(NSTextField * _Nonnull * _Nonnull)outValue
+                                            subLabel:(NSTextField * _Nonnull * _Nonnull)outSub {
+    VIMHUDCardView *card=[[VIMHUDCardView alloc] initWithFrame:NSMakeRect(0,0,126,60)];
+    card.translatesAutoresizingMaskIntoConstraints=NO;
+
+    NSTextField *cap=[NSTextField labelWithString:caption?:@""];
+    cap.font=[NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    cap.textColor=NSColor.secondaryLabelColor;
+    cap.lineBreakMode=NSLineBreakByTruncatingTail;
+    cap.usesSingleLineMode=YES;
+
+    NSTextField *val=[NSTextField labelWithString:@"—"];
+    val.font=[NSFont monospacedDigitSystemFontOfSize:15.5 weight:NSFontWeightSemibold];
+    val.textColor=NSColor.labelColor;
+    val.lineBreakMode=NSLineBreakByTruncatingTail;
+    val.usesSingleLineMode=YES;
+
+    NSTextField *sub=[NSTextField labelWithString:@"—"];
+    sub.font=[NSFont monospacedDigitSystemFontOfSize:9.5 weight:NSFontWeightRegular];
+    sub.textColor=NSColor.secondaryLabelColor;
+    sub.lineBreakMode=NSLineBreakByTruncatingTail;
+    sub.usesSingleLineMode=NO;
+    sub.maximumNumberOfLines=2;
+
+    NSStackView *inner=[NSStackView stackViewWithViews:@[cap,val,sub]];
+    inner.orientation=NSUserInterfaceLayoutOrientationVertical;
+    inner.alignment=NSLayoutAttributeLeading;
+    inner.spacing=2;
+    inner.translatesAutoresizingMaskIntoConstraints=NO;
+    [card addSubview:inner];
+    [NSLayoutConstraint activateConstraints:@[
+        [inner.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:8],
+        [inner.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-8],
+        [inner.topAnchor constraintEqualToAnchor:card.topAnchor constant:7],
+        [inner.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-7],
+        [cap.widthAnchor constraintLessThanOrEqualToAnchor:inner.widthAnchor],
+        [val.widthAnchor constraintLessThanOrEqualToAnchor:inner.widthAnchor],
+        [sub.widthAnchor constraintLessThanOrEqualToAnchor:inner.widthAnchor],
+    ]];
+    *outValue=val;
+    *outSub=sub;
+    return card;
+}
+- (IBAction)togglePerformanceHUD:(id)sender {
+    (void)sender;
+    if(!VIMPerformanceHUDEnabled())return;
+    if(self.performancePopover.shown) {
+        [self.performancePopover close];
+        return;
+    }
+    if(!self.performancePopover) {
+        const CGFloat popoverWidth=352.0;
+        const CGFloat innerWidth=popoverWidth-28.0; // 324 pt
+        const CGFloat keyColWidth=84.0;
+        const CGFloat valColWidth=innerWidth-keyColWidth-10.0; // 230 pt
+
+        NSViewController *vc=[NSViewController new];
+        NSView *container=[[NSView alloc] initWithFrame:NSMakeRect(0,0,popoverWidth,236)];
+
+        // Header row: Title + live status pill + Pin + Close
+        NSTextField *title=[NSTextField labelWithString:VIMLocalized(@"session.perf.title", @"Performance Monitor")];
+        title.font=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        title.textColor=NSColor.labelColor;
+        [title setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [title setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+        VIMPerfPillView *statusPill=[VIMPerfPillView new];
+        statusPill.cornerRadius=8.5;
+        statusPill.pillAlpha=0.14;
+        statusPill.pillTintColor=NSColor.systemGreenColor;
+        statusPill.translatesAutoresizingMaskIntoConstraints=NO;
+        VIMPerfPillView *statusDot=[VIMPerfPillView new];
+        statusDot.cornerRadius=3.0;
+        statusDot.pillAlpha=1.0;
+        statusDot.pillTintColor=NSColor.systemGreenColor;
+        statusDot.translatesAutoresizingMaskIntoConstraints=NO;
+        NSTextField *statusLabel=[NSTextField labelWithString:VIMLocalized(@"session.perf.status.running", @"Active")];
+        statusLabel.font=[NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+        statusLabel.textColor=NSColor.labelColor;
+        statusLabel.usesSingleLineMode=YES;
+        NSStackView *pillStack=[NSStackView stackViewWithViews:@[statusDot,statusLabel]];
+        pillStack.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+        pillStack.alignment=NSLayoutAttributeCenterY;
+        pillStack.spacing=5;
+        pillStack.translatesAutoresizingMaskIntoConstraints=NO;
+        [statusPill addSubview:pillStack];
+        [NSLayoutConstraint activateConstraints:@[
+            [statusDot.widthAnchor constraintEqualToConstant:6],
+            [statusDot.heightAnchor constraintEqualToConstant:6],
+            [pillStack.leadingAnchor constraintEqualToAnchor:statusPill.leadingAnchor constant:7],
+            [pillStack.trailingAnchor constraintEqualToAnchor:statusPill.trailingAnchor constant:-7],
+            [pillStack.topAnchor constraintEqualToAnchor:statusPill.topAnchor constant:2.5],
+            [pillStack.bottomAnchor constraintEqualToAnchor:statusPill.bottomAnchor constant:-2.5],
+        ]];
+        self.perfStatusPill=statusPill;
+        self.perfStatusDot=statusDot;
+        self.perfStatusLabel=statusLabel;
+
+        NSView *headerSpacer=[NSView new];
+        [headerSpacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+        NSButton *pinBtn=[NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"pin" accessibilityDescription:VIMLocalized(@"session.perf.pin", @"Keep Performance Monitor Open")] target:self action:@selector(togglePerformanceHUDPin:)];
+        pinBtn.bordered=NO;
+        pinBtn.translatesAutoresizingMaskIntoConstraints=NO;
+        self.perfPinButton=pinBtn;
+        [self updatePerformancePinButtonAppearance];
+
+        NSImage *closeSym=[NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:VIMLocalized(@"session.perf.close", @"Close Performance Monitor")];
+        NSImageSymbolConfiguration *closeCfg=[NSImageSymbolConfiguration configurationWithPointSize:11.5 weight:NSFontWeightMedium];
+        NSButton *closeBtn=[NSButton buttonWithImage:[closeSym imageWithSymbolConfiguration:closeCfg]?:closeSym target:self action:@selector(closePerformanceHUD:)];
+        closeBtn.bordered=NO;
+        closeBtn.contentTintColor=NSColor.secondaryLabelColor;
+        closeBtn.toolTip=VIMLocalized(@"session.perf.close", @"Close Performance Monitor");
+        [closeBtn setAccessibilityLabel:VIMLocalized(@"session.perf.close", @"Close Performance Monitor")];
+        closeBtn.translatesAutoresizingMaskIntoConstraints=NO;
+
+        NSStackView *headerRow=[NSStackView stackViewWithViews:@[title,statusPill,headerSpacer,pinBtn,closeBtn]];
+        headerRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+        headerRow.alignment=NSLayoutAttributeCenterY;
+        headerRow.spacing=7;
+
+        // 3-Column KPI Strip (Frame Rate | Host CPU | Host Memory)
+        NSTextField *fpsVal=nil,*fpsSub=nil,*cpuVal=nil,*cpuSub=nil,*memVal=nil,*memSub=nil;
+        VIMHUDCardView *fpsCard=[self makePerformanceKPICardWithTitle:VIMLocalized(@"session.perf.kpi.fps", @"Frame Rate") valueLabel:&fpsVal subLabel:&fpsSub];
+        VIMHUDCardView *cpuCard=[self makePerformanceKPICardWithTitle:VIMLocalized(@"session.perf.kpi.cpu", @"Host CPU") valueLabel:&cpuVal subLabel:&cpuSub];
+        VIMHUDCardView *memCard=[self makePerformanceKPICardWithTitle:VIMLocalized(@"session.perf.kpi.memory", @"Host Memory") valueLabel:&memVal subLabel:&memSub];
+        self.perfFPSValueLabel=fpsVal;self.perfFPSSubLabel=fpsSub;
+        self.perfCPUValueLabel=cpuVal;self.perfCPUSubLabel=cpuSub;
+        self.perfMemValueLabel=memVal;self.perfMemSubLabel=memSub;
+        fpsSub.preferredMaxLayoutWidth=110;
+        cpuSub.preferredMaxLayoutWidth=78;
+        memSub.preferredMaxLayoutWidth=78;
+
+        NSStackView *kpiStrip=[NSStackView stackViewWithViews:@[fpsCard,cpuCard,memCard]];
+        kpiStrip.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+        kpiStrip.alignment=NSLayoutAttributeTop;
+        kpiStrip.spacing=6;
+
+        NSBox *sep=[NSBox new];
+        sep.boxType=NSBoxSeparator;
+
+        // Detail NSGridView
+        NSTextField *(^makeKey)(NSString *)=^NSTextField *(NSString *text){
+            NSTextField *f=[NSTextField labelWithString:text?:@""];
+            f.font=[NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+            f.textColor=NSColor.secondaryLabelColor;
+            f.lineBreakMode=NSLineBreakByTruncatingTail;
+            f.usesSingleLineMode=YES;
+            [f setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+            [f setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+            return f;
+        };
+        NSTextField *(^makeVal)(CGFloat)=^NSTextField *(CGFloat maxW){
+            NSTextField *f=[NSTextField wrappingLabelWithString:@"—"];
+            f.font=[NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+            f.textColor=NSColor.labelColor;
+            f.lineBreakMode=NSLineBreakByWordWrapping;
+            f.maximumNumberOfLines=0;
+            f.preferredMaxLayoutWidth=maxW;
+            [f setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
+            return f;
+        };
+
+        NSTextField *dispVal=makeVal(valColWidth);
+        NSTextField *gpuVal=makeVal(valColWidth);
+        NSTextField *procVal=makeVal(valColWidth);
+        self.perfDisplayLabel=dispVal;
+        self.perfGPULabel=gpuVal;
+        self.perfCPULabel=procVal;
+
+        NSMutableArray<NSArray<NSView *> *> *gridRows=[NSMutableArray arrayWithObjects:
+            @[makeKey(VIMLocalized(@"session.perf.row.display", @"Display")),dispVal],
+            @[makeKey(VIMLocalized(@"session.perf.row.graphics", @"Graphics")),gpuVal],
+            @[makeKey(VIMLocalized(@"session.perf.row.processor", @"Processor")),procVal],
+            nil];
+
+        if(self.machine.windowsGuest) {
+            VIMPerfPillView *toolsDot=[VIMPerfPillView new];
+            toolsDot.cornerRadius=3.5;
+            toolsDot.pillAlpha=1.0;
+            toolsDot.pillTintColor=NSColor.tertiaryLabelColor;
+            toolsDot.translatesAutoresizingMaskIntoConstraints=NO;
+            NSTextField *toolsVal=makeVal(valColWidth-13.0);
+            self.perfToolsDot=toolsDot;
+            self.perfToolsLabel=toolsVal;
+            NSView *toolsContainer=[NSView new];
+            toolsContainer.translatesAutoresizingMaskIntoConstraints=NO;
+            toolsVal.translatesAutoresizingMaskIntoConstraints=NO;
+            [toolsContainer addSubview:toolsDot];
+            [toolsContainer addSubview:toolsVal];
+            [NSLayoutConstraint activateConstraints:@[
+                [toolsDot.leadingAnchor constraintEqualToAnchor:toolsContainer.leadingAnchor],
+                [toolsDot.topAnchor constraintEqualToAnchor:toolsContainer.topAnchor constant:4],
+                [toolsDot.widthAnchor constraintEqualToConstant:7],
+                [toolsDot.heightAnchor constraintEqualToConstant:7],
+                [toolsVal.leadingAnchor constraintEqualToAnchor:toolsDot.trailingAnchor constant:6],
+                [toolsVal.trailingAnchor constraintEqualToAnchor:toolsContainer.trailingAnchor],
+                [toolsVal.topAnchor constraintEqualToAnchor:toolsContainer.topAnchor],
+                [toolsVal.bottomAnchor constraintEqualToAnchor:toolsContainer.bottomAnchor],
+            ]];
+            [gridRows addObject:@[makeKey(VIMLocalized(@"session.perf.row.guest-tools", @"Guest Tools")),toolsContainer]];
+        }
+
+        NSGridView *grid=[NSGridView gridViewWithViews:gridRows];
+        grid.rowSpacing=7;
+        grid.columnSpacing=10;
+        grid.xPlacement=NSGridCellPlacementLeading;
+        grid.yPlacement=NSGridCellPlacementTop;
+        [grid columnAtIndex:0].width=keyColWidth;
+        [grid columnAtIndex:1].width=valColWidth;
+
+        NSStackView *stack=[NSStackView stackViewWithViews:@[headerRow,kpiStrip,sep,grid]];
+        stack.orientation=NSUserInterfaceLayoutOrientationVertical;
+        stack.alignment=NSLayoutAttributeLeading;
+        stack.spacing=10;
+        stack.edgeInsets=NSEdgeInsetsMake(12,14,14,14);
+        stack.translatesAutoresizingMaskIntoConstraints=NO;
+        [container addSubview:stack];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [stack.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+            [stack.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+            [stack.topAnchor constraintEqualToAnchor:container.topAnchor],
+            [stack.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+            [stack.widthAnchor constraintEqualToConstant:popoverWidth],
+            [headerRow.widthAnchor constraintEqualToConstant:innerWidth],
+            [kpiStrip.widthAnchor constraintEqualToConstant:innerWidth],
+            [sep.widthAnchor constraintEqualToConstant:innerWidth],
+            [grid.widthAnchor constraintEqualToConstant:innerWidth],
+            [fpsCard.widthAnchor constraintEqualToConstant:126],
+            [cpuCard.widthAnchor constraintEqualToConstant:93],
+            [memCard.widthAnchor constraintEqualToConstant:93],
+            [cpuCard.heightAnchor constraintEqualToAnchor:fpsCard.heightAnchor],
+            [memCard.heightAnchor constraintEqualToAnchor:fpsCard.heightAnchor],
+            [pinBtn.widthAnchor constraintEqualToConstant:20],
+            [pinBtn.heightAnchor constraintEqualToConstant:20],
+            [closeBtn.widthAnchor constraintEqualToConstant:20],
+            [closeBtn.heightAnchor constraintEqualToConstant:20],
+        ]];
+        vc.view=container;
+        NSPopover *popover=[NSPopover new];
+        popover.contentViewController=vc;
+        popover.behavior=self.performancePopoverPinned?NSPopoverBehaviorApplicationDefined:NSPopoverBehaviorSemitransient;
+        popover.animates=YES;
+        popover.delegate=self;
+        self.performancePopover=popover;
+    } else {
+        [self updatePerformancePinButtonAppearance];
+    }
+    self.perfLastCPUNanos=0;
+    self.perfLastSampleTime=0;
+    self.perfLastCPUPct=-1.0;
+    [self refreshPerformanceHUD];
+    // Never push a user-triggered (sender != nil) or already-visible window
+    // behind other apps. Only order back when an unattended --background
+    // diagnostic probe (sender == nil) opens the HUD on a still-hidden window.
+    if(sender==nil&&VIMLaunchedInBackground()) {
+        if(!self.window.visible)[self.window orderBack:nil];
+    } else {
+        [self.window orderFront:nil];
+    }
+    [self.performancePopover.contentViewController.view layoutSubtreeIfNeeded];
+
+    BOOL anchored=NO;
+    if(self.window.toolbar.visible) {
+        VIMDeviceToolbarControl *ctrl=[self visibleDeviceToolbarControl];
+        if(ctrl) {
+            NSUInteger idx=[ctrl.items indexOfObjectPassingTest:^BOOL(NSToolbarItem *it,NSUInteger i,BOOL *stop){
+                (void)i;(void)stop;
+                return [it.itemIdentifier isEqualToString:@"GuestStats"];
+            }];
+            if(idx!=NSNotFound) {
+                CGFloat x=0;
+                for(NSUInteger j=0;j<idx;j++) {
+                    CGFloat w=[ctrl widthForSegment:(NSInteger)j];
+                    x+=(w>0?w:32.0);
+                }
+                CGFloat segW=[ctrl widthForSegment:(NSInteger)idx];
+                if(segW<=0)segW=32.0;
+                NSRect segRect=NSMakeRect(x,0,segW,NSHeight(ctrl.bounds));
+                [self.performancePopover showRelativeToRect:segRect ofView:ctrl preferredEdge:NSRectEdgeMinY];
+                anchored=YES;
+            }
+        }
+        if(!anchored) {
+            if(@available(macOS 14.0,*)) {
+                NSToolbarItem *statsItem=[self visibleToolbarItemWithIdentifier:@"GuestStats"];
+                if(statsItem) {
+                    [self.performancePopover showRelativeToToolbarItem:statsItem];
+                    anchored=YES;
+                }
+            }
+        }
+    }
+    if(!anchored) {
+        NSView *anchor=self.displayView?:self.window.contentView;
+        const CGFloat popW=352.0;
+        CGFloat viewW=NSWidth(anchor.bounds);
+        CGFloat margin=popW/2.0+16.0;
+        CGFloat anchorX=(viewW>popW+32.0)?(viewW-margin):(viewW/2.0);
+        NSRect rect=NSMakeRect(anchorX-1.0,MAX(16.0,NSMaxY(anchor.bounds)-12.0),2.0,2.0);
+        [self.performancePopover showRelativeToRect:rect ofView:anchor preferredEdge:NSRectEdgeMinY];
+    }
+
+    [self.performanceTimer invalidate];
+    __weak VIMSession *weakSelf=self;
+    // 0.25s warm-up tick so Host CPU % immediately reflects a real delta instead of 0%.
+    self.performanceTimer=[NSTimer scheduledTimerWithTimeInterval:0.25 repeats:NO block:^(NSTimer *timer){
+        (void)timer;
+        VIMSession *s=weakSelf;
+        if(!s||!s.performancePopover.shown)return;
+        [s refreshPerformanceHUD];
+        s.performanceTimer=[NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *repeatTimer){
+            (void)repeatTimer;
+            [weakSelf refreshPerformanceHUD];
+        }];
+    }];
+}
+- (void)popoverDidShow:(NSNotification *)notification {
+    if(notification.object==self.performancePopover) {
+        [self.displayView refreshNativeCursor];
+    }
+}
+- (void)popoverDidClose:(NSNotification *)notification {
+    if(notification.object==self.performancePopover) {
+        [self.performanceTimer invalidate];
+        self.performanceTimer=nil;
+        [self.displayView refreshNativeCursor];
+    }
+}
+- (void)refreshPerformanceHUD {
+    if(!self.perfDisplayLabel)return;
+    NSDictionary *snap=[self.displayView livePerformanceSnapshot];
+    NSUInteger fps=[snap[@"FPS"] unsignedIntegerValue];
+    double p50=[snap[@"P50Ms"] doubleValue],p90=[snap[@"P90Ms"] doubleValue];
+    NSUInteger pw=[snap[@"PixelWidth"] unsignedIntegerValue],ph=[snap[@"PixelHeight"] unsignedIntegerValue];
+    double rawScale=[snap[@"GuestScale"] doubleValue];
+    if(rawScale<=0.01)rawScale=[snap[@"BackingScale"] doubleValue];
+    if(rawScale<=0.01)rawScale=1.0;
+    double guestScale=round(rawScale*100.0)/100.0;
+    NSString *scalerKey=[snap[@"ScalingFilter"] isKindOfClass:NSString.class]?snap[@"ScalingFilter"]:self.effectiveDisplayScalingFilter;
+    NSString *scalerName=VIMLocalizedScalerDisplayName(scalerKey);
+    NSUInteger targetHz=[snap[@"TargetRefreshHz"] unsignedIntegerValue];
+    if(targetHz==0)targetHz=self.activeRefreshRateHz?:self.detectedHostRefreshRateHz;
+    NSString *cs=[snap[@"ColorSpace"] isKindOfClass:NSString.class]&&[snap[@"ColorSpace"] length]
+        ?snap[@"ColorSpace"]
+        :(self.window.colorSpace.localizedName?:@"sRGB");
+
+    // Status pill
+    if(self.isPaused) {
+        self.perfStatusPill.pillTintColor=NSColor.systemOrangeColor;
+        self.perfStatusDot.pillTintColor=NSColor.systemOrangeColor;
+        self.perfStatusLabel.stringValue=VIMLocalized(@"session.perf.status.paused", @"Paused");
+    } else if(fps>0) {
+        self.perfStatusPill.pillTintColor=NSColor.systemGreenColor;
+        self.perfStatusDot.pillTintColor=NSColor.systemGreenColor;
+        self.perfStatusLabel.stringValue=VIMLocalized(@"session.perf.status.running", @"Active");
+    } else {
+        self.perfStatusPill.pillTintColor=NSColor.secondaryLabelColor;
+        self.perfStatusDot.pillTintColor=NSColor.secondaryLabelColor;
+        self.perfStatusLabel.stringValue=VIMLocalized(@"session.perf.status.idle", @"Idle");
+    }
+
+    // KPI 1: Frame Rate
+    if(self.isPaused) {
+        self.perfFPSValueLabel.stringValue=VIMLocalized(@"session.perf.status.paused", @"Paused");
+        self.perfFPSSubLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.hz", @"%lu Hz"),(unsigned long)targetHz];
+    } else if(fps>0) {
+        self.perfFPSValueLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.fps-value", @"%lu FPS"),(unsigned long)fps];
+        self.perfFPSSubLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.frame-time-hz", @"%.1f / %.1f ms · %lu Hz"),p50,p90,(unsigned long)targetHz];
+    } else {
+        self.perfFPSValueLabel.stringValue=VIMLocalized(@"session.perf.status.idle", @"Idle");
+        self.perfFPSSubLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.hz", @"%lu Hz"),(unsigned long)targetHz];
+    }
+
+    // Process CPU % (Mach timebase converted + child virgl_render_server) & physical footprint
+    NSUInteger vcpus=MAX((NSUInteger)1,[self.machine.configuration[@"CPUCount"] unsignedIntegerValue]);
+    NSUInteger memMiB=[self.machine.configuration[@"MemoryMiB"] unsignedIntegerValue];
+    NSString *backendLabel=self.launchedCPUBackend;
+    if(!backendLabel.length) {
+#if TARGET_CPU_ARM64
+        backendLabel=VIMCPUUsesEmulation(self.machine.configuration,YES)?@"TCG":@"Hybrid";
+#else
+        backendLabel=@"HVF";
+#endif
+    }
+    uint64_t totalNanos=0,footprintBytes=0;
+    BOOL sampled=(self.task.running&&self.task.processIdentifier>0&&
+                  VIMSampleProcessTreeCPUAndFootprint(self.task.processIdentifier,&totalNanos,&footprintBytes));
+    if(sampled) {
+        CFTimeInterval now=CACurrentMediaTime();
+        if(self.perfLastSampleTime>0&&now>self.perfLastSampleTime&&totalNanos>=self.perfLastCPUNanos) {
+            self.perfLastCPUPct=((double)(totalNanos-self.perfLastCPUNanos)/1e9)/(now-self.perfLastSampleTime)*100.0;
+        }
+        self.perfLastCPUNanos=totalNanos;
+        self.perfLastSampleTime=now;
+    }
+
+    // KPI 2: Host CPU
+    self.perfCPUValueLabel.stringValue=(sampled&&self.perfLastCPUPct>=0.0)
+        ?[NSString stringWithFormat:@"%.0f%%",self.perfLastCPUPct]
+        :@"—";
+    self.perfCPUSubLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.vcpu-count", @"%lu vCPU"),(unsigned long)vcpus];
+
+    // KPI 3: Host Memory
+    double footprintGB=(double)footprintBytes/(1024.0*1024.0*1024.0);
+    self.perfMemValueLabel.stringValue=sampled?[NSString stringWithFormat:@"%.1f GB",footprintGB]:@"—";
+    self.perfMemSubLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.kpi.vm-ram", @"%.0f GB VM"),memMiB/1024.0];
+
+    // Detail Row 1: Display
+    NSMutableArray<NSString *> *dispParts=[NSMutableArray new];
+    if(pw>0&&ph>0) {
+        [dispParts addObject:[NSString stringWithFormat:@"%lu × %lu (%g×)",(unsigned long)pw,(unsigned long)ph,guestScale]];
+    } else {
+        [dispParts addObject:[NSString stringWithFormat:@"%g×",guestScale]];
+    }
+    if(self.machine.windowsGuest&&self.windowsAgent.isConnected) {
+        NSInteger dpi=self.windowsAgent.guestActiveDPI>0?self.windowsAgent.guestActiveDPI:self.windowsAgent.guestDPI;
+        if(dpi>0) {
+            NSUInteger dpiPct=(NSUInteger)llround((double)dpi*100.0/96.0);
+            [dispParts addObject:[NSString stringWithFormat:@"%lu%% DPI",(unsigned long)dpiPct]];
+        }
+    }
+    [dispParts addObject:scalerName];
+    [dispParts addObject:cs];
+    self.perfDisplayLabel.stringValue=[dispParts componentsJoinedByString:@" · "];
+
+    // Detail Row 2: Graphics
+    if(self.machine.windowsGuest) {
+        BOOL stdVga=self.launchedWindowsGPU.length?[self.launchedWindowsGPU isEqual:@"vga"]:
+            [(NSProcessInfo.processInfo.environment[@"VIM_WINDOWS_GPU"]?:self.machine.configuration[@"WindowsGPU"]) isEqual:@"vga"];
+        NSString *activeBackend=self.launchedNeptuneBackend.length?self.launchedNeptuneBackend:
+            (self.forceDXMTFallback?@"dxmt":(VIMResolveRequestedNeptuneBackend(self.machine.configuration,NSProcessInfo.processInfo.environment,NULL,NULL)?:@"dxmt"));
+        if([self.launchedWindowsGPU isEqual:@"vmware-svga"]) {
+            self.perfGPULabel.stringValue=@"VMware SVGA 3D";
+        } else if(stdVga) {
+            self.perfGPULabel.stringValue=[NSString stringWithFormat:@"%@ · %@",
+                VIMLocalized(@"session.perf.standard-vga", @"Standard VGA"),
+                VIMLocalized(@"session.perf.2d-framebuffer", @"2D Framebuffer")];
+        } else {
+            NSString *gpuName=[activeBackend isEqual:@"d3dmetal"]
+                ?@"Neptune VirtIO-GPU (D3DMetal)"
+                :@"Neptune VirtIO-GPU (DXMT)";
+            NSUInteger vramGiB=(self.launchedWindowsVRAMMiB?:VIMWindowsEffectiveVRAMMiB(self.machine.guest,self.machine.configuration))/1024;
+            self.perfGPULabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.gpu-neptune-detail-vram", @"%@ · D3D8–D3D11 / Aero Glass · %lu GB VRAM"),gpuName,(unsigned long)vramGiB];
+        }
+    } else {
+        NSString *gpuName=self.machine.preMetalGuest?@"OpenGL":@"Apple Metal PVG";
+        NSString *api=self.machine.preMetalGuest?@"OpenCL 1.2":([self.machine.guest isEqual:@"mojave"]?@"Metal + OpenCL 1.2":@"Metal");
+        self.perfGPULabel.stringValue=[NSString stringWithFormat:@"%@ · %@",gpuName,api];
+    }
+
+    // Detail Row 3: Processor
+    self.perfCPULabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.vcpu-backend", @"%lu vCPU · %@"),(unsigned long)vcpus,backendLabel];
+
+    // Detail Row 4: Guest Tools (Windows guests)
+    if(self.machine.windowsGuest&&self.perfToolsLabel&&self.perfToolsDot) {
+        if(self.windowsAgent.isConnected) {
+            NSString *drv=self.windowsAgent.driverVersion.length?self.windowsAgent.driverVersion:@"—";
+            NSString *agt=self.windowsAgent.agentVersion.length?self.windowsAgent.agentVersion:@"—";
+            self.perfToolsDot.pillTintColor=NSColor.systemGreenColor;
+            self.perfToolsLabel.stringValue=[NSString stringWithFormat:
+                VIMLocalized(@"session.perf.tools.connected", @"Connected · Driver %@ · Agent %@"),drv,agt];
+        } else if(self.vmwareTools.isConnected) {
+            self.perfToolsDot.pillTintColor=NSColor.systemGreenColor;
+            self.perfToolsLabel.stringValue=@"VMware Tools";
+        } else {
+            NSDictionary *persisted=[self readPersistedGuestToolsStatus];
+            NSString *drv=[persisted[@"DriverVersion"] isKindOfClass:NSString.class]?persisted[@"DriverVersion"]:@"";
+            NSString *agt=[persisted[@"AgentVersion"] isKindOfClass:NSString.class]?persisted[@"AgentVersion"]:@"";
+            if(drv.length||agt.length) {
+                self.perfToolsDot.pillTintColor=NSColor.systemOrangeColor;
+                self.perfToolsLabel.stringValue=[NSString stringWithFormat:
+                    VIMLocalized(@"session.perf.tools.offline-installed", @"Offline · Last seen %@ / %@"),
+                    drv.length?drv:@"—",agt.length?agt:@"—"];
+            } else {
+                self.perfToolsDot.pillTintColor=NSColor.tertiaryLabelColor;
+                self.perfToolsLabel.stringValue=VIMLocalized(@"session.perf.tools.not-installed", @"Not connected");
+            }
+        }
+    }
 }
 - (void)scheduleResize {
     [self scheduleResizeWithDelay:self.machine.windowsGuest?0.20:0.15];
@@ -7739,20 +12822,1014 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         if(session.machine.windowsGuest) {
             if(timer!=session.resizeTimer||!session.dynamicResolutionEnabled)return;
             CGFloat factor=session.windowsEffectiveBackingScale;
-            NSSize pixels=[session windowsRequestedPixelSizeForFactor:factor];
+            BOOL preserve=session.preservingPersistedAutoFitTarget;
+            session.preservingPersistedAutoFitTarget=NO;
+            NSSize currentView=session.displayView.bounds.size;
+            NSSize persisted=session.persistedAutoFitLogicalSize;
+            if(persisted.width<=0||persisted.height<=0)persisted=[session storedAutoFitLogicalSize];
+            NSSize effectiveLogical=VIMEffectiveAutoFitLogicalSize(currentView,persisted,preserve);
+            BOOL xp=VIMIsXPWindowsGuest(session.machine.guest);
+            NSSize pixels=VIMRequestedWindowsGuestPixelSizeWithin(effectiveLogical,factor,xp?3840.0:5120.0,xp?2160.0:2880.0);
+            if(!session.window.inLiveResize&&!preserve&&effectiveLogical.width>0&&effectiveLogical.height>0&&
+               !NSEqualSizes(effectiveLogical,session.persistedAutoFitLogicalSize)) {
+                session.persistedAutoFitLogicalSize=effectiveLogical;
+                if([session.machine respondsToSelector:@selector(saveSettings:error:)]&&
+                   !(session.window.styleMask&NSWindowStyleMaskFullScreen)) {
+                    [session.machine saveSettings:@{
+                        @"AutoFitWidth":@((NSInteger)effectiveLogical.width),
+                        @"AutoFitHeight":@((NSInteger)effectiveLogical.height),
+                    } error:nil];
+                }
+            }
             [session requestWindowsResolution:pixels];
             if(!session.window.inLiveResize)
                 [session syncWindowsDisplayScalingExplicit:NO forPixelSize:pixels factor:factor];
             return;
         }
         BOOL retina=[session.displayMode isEqual:@"retina"];
-        CGFloat factor=retina?2:(session.retinaEnabled?session.window.backingScaleFactor:1);
+        CGFloat factor=retina?2:(session.retinaEnabled?VIMEffectiveBackingScale(session.window):1);
         NSSize pixels=VIMRequestedGuestPixelSizeWithin(session.displayView.bounds.size,factor,
             session.machine.preMetalGuest,retina,session.openGLLargeResizeReady,session.machine.guestDisplayMaxWidth);
         if(NSEqualSizes(pixels,session.lastRequestedSize))return;
         session.lastRequestedSize=pixels;
         [session.displayConnection requestWidth:pixels.width height:pixels.height
             density:session.machine.preMetalGuest?(retina?2:1):0];
+    }];
+}
+
+#pragma mark - Windows Express Install UX
+
+- (void)showExpressStartingScreen {
+    [self ensureWindow];
+    [self installWindowControls:NO];
+    self.window.title=self.machine.name;
+    self.window.subtitle=@"";
+    NSView *content=[NSView new];
+    content.wantsLayer=YES;
+    self.window.contentView=content;
+
+    NSVisualEffectView *backdrop=[[NSVisualEffectView alloc] initWithFrame:content.bounds];
+    backdrop.material=NSVisualEffectMaterialUnderWindowBackground;
+    backdrop.blendingMode=NSVisualEffectBlendingModeBehindWindow;
+    backdrop.state=NSVisualEffectStateFollowsWindowActiveState;
+    backdrop.translatesAutoresizingMaskIntoConstraints=NO;
+    [content addSubview:backdrop];
+    self.expressBackdropView=backdrop;
+
+    VIMExpressOverlayView *overlay=[[VIMExpressOverlayView alloc] initWithFrame:content.bounds];
+    overlay.translatesAutoresizingMaskIntoConstraints=NO;
+    overlay.scrimText=self.expressState.inRebootTransition
+        ?VIMLocalized(@"express.overlay.scrim.restarting", @"Restarting Windows…")
+        :VIMLocalized(@"express.overlay.scrim.starting", @"Starting Windows…");
+    overlay.scrimVisible=YES;
+    [content addSubview:overlay];
+    self.expressOverlayView=overlay;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [backdrop.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [backdrop.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [backdrop.topAnchor constraintEqualToAnchor:content.topAnchor],
+        [backdrop.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+        [overlay.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [overlay.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [overlay.topAnchor constraintEqualToAnchor:content.topAnchor],
+        [overlay.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+    ]];
+    [self refreshExpressOverlayUI];
+}
+
+- (void)attachExpressOverlayWithInitialScrim:(BOOL)initialScrim {
+    NSView *content=self.window.contentView;
+    if(!content||!self.displayView)return;
+
+    if(!self.expressBackdropView||self.expressBackdropView.superview!=content) {
+        [self.expressBackdropView removeFromSuperview];
+        NSVisualEffectView *backdrop=[[NSVisualEffectView alloc] initWithFrame:content.bounds];
+        backdrop.material=NSVisualEffectMaterialUnderWindowBackground;
+        backdrop.blendingMode=NSVisualEffectBlendingModeBehindWindow;
+        backdrop.state=NSVisualEffectStateFollowsWindowActiveState;
+        backdrop.translatesAutoresizingMaskIntoConstraints=NO;
+        [content addSubview:backdrop positioned:NSWindowBelow relativeTo:self.displayView];
+        [NSLayoutConstraint activateConstraints:@[
+            [backdrop.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+            [backdrop.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+            [backdrop.topAnchor constraintEqualToAnchor:content.topAnchor],
+            [backdrop.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+        ]];
+        self.expressBackdropView=backdrop;
+    }
+
+    if(!self.expressOverlayView||self.expressOverlayView.superview!=content) {
+        [self.expressOverlayView removeFromSuperview];
+        VIMExpressOverlayView *overlay=[[VIMExpressOverlayView alloc] initWithFrame:content.bounds];
+        overlay.translatesAutoresizingMaskIntoConstraints=NO;
+        __weak VIMSession *weakSelf=self;
+        overlay.onPreviewSlotRectChanged=^(NSRect slotRect){
+            VIMSession *s=weakSelf;
+            if(!s||!s.displayView||!s.expressState.shouldShowOverlay)return;
+            s.displayView.customPresentationCornerRadius=10.0;
+            s.displayView.customPresentationRect=slotRect;
+        };
+        overlay.onTakeOverManually=^{
+            [weakSelf takeOverExpressInstallManually];
+        };
+        overlay.onShowLog=^{
+            [weakSelf showGuestDiagnostics:weakSelf];
+        };
+        [content addSubview:overlay positioned:NSWindowAbove relativeTo:self.displayView];
+        [NSLayoutConstraint activateConstraints:@[
+            [overlay.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+            [overlay.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+            [overlay.topAnchor constraintEqualToAnchor:content.topAnchor],
+            [overlay.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+        ]];
+        self.expressOverlayView=overlay;
+    }
+
+    self.expressOverlayView.alphaValue=1.0;
+    self.displayView.inputLocked=YES;
+    if(initialScrim) {
+        self.expressOverlayView.scrimText=self.expressState.inRebootTransition
+            ?[self expressLocalizedRestartSummaryForSubstatus:self.expressState.substatus]
+            :VIMLocalized(@"express.overlay.scrim.starting", @"Starting Windows…");
+        self.expressOverlayView.scrimVisible=(self.displayView.completedFrames==0||self.displayView.displaySleeping||self.expressState.inRebootTransition);
+    } else {
+        self.expressOverlayView.scrimVisible=self.displayView.displaySleeping;
+    }
+    [self refreshExpressOverlayUI];
+    [content layoutSubtreeIfNeeded];
+    if(!NSIsEmptyRect(self.expressOverlayView.previewSlotRect)) {
+        self.displayView.customPresentationCornerRadius=10.0;
+        self.displayView.customPresentationRect=self.expressOverlayView.previewSlotRect;
+    }
+}
+
+- (void)detachExpressOverlayAnimated:(BOOL)animated duration:(NSTimeInterval)duration completion:(nullable dispatch_block_t)completion {
+    VIMExpressOverlayView *overlay=self.expressOverlayView;
+    NSVisualEffectView *backdrop=self.expressBackdropView;
+    if(!overlay&&!backdrop) {
+        self.displayView.customPresentationRect=NSZeroRect;
+        self.displayView.inputLocked=NO;
+        if(completion)completion();
+        return;
+    }
+    __weak VIMSession *weakSelf=self;
+    void (^finishCleanup)(void)=^{
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        if(s.expressOverlayView==overlay){[overlay removeFromSuperview];s.expressOverlayView=nil;}
+        if(s.expressBackdropView==backdrop){[backdrop removeFromSuperview];s.expressBackdropView=nil;}
+        s.displayView.inputLocked=s.task.running&&s.expressInputLocked;
+        if(s.task.running&&!s.expressInputLocked&&s.window.isKeyWindow&&!s.window.attachedSheet) {
+            [s.window makeFirstResponder:s.displayView];
+        }
+        if(completion)completion();
+    };
+    if(!animated||duration<=0.001) {
+        [self.displayView animateCustomPresentationRect:NSZeroRect cornerRadius:0.0 duration:0.0 completion:finishCleanup];
+        return;
+    }
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx){
+        ctx.duration=duration;
+        overlay.animator.alphaValue=0.0;
+    } completionHandler:nil];
+    [self.displayView animateCustomPresentationRect:NSZeroRect cornerRadius:0.0 duration:duration completion:finishCleanup];
+}
+
+- (NSString *)expressLocalizedStepTitleForID:(NSString *)stepID {
+    if([stepID isEqualToString:VIMExpressStepInstallingWindows])
+        return VIMLocalized(@"express.step.installing-windows", @"Installing Windows");
+    if([stepID isEqualToString:VIMExpressStepInstallingUpdates])
+        return VIMLocalized(@"express.step.installing-updates", @"Installing updates");
+    if([stepID isEqualToString:VIMExpressStepInstallingDrivers])
+        return VIMLocalized(@"express.step.installing-drivers", @"Installing drivers & tools");
+    if([stepID isEqualToString:VIMExpressStepEnablingAero])
+        return VIMLocalized(@"express.step.enabling-aero", @"Enabling Aero Glass");
+    if([stepID isEqualToString:VIMExpressStepReady])
+        return VIMLocalized(@"express.step.ready", @"Ready");
+    return stepID?:@"";
+}
+
+- (NSString *)expressLocalizedMilestoneTitleForID:(NSString *)stepID {
+    if([stepID isEqualToString:VIMExpressStepInstallingWindows])
+        return VIMLocalized(@"express.milestone.windows", @"Windows");
+    if([stepID isEqualToString:VIMExpressStepInstallingUpdates])
+        return VIMLocalized(@"express.milestone.updates", @"Updates");
+    if([stepID isEqualToString:VIMExpressStepInstallingDrivers])
+        return VIMLocalized(@"express.milestone.drivers", @"Drivers");
+    if([stepID isEqualToString:VIMExpressStepEnablingAero])
+        return VIMLocalized(@"express.milestone.aero", @"Aero");
+    if([stepID isEqualToString:VIMExpressStepReady])
+        return VIMLocalized(@"express.milestone.ready", @"Ready");
+    return @"";
+}
+
+- (NSString *)expressLocalizedRestartSummaryForSubstatus:(nullable NSString *)substatus {
+    NSString *s=substatus?:@"";
+    if([s rangeOfString:@"update" options:NSCaseInsensitiveSearch].location!=NSNotFound)
+        return VIMLocalized(@"express.status.restarting-updates", @"Restarting to apply Windows updates…");
+    if([s rangeOfString:@"driver" options:NSCaseInsensitiveSearch].location!=NSNotFound||
+       [s rangeOfString:@"display" options:NSCaseInsensitiveSearch].location!=NSNotFound)
+        return VIMLocalized(@"express.status.restarting-drivers", @"Restarting to activate graphics driver…");
+    return VIMLocalized(@"express.overlay.scrim.restarting", @"Restarting Windows…");
+}
+
+- (NSString *)expressLocalizedStatusSummary {
+    VIMExpressInstallState *st=self.expressState;
+    if(!st)return @"";
+    NSString *phase=st.phase?:@"";
+    NSString *sub=st.substatus?:@"";
+    if([phase isEqualToString:VIMExpressPhaseError])
+        return st.lastError.length?st.lastError:VIMLocalized(@"express.status.error", @"Setup encountered an error.");
+    if(st.inRebootTransition||self.expressPendingRebootScrim)
+        return [self expressLocalizedRestartSummaryForSubstatus:sub];
+    if([phase isEqualToString:VIMExpressPhaseBootingInstaller])
+        return VIMLocalized(@"express.status.booting-windows", @"Starting Windows Setup…");
+    if([phase isEqualToString:VIMExpressPhaseInstallingWindows])
+        return VIMLocalized(@"express.status.installing-windows-files", @"Installing Windows files…");
+    if([phase isEqualToString:VIMExpressPhaseSpecialize]||[phase isEqualToString:VIMExpressPhaseOOBE])
+        return VIMLocalized(@"express.status.configuring", @"Configuring Windows…");
+    if([phase isEqualToString:VIMExpressPhaseInstallingUpdates]) {
+        if(st.stepIndex>0&&st.totalSteps>0&&sub.length) {
+            return [NSString stringWithFormat:VIMLocalized(@"express.status.updating-kb", @"Installing Windows update %2$ld of %3$ld (%1$@)…"),
+                    sub,(long)st.stepIndex,(long)st.totalSteps];
+        }
+        if(st.stepIndex>0&&st.totalSteps>0) {
+            return [NSString stringWithFormat:VIMLocalized(@"express.status.updating-count", @"Installing Windows update %ld of %ld…"),
+                    (long)st.stepIndex,(long)st.totalSteps];
+        }
+        if(st.totalSteps>0||[sub rangeOfString:@"Preparing" options:NSCaseInsensitiveSearch].location!=NSNotFound) {
+            return VIMLocalized(@"express.status.updating-preparing", @"Preparing Windows updates…");
+        }
+        return VIMLocalized(@"express.status.updating", @"Installing updates…");
+    }
+    if([phase isEqualToString:VIMExpressPhaseInstallingDrivers]) {
+        if([sub rangeOfString:@"Preparing" options:NSCaseInsensitiveSearch].location!=NSNotFound)
+            return VIMLocalized(@"express.status.drivers-preparing", @"Preparing graphics driver & Guest Tools…");
+        return VIMLocalized(@"express.status.installing-drivers-tools", @"Installing drivers & Guest Tools…");
+    }
+    if([phase isEqualToString:VIMExpressPhaseEnablingAero]) {
+        if([sub rangeOfString:@"Preparing" options:NSCaseInsensitiveSearch].location!=NSNotFound)
+            return VIMLocalized(@"express.status.aero-preparing", @"Preparing Aero Glass setup…");
+        return VIMLocalized(@"express.status.enabling-aero-glass", @"Checking graphics & enabling Aero Glass…");
+    }
+    if([phase isEqualToString:VIMExpressPhaseReady])
+        return VIMLocalized(@"express.status.finalizing", @"Finishing Windows setup…");
+    return @"";
+}
+
+- (void)refreshExpressOverlayUI {
+    VIMExpressOverlayView *overlay=self.expressOverlayView;
+    VIMExpressInstallState *st=self.expressState;
+    if(!overlay||!st)return;
+
+    NSString *osTitle=VIMSystemTitleForGuest(self.machine.guest)?:@"Windows";
+    overlay.headingText=[NSString stringWithFormat:VIMLocalized(@"express.overlay.heading.named", @"Setting up %@"),osTitle];
+    overlay.statusText=[self expressLocalizedStatusSummary];
+    if(st.inRebootTransition||self.expressPendingRebootScrim) {
+        overlay.scrimText=[self expressLocalizedRestartSummaryForSubstatus:st.substatus];
+    }
+
+    NSMutableArray<VIMExpressOverlayStep *> *uiSteps=[NSMutableArray array];
+    for(VIMExpressStepItem *item in st.timelineSteps) {
+        [uiSteps addObject:[VIMExpressOverlayStep stepWithIdentifier:item.stepID
+                                                               title:[self expressLocalizedStepTitleForID:item.stepID]
+                                                      milestoneTitle:[self expressLocalizedMilestoneTitleForID:item.stepID]
+                                                   milestoneProgress:item.progressAnchor
+                                                              status:item.status]];
+    }
+    overlay.steps=uiSteps;
+    overlay.progress=st.highWaterProgress;
+    overlay.elapsedSeconds=st.accumulatedActiveSeconds;
+
+    if(st.hasError) {
+        overlay.attentionIsError=YES;
+        overlay.attentionText=st.lastError.length?st.lastError:VIMLocalized(@"express.attention.error-generic", @"Windows setup reported an error. Click Take Over Manually to check.");
+        overlay.showLogButtonVisible=YES;
+        overlay.attentionVisible=YES;
+    } else if(st.isStalled) {
+        overlay.attentionIsError=NO;
+        if([st.stallReason isEqualToString:VIMExpressStallReasonBootTimeout]) {
+            overlay.attentionText=VIMLocalized(@"express.attention.boot-timeout", @"Setup is taking longer than expected. Click Take Over Manually to check.");
+        } else {
+            overlay.attentionText=VIMLocalized(@"express.attention.stall", @"Setup may be waiting for input. Click Take Over Manually to check.");
+        }
+        overlay.showLogButtonVisible=NO;
+        overlay.attentionVisible=YES;
+    } else {
+        overlay.attentionVisible=NO;
+        overlay.showLogButtonVisible=NO;
+    }
+}
+
+- (void)startExpressMonitoring {
+    [self.expressTickTimer invalidate];
+    self.expressTickTimer=nil;
+    if(!self.expressState.isActive)return;
+    NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+    self.expressLastTickUptime=now;
+    self.expressLastSaveUptime=now;
+    self.expressLastStallCheckUptime=now;
+    self.expressBootStartedUptime=now;
+    self.expressLastVisualChangeUptime=now;
+    self.expressLastDiskActivityUptime=now;
+    self.expressLastCDActivityUptime=now;
+    self.expressLastCDOrDiskActivityUptime=now;
+    self.expressLastCPUSampleUptime=0;
+    self.expressLastCPUNanos=0;
+    self.expressLastCPUCoreFrac=-1.0;
+    self.expressLastCPUActiveUptime=now;
+    self.expressLastCPULowActiveUptime=now;
+    self.expressVisualFreezePaused=!self.displayView.windowVisiblyPresented;
+    if([self.expressState.phase isEqualToString:VIMExpressPhaseEnablingAero]) {
+        self.expressAeroPhaseStartedUptime=now;
+    }
+    [self updateInstallationActivity];
+    [self startExpressOVMFCDKeyInjectionIfNeeded];
+    __weak VIMSession *weakSelf=self;
+    self.expressTickTimer=[NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer){
+        (void)timer;
+        [weakSelf expressMonitorTick];
+    }];
+}
+
+- (void)startExpressOVMFCDKeyInjectionIfNeeded {
+    [self stopExpressOVMFCDKeyInjection];
+    VIMExpressInstallState *st=self.expressState;
+    if(!self.machine.windowsGuest||!self.task.running||!self.control||self.bootToFirmwareOnStart)return;
+    if(![self.launchedWindowsFirmware hasPrefix:@"ovmf-"])return;
+    if(!st||!st.isActive||st.manualTakeover||st.rebootCount>0||st.inRebootTransition)return;
+    if(![st.phase isEqualToString:VIMExpressPhaseBootingInstaller])return;
+
+    // Retail Win8/8.1/10 UEFI ISOs embed cdboot.efi ("Press any key to boot from CD or DVD...")
+    // with a ~5s timeout even on a blank disk. Pulse Space via QMP while Express Overlay locks
+    // user input so OVMF never drops to Shell>, stopping as soon as boot.wim starts reading.
+    self.expressOVMFCDKeyTicks=0;
+    if(self.log)[self.log writeData:[@"\n[ChimeraVM] OVMF Express first boot: arming cdboot.efi Space key pulse\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    __weak VIMSession *weakSelf=self;
+    NSDate *firstFire=[NSDate dateWithTimeIntervalSinceNow:1.5];
+    self.expressOVMFCDKeyTimer=[[NSTimer alloc] initWithFireDate:firstFire interval:1.0 repeats:YES block:^(NSTimer *timer){
+        (void)timer;
+        [weakSelf expressOVMFCDKeyTick];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:self.expressOVMFCDKeyTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)expressOVMFCDKeyTick {
+    VIMExpressInstallState *st=self.expressState;
+    if(!self.task.running||!self.control||self.windowsAgent.isConnected||
+       !st||!st.isActive||st.manualTakeover||st.rebootCount>0||st.inRebootTransition||
+       ![st.phase isEqualToString:VIMExpressPhaseBootingInstaller]||
+       self.expressLastCDReadBytes>=(16ULL*1024ULL*1024ULL)||
+       self.expressOVMFCDKeyTicks>=20) {
+        [self stopExpressOVMFCDKeyInjection];
+        return;
+    }
+    if(self.isPaused)return;
+    self.expressOVMFCDKeyTicks++;
+    [self.control execute:@"send-key" arguments:@{@"keys":@[@{@"type":@"qcode",@"data":@"spc"}],@"hold-time":@40} completion:^(id result,NSError *error){
+        (void)result;(void)error;
+    }];
+}
+
+- (void)stopExpressOVMFCDKeyInjection {
+    [self.expressOVMFCDKeyTimer invalidate];
+    self.expressOVMFCDKeyTimer=nil;
+    self.expressOVMFCDKeyTicks=0;
+}
+
+- (void)handleExpressWindowVisibilityChanged:(BOOL)visible {
+    NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+    if(!visible) {
+        self.expressVisualFreezePaused=YES;
+    } else {
+        self.expressVisualFreezePaused=NO;
+        self.expressLastVisualChangeUptime=now;
+    }
+}
+
+- (void)expressMonitorTick {
+    if(!self.task.running||!self.expressState||!self.expressState.isActive) {
+        [self.expressTickTimer invalidate];
+        self.expressTickTimer=nil;
+        return;
+    }
+    NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+    NSTimeInterval dt=MAX(0.0,MIN(5.0,now-self.expressLastTickUptime));
+    self.expressLastTickUptime=now;
+    if(self.isPaused) {
+        // Shift activity baselines while paused so pausing never eats into stall timers.
+        self.expressBootStartedUptime+=dt;
+        self.expressLastVisualChangeUptime+=dt;
+        self.expressLastDiskActivityUptime+=dt;
+        self.expressLastCDActivityUptime+=dt;
+        self.expressLastCDOrDiskActivityUptime+=dt;
+        self.expressLastCPUActiveUptime+=dt;
+        self.expressLastCPULowActiveUptime+=dt;
+        if(self.expressAeroPhaseStartedUptime>0)self.expressAeroPhaseStartedUptime+=dt;
+        return;
+    }
+    [self.expressState accumulateActiveSeconds:dt];
+    if(self.expressOverlayView) {
+        self.expressOverlayView.elapsedSeconds=self.expressState.accumulatedActiveSeconds;
+    }
+    if((now-self.expressLastSaveUptime)>=15.0) {
+        self.expressLastSaveUptime=now;
+        [self.expressState saveWithError:nil];
+    }
+    if((now-self.expressLastStallCheckUptime)>=5.0) {
+        self.expressLastStallCheckUptime=now;
+        [self runExpressStallAndArchChecksAtUptime:now];
+    }
+}
+
+- (void)runExpressStallAndArchChecksAtUptime:(NSTimeInterval)now {
+    VIMExpressInstallState *st=self.expressState;
+    if(!st||!st.isActive||!self.task.running||self.isPaused||self.expressPendingRebootScrim||!self.control)return;
+
+    // Occluded/background window fix: Metal pauses presentation while occluded (completedFrames == 0),
+    // so framePresentedObserver will not fire until un-occluded. Once the replacement QEMU has been
+    // running >= 15s (not an exiting reboot), clear logical inRebootTransition so background I/O,
+    // phase updates, stall detection, and the 360s Aero watchdog stay active; keep preview scrim
+    // visible until frame 1 actually paints on screen.
+    if(st.inRebootTransition&&(now-self.expressBootStartedUptime)>=15.0) {
+        [st noteFirstPostRebootFrameDisplayed];
+        [st saveWithError:nil];
+        [self refreshExpressOverlayUI];
+    }
+    if(st.inRebootTransition)return;
+
+    // 1. Host 6-minute Aero Glass watchdog (never deadlock if WinSAT hangs)
+    if([st.phase isEqualToString:VIMExpressPhaseEnablingAero]&&
+       self.expressAeroPhaseStartedUptime>0&&(now-self.expressAeroPhaseStartedUptime)>=360.0) {
+        if(!self.expressReadyTransitionStarted) {
+            if(self.log)[self.log writeData:[@"\n[ChimeraVM] Express Aero check timed out after 360s; completing with fallback.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+            [self beginExpressReadyTransitionWithAeroFallback:YES aeroEnabled:NO];
+        }
+        return;
+    }
+
+    // 2. Detect WinPE boot via QMP ArchProbe during booting_installer
+    if([st.phase isEqualToString:VIMExpressPhaseBootingInstaller]&&
+       !self.expressArchDetectedThisBoot&&!self.expressArchProbeInFlight) {
+        self.expressArchProbeInFlight=YES;
+        __weak VIMSession *weakSelf=self;
+        VIMProbeWindowsArchitecture(self.control,^(NSString *arch){
+            VIMSession *s=weakSelf;
+            if(!s)return;
+            s.expressArchProbeInFlight=NO;
+            if(arch.length>0&&s.expressState.isActive) {
+                s.expressArchDetectedThisBoot=YES;
+                [s stopExpressOVMFCDKeyInjection];
+                [s.expressState noteGuestArchitectureDetected];
+                [s.expressState saveWithError:nil];
+                [s refreshExpressOverlayUI];
+            }
+        });
+    }
+
+    if(!st.allowsWinPEStallDetection)return;
+
+    // 3. Signal A: QEMU process-tree CPU core utilization over the 5s window
+    uint64_t cpuNanos=0;
+    if(VIMSampleProcessTreeCPUAndFootprint(self.task.processIdentifier,&cpuNanos,NULL)) {
+        if(self.expressLastCPUSampleUptime>0&&now>self.expressLastCPUSampleUptime&&cpuNanos>=self.expressLastCPUNanos) {
+            double sampleDt=now-self.expressLastCPUSampleUptime;
+            double coreFrac=((double)(cpuNanos-self.expressLastCPUNanos))/(sampleDt*1e9);
+            self.expressLastCPUCoreFrac=coreFrac;
+            if(coreFrac>=0.15) {
+                self.expressLastCPUActiveUptime=now;
+                if([st clearStallReasonIfActive])[self refreshExpressOverlayUI];
+            }
+            if(coreFrac>=0.10) {
+                self.expressLastCPULowActiveUptime=now;
+            }
+        } else {
+            self.expressLastCPUActiveUptime=now;
+            self.expressLastCPULowActiveUptime=now;
+        }
+        self.expressLastCPUNanos=cpuNanos;
+        self.expressLastCPUSampleUptime=now;
+    }
+
+    // 4. Signals B & C: QMP blockstats (system disk wr/rd + cdrom rd) — also drives
+    //    booting_installer -> installing_windows transition and smooth WinPE progress
+    if(!self.expressBlockStatsInFlight) {
+        self.expressBlockStatsInFlight=YES;
+        __weak VIMSession *weakSelf=self;
+        [self.control execute:@"query-blockstats" arguments:@{} completion:^(id result,NSError *error){
+            VIMSession *s=weakSelf;
+            if(!s)return;
+            s.expressBlockStatsInFlight=NO;
+            if(error||![result isKindOfClass:NSArray.class]||!s.expressState.isActive)return;
+            uint64_t systemWr=0,systemRd=0,fallbackWr=0,fallbackRd=0,cdRd=0;
+            BOOL foundSystem=NO;
+            for(id entryObj in (NSArray *)result) {
+                if(![entryObj isKindOfClass:NSDictionary.class])continue;
+                NSDictionary *entry=entryObj;
+                NSString *dev=[entry[@"device"] isKindOfClass:NSString.class]?entry[@"device"]:@"";
+                NSString *qdev=[entry[@"qdev"] isKindOfClass:NSString.class]?entry[@"qdev"]:@"";
+                NSDictionary *stats=[entry[@"stats"] isKindOfClass:NSDictionary.class]?entry[@"stats"]:nil;
+                if(!stats)continue;
+                uint64_t wr=[stats[@"wr_bytes"] unsignedLongLongValue];
+                uint64_t rd=[stats[@"rd_bytes"] unsignedLongLongValue];
+                if([dev isEqualToString:@"system"]||
+                   [qdev rangeOfString:@"system" options:NSCaseInsensitiveSearch].location!=NSNotFound) {
+                    foundSystem=YES;
+                    systemWr=wr;
+                    systemRd=rd;
+                } else if([dev rangeOfString:@"cdrom" options:NSCaseInsensitiveSearch].location!=NSNotFound||
+                          [qdev rangeOfString:@"cdrom" options:NSCaseInsensitiveSearch].location!=NSNotFound) {
+                    cdRd+=rd;
+                } else if([dev rangeOfString:@"express" options:NSCaseInsensitiveSearch].location==NSNotFound&&
+                          [dev rangeOfString:@"floppy" options:NSCaseInsensitiveSearch].location==NSNotFound&&
+                          [qdev rangeOfString:@"express" options:NSCaseInsensitiveSearch].location==NSNotFound&&
+                          [qdev rangeOfString:@"floppy" options:NSCaseInsensitiveSearch].location==NSNotFound) {
+                    fallbackWr+=wr;
+                    fallbackRd+=rd;
+                }
+            }
+            uint64_t effectiveWr=foundSystem?systemWr:fallbackWr;
+            uint64_t effectiveRd=foundSystem?systemRd:fallbackRd;
+            uint64_t totalIO=effectiveWr+effectiveRd+cdRd;
+            NSTimeInterval t=NSProcessInfo.processInfo.systemUptime;
+
+            if(cdRd>=(16ULL*1024ULL*1024ULL)) {
+                [s stopExpressOVMFCDKeyInjection];
+            }
+            if([s.expressState noteInstallerIOActivitySystemWriteBytes:effectiveWr cdromReadBytes:cdRd]) {
+                [s stopExpressOVMFCDKeyInjection];
+                [s.expressState saveWithError:nil];
+                [s refreshExpressOverlayUI];
+            }
+
+            if(!s.expressHasBlockBaseline) {
+                s.expressHasBlockBaseline=YES;
+                s.expressLastSystemWriteBytes=effectiveWr;
+                s.expressLastSystemReadBytes=effectiveRd;
+                s.expressLastCDReadBytes=cdRd;
+                s.expressLastTotalIOBytes=totalIO;
+                s.expressLastDiskActivityUptime=t;
+                s.expressLastCDActivityUptime=t;
+                s.expressLastCDOrDiskActivityUptime=t;
+            } else {
+                uint64_t wrDelta=(effectiveWr>=s.expressLastSystemWriteBytes)?(effectiveWr-s.expressLastSystemWriteBytes):effectiveWr;
+                uint64_t rdDelta=(effectiveRd>=s.expressLastSystemReadBytes)?(effectiveRd-s.expressLastSystemReadBytes):effectiveRd;
+                uint64_t cdDelta=(cdRd>=s.expressLastCDReadBytes)?(cdRd-s.expressLastCDReadBytes):cdRd;
+                BOOL ioActive=NO;
+                if(wrDelta>=(256ULL*1024ULL)||rdDelta>=(1024ULL*1024ULL)) {
+                    s.expressLastSystemWriteBytes=effectiveWr;
+                    s.expressLastSystemReadBytes=effectiveRd;
+                    s.expressLastDiskActivityUptime=t;
+                    ioActive=YES;
+                }
+                if(cdDelta>=(256ULL*1024ULL)) {
+                    s.expressLastCDReadBytes=cdRd;
+                    s.expressLastCDActivityUptime=t;
+                    ioActive=YES;
+                }
+                if(totalIO!=s.expressLastTotalIOBytes) {
+                    s.expressLastTotalIOBytes=totalIO;
+                    s.expressLastCDOrDiskActivityUptime=t;
+                }
+                if(ioActive&&[s.expressState clearStallReasonIfActive]) {
+                    [s refreshExpressOverlayUI];
+                }
+            }
+            [s evaluateExpressStallConditionsAtUptime:t];
+        }];
+    }
+
+    if(!st.shouldShowOverlay)return;
+
+    // 5. Signal D: 64x36 framebuffer luma hash (strictly paused while occluded/minimized, P1-3)
+    if(self.displayView.windowVisiblyPresented&&!self.expressVisualFreezePaused&&!self.displayView.displaySleeping) {
+        __weak VIMSession *weakSelf=self;
+        [self.displayView sampleVisualHashWithCompletion:^(uint64_t hash,BOOL valid){
+            VIMSession *s=weakSelf;
+            if(!s||!valid||!s.expressState.isActive)return;
+            NSTimeInterval t=NSProcessInfo.processInfo.systemUptime;
+            if(!s.expressVisualHashValid||s.expressLastVisualHash!=hash) {
+                s.expressVisualHashValid=YES;
+                s.expressLastVisualHash=hash;
+                s.expressLastVisualChangeUptime=t;
+                if([s.expressState clearStallReasonIfActive]) {
+                    [s refreshExpressOverlayUI];
+                }
+            }
+            [s evaluateExpressStallConditionsAtUptime:t];
+        }];
+    }
+}
+
+- (void)evaluateExpressStallConditionsAtUptime:(NSTimeInterval)now {
+    VIMExpressInstallState *st=self.expressState;
+    if(!st||!st.isActive||!st.shouldShowOverlay||!st.allowsWinPEStallDetection||
+       st.hasError||st.inRebootTransition||self.expressPendingRebootScrim)return;
+    // Wait until both blockstats and CPU baselines exist before ever surfacing a stall.
+    if(!self.expressHasBlockBaseline||self.expressLastCPUCoreFrac<0.0)return;
+
+    if([st.phase isEqualToString:VIMExpressPhaseBootingInstaller]) {
+        // Strict no-false-positive rule: only fire BootTimeout after >= 90s when
+        // disk I/O == 0, CD-ROM I/O == 0, guest CPU < 10%, AND screen is static (or black).
+        NSTimeInterval bootAge=now-self.expressBootStartedUptime;
+        BOOL ioSilent=(now-self.expressLastCDOrDiskActivityUptime)>=90.0;
+        BOOL cpuSilent=(now-self.expressLastCPULowActiveUptime)>=90.0;
+        BOOL screenStatic=(self.displayView.completedFrames==0)||
+            (self.displayView.windowVisiblyPresented&&!self.expressVisualFreezePaused&&
+             self.expressVisualHashValid&&(now-self.expressLastVisualChangeUptime)>=90.0);
+        if(bootAge>=90.0&&ioSilent&&cpuSilent&&screenStatic&&!st.isStalled) {
+            st.stallReason=VIMExpressStallReasonBootTimeout;
+            [self refreshExpressOverlayUI];
+        }
+        return;
+    }
+
+    // WinPE / OOBE freeze: strict ALL-4-signals-simultaneously-idle >= 150s rule:
+    //   1. Visible screen pixels unchanged >= 150s (never fires when occluded/minimized)
+    //   2. System disk I/O (< 256 KiB write & < 1 MiB read) idle >= 150s
+    //   3. CD-ROM reads (< 256 KiB) idle >= 150s
+    //   4. Guest CPU < 15% of 1 core continuously >= 150s
+    if(self.displayView.windowVisiblyPresented&&!self.expressVisualFreezePaused&&
+       self.expressVisualHashValid) {
+        BOOL visuallyFrozen=(now-self.expressLastVisualChangeUptime)>=150.0;
+        BOOL diskIdle=(now-self.expressLastDiskActivityUptime)>=150.0;
+        BOOL cdIdle=(now-self.expressLastCDActivityUptime)>=150.0;
+        BOOL cpuIdle=(now-self.expressLastCPUActiveUptime)>=150.0;
+        if(visuallyFrozen&&diskIdle&&cdIdle&&cpuIdle&&!st.isStalled) {
+            st.stallReason=VIMExpressStallReasonWinPEFreeze;
+            [self refreshExpressOverlayUI];
+        }
+    }
+}
+
+- (void)handleIncomingExpressEvent:(NSDictionary<NSString *, id> *)event {
+    if(!self.expressState||!self.expressState.isActive)return;
+    [self stopExpressOVMFCDKeyInjection];
+    NSString *rawPhase=[event[@"phase"] isKindOfClass:NSString.class]?event[@"phase"]:@"";
+    [self.expressState applyGuestExpressEvent:event];
+    if([rawPhase isEqualToString:VIMExpressPhaseRebooting]) {
+        self.expressPendingRebootScrim=YES;
+        if(self.expressOverlayView) {
+            self.expressOverlayView.scrimText=[self expressLocalizedRestartSummaryForSubstatus:self.expressState.substatus];
+            self.expressOverlayView.scrimVisible=YES;
+        }
+    } else if(rawPhase.length>0) {
+        self.expressPendingRebootScrim=NO;
+        if(self.expressState.inRebootTransition)[self.expressState noteFirstPostRebootFrameDisplayed];
+        if(!self.displayView.displaySleeping&&self.displayView.completedFrames>0&&self.expressOverlayView.scrimVisible) {
+            self.expressOverlayView.scrimVisible=NO;
+        }
+    }
+    [self.expressState saveWithError:nil];
+    if([self.expressState.phase isEqualToString:VIMExpressPhaseEnablingAero]&&self.expressAeroPhaseStartedUptime<=0) {
+        self.expressAeroPhaseStartedUptime=NSProcessInfo.processInfo.systemUptime;
+    }
+    [self refreshExpressOverlayUI];
+    // P0-1: Purge State/express-setup.iso strictly after local post-install.cmd confirms staged=true
+    if(self.expressState.isoStagedOnGuest&&!self.expressEarlyMediaPurgeInFlight&&
+       (self.expressSetupISOAttached||self.machine.configuration[@"ExpressSetupISO"]!=nil)) {
+        [self purgeStagedExpressSetupISOEarly];
+    }
+    if([rawPhase isEqualToString:VIMExpressPhaseReady]&&self.windowsAgent.isConnected) {
+        [self handleExpressAgentStatusUpdate];
+    }
+}
+
+- (void)purgeStagedExpressSetupISOEarly {
+    if(self.expressEarlyMediaPurgeInFlight)return;
+    self.expressEarlyMediaPurgeInFlight=YES;
+    __weak VIMSession *weakSelf=self;
+    void (^retireOnHost)(void)=^{
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        s.expressEarlyMediaPurgeInFlight=NO;
+        NSError *retireErr=nil;
+        if([s.machine retireWindowsExpressMedia:&retireErr]) {
+            if(s.log)[s.log writeData:[@"\n[ChimeraVM] Guest staged Express files locally; purged State/express-setup.iso.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+        } else if(retireErr&&s.log) {
+            [s.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Express media early purge deferred: %@\n",retireErr.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+        }
+    };
+    if(self.expressSetupISOAttached&&self.control) {
+        self.expressSetupISOAttached=NO;
+        [self.control execute:@"eject" arguments:@{@"id":@"express-setup-device",@"force":@YES} completion:^(id ignored,NSError *ejectErr){
+            (void)ignored;(void)ejectErr;
+            retireOnHost();
+        }];
+    } else {
+        retireOnHost();
+    }
+}
+
+- (void)handleExpressAgentStatusUpdate {
+    VIMExpressInstallState *st=self.expressState;
+    if(!st||!st.isActive||self.expressReadyTransitionStarted||!self.task.running||!self.windowsAgent.isConnected)return;
+
+    if(self.windowsAgent.guestExpressTelemetry) {
+        [self.expressInstallCleanupTimer invalidate];
+        self.expressInstallCleanupTimer=nil;
+        // Ignore stale persisted "rebooting" in polled status after guest reboot; live reboots
+        // are caught by handleIncomingExpressEvent: and QMP SHUTDOWN guest-reset.
+        NSString *statusPhase=[self.windowsAgent.guestExpressPhase isEqualToString:VIMExpressPhaseRebooting]
+            ?nil:self.windowsAgent.guestExpressPhase;
+        [st applyGuestAgentStatusPhase:statusPhase
+                                detail:self.windowsAgent.guestExpressDetail
+                                  step:self.windowsAgent.guestExpressStep
+                            totalSteps:self.windowsAgent.guestExpressTotalSteps
+                              complete:self.windowsAgent.guestExpressComplete
+                                 error:self.windowsAgent.guestExpressError];
+        if(statusPhase.length>0||self.windowsAgent.guestExpressComplete) {
+            self.expressPendingRebootScrim=NO;
+            if(st.inRebootTransition)[st noteFirstPostRebootFrameDisplayed];
+            if(!self.displayView.displaySleeping&&self.displayView.completedFrames>0&&self.expressOverlayView.scrimVisible) {
+                self.expressOverlayView.scrimVisible=NO;
+            }
+        }
+        [st saveWithError:nil];
+        if([st.phase isEqualToString:VIMExpressPhaseEnablingAero]&&self.expressAeroPhaseStartedUptime<=0) {
+            self.expressAeroPhaseStartedUptime=NSProcessInfo.processInfo.systemUptime;
+        }
+        [self refreshExpressOverlayUI];
+
+        NSString *aeroStatus=self.windowsAgent.guestAeroStatus?:@"";
+        BOOL aeroDone=!st.expectsAero||
+            self.windowsAgent.guestAeroEnabled||
+            [aeroStatus isEqualToString:@"unavailable"]||
+            [aeroStatus isEqualToString:@"skipped"]||
+            st.aeroFallback;
+        if(self.windowsAgent.guestExpressComplete&&aeroDone) {
+            BOOL aeroFallback=st.expectsAero&&!self.windowsAgent.guestAeroEnabled&&![aeroStatus isEqualToString:@"skipped"];
+            if(self.windowsAgent.guestDesktopReady) {
+                [self.expressLogonCompleteGraceTimer invalidate];
+                self.expressLogonCompleteGraceTimer=nil;
+                [self beginExpressReadyTransitionWithAeroFallback:aeroFallback aeroEnabled:self.windowsAgent.guestAeroEnabled];
+            } else if(!self.expressLogonCompleteGraceTimer) {
+                // Prevent permanent Express Overlay lockout when setup finalized before a reboot/shutdown
+                // and Windows is now waiting at the password logon screen (e.g. --no-auto-logon / locked desktop).
+                NSTimeInterval grace=(!st.keepAutoLogon)?5.0:15.0;
+                __weak VIMSession *weakSelf=self;
+                self.expressLogonCompleteGraceTimer=[NSTimer scheduledTimerWithTimeInterval:grace repeats:NO block:^(NSTimer *timer){
+                    (void)timer;
+                    VIMSession *live=weakSelf;
+                    if(!live)return;
+                    live.expressLogonCompleteGraceTimer=nil;
+                    if(!live.task.running||!live.windowsAgent.isConnected||!live.expressState.isActive||live.expressReadyTransitionStarted)return;
+                    if(!live.windowsAgent.guestExpressComplete)return;
+                    NSString *curAero=live.windowsAgent.guestAeroStatus?:@"";
+                    BOOL curFallback=live.expressState.expectsAero&&!live.windowsAgent.guestAeroEnabled&&![curAero isEqualToString:@"skipped"];
+                    [live beginExpressReadyTransitionWithAeroFallback:curFallback aeroEnabled:live.windowsAgent.guestAeroEnabled];
+                }];
+            }
+        } else if(self.expressLogonCompleteGraceTimer) {
+            [self.expressLogonCompleteGraceTimer invalidate];
+            self.expressLogonCompleteGraceTimer=nil;
+        }
+        return;
+    }
+
+    // Legacy tools ISO fallback (agent lacks expressTelemetry): 15s idle timer
+    BOOL installerRunning=self.windowsAgent.guestInstallerRunning;
+    if(installerRunning||self.windowsAgent.guestUpdatesPending) {
+        [self.expressInstallCleanupTimer invalidate];
+        self.expressInstallCleanupTimer=nil;
+    } else if(!self.expressInstallCleanupTimer&&!self.expressReadyTransitionStarted) {
+        __weak VIMSession *weakSelf=self;
+        self.expressInstallCleanupTimer=[NSTimer scheduledTimerWithTimeInterval:15.0 repeats:NO block:^(NSTimer *timer){
+            (void)timer;
+            VIMSession *live=weakSelf;
+            if(!live||!live.task.running||!live.windowsAgent.isConnected||!live.expressState.isActive||live.expressReadyTransitionStarted)return;
+            if(live.windowsAgent.guestInstallerRunning||live.windowsAgent.guestUpdatesPending)return;
+            [live beginExpressReadyTransitionWithAeroFallback:NO aeroEnabled:NO];
+        }];
+    }
+}
+
+- (void)beginExpressReadyTransitionWithAeroFallback:(BOOL)aeroFallback aeroEnabled:(BOOL)aeroEnabled {
+    (void)aeroEnabled;
+    if(self.expressReadyTransitionStarted||!self.expressState)return;
+    self.expressReadyTransitionStarted=YES;
+    [self.expressTickTimer invalidate];self.expressTickTimer=nil;
+    [self stopExpressOVMFCDKeyInjection];
+    [self.expressInstallCleanupTimer invalidate];self.expressInstallCleanupTimer=nil;
+    [self.expressLogonCompleteGraceTimer invalidate];self.expressLogonCompleteGraceTimer=nil;
+
+    BOOL wasManual=self.expressState.manualTakeover;
+    NSString *originalISO=self.expressState.originalInstallerISO;
+
+    [self.expressState markReadyWithAeroFallback:aeroFallback];
+    [self.expressState saveWithError:nil];
+    [self refreshExpressOverlayUI];
+
+    if([self.launchedWindowsGPU isEqual:@"virtio-gpu"]&&self.dynamicResolutionEnabled) {
+        self.lastRequestedSize=NSZeroSize;
+        [self scheduleResize];
+    }
+
+    __weak VIMSession *weakSelf=self;
+    void (^finishHostRetirement)(void)=^{
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        BOOL didEjectInstallerISO=NO;
+        NSError *cleanupErr=nil;
+        // P1-6: Guarded Slot 0 OS ISO auto-eject only on clean ready + canonical path match
+        [s.machine completeWindowsExpressInstallAndEjectInstallerISOMatchingPath:originalISO
+                                                            didEjectInstallerISO:&didEjectInstallerISO
+                                                                           error:&cleanupErr];
+        if(cleanupErr&&s.log) {
+            [s.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Express completion note: %@\n",cleanupErr.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+        } else if(s.log) {
+            [s.log writeData:[@"\n[ChimeraVM] Express setup completed cleanly.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+        }
+        if(didEjectInstallerISO&&s.control) {
+            NSString *slot0Device=VIMImageSlotDevice(0,s.insertedMediaFormat);
+            s.mediaChangePending=YES;
+            s.insertedMediaPath=@"";
+            s.insertedMediaFormat=nil;
+            [s.control execute:@"eject" arguments:@{@"id":slot0Device,@"force":@YES} completion:^(id ignored,NSError *ejectErr){
+                (void)ignored;(void)ejectErr;
+                VIMSession *live=weakSelf;
+                if(live)live.mediaChangePending=NO;
+            }];
+        }
+
+        // Brief settle wait so scheduleResize lands cleanly before reveal
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.6*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+            VIMSession *live=weakSelf;
+            if(!live)return;
+            live.expressState=nil;
+            [live updateInstallationActivity];
+            [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+
+            void (^postReveal)(void)=^{
+                VIMSession *post=weakSelf;
+                if(!post||!post.task.running)return;
+                [post runDeferredPostReadyHostMaintenanceDidEjectInstallerISO:didEjectInstallerISO];
+            };
+
+            if(!wasManual&&live.expressOverlayView) {
+                [live detachExpressOverlayAnimated:YES duration:0.35 completion:postReveal];
+            } else {
+                [live dismissWindowsBannerWithID:@"express-manual" invokeDismissBlock:NO];
+                live.displayView.inputLocked=NO;
+                postReveal();
+            }
+        });
+    };
+
+    if(self.expressSetupISOAttached&&self.control) {
+        self.expressSetupISOAttached=NO;
+        [self.control execute:@"eject" arguments:@{@"id":@"express-setup-device",@"force":@YES} completion:^(id ignored,NSError *err){
+            (void)ignored;(void)err;
+            finishHostRetirement();
+        }];
+    } else {
+        finishHostRetirement();
+    }
+}
+
+- (void)applyDeferredWindowsModernHTTPSCheck {
+    if(!self.task.running||!self.windowsAgent.isConnected)return;
+    if(!self.windowsAgent.guestInstallerRunning&&!self.windowsTLSFixAttempted&&!self.windowsTLSFixInFlight&&
+       VIMGuestOSRequiresLegacyModernHTTPS(self.windowsAgent.guestOSVersion,self.windowsAgent.guestOS,self.machine.guest,self.machine.configuration)) {
+        NSDictionary *editable=self.machine.editableConfiguration;
+        id modernPref=editable[@"ModernHTTPSEnabled"];
+        BOOL modernEnabled=modernPref?[modernPref boolValue]:YES;
+        BOOL tlsEnabled=self.windowsAgent.guestTLS12RegistryEnabled||self.windowsAgent.guestTLS12Enabled;
+        NSDictionary *bundled=[VIMSession bundledGuestToolsVersionInfo];
+        NSString *bundledCertVer=[bundled[@"root_cert_bundle_version"] isKindOfClass:NSString.class]?bundled[@"root_cert_bundle_version"]:@"";
+        NSString *guestCertVer=self.windowsAgent.guestRootCertBundleVersion?:@"";
+        BOOL certsOutdated=(bundledCertVer.length>0&&![bundledCertVer isEqualToString:guestCertVer]);
+        if(modernEnabled&&(!tlsEnabled||certsOutdated)) {
+            [self applyWindowsModernHTTPSInteractive:NO window:self.window completion:nil];
+        }
+    }
+}
+
+- (void)runDeferredPostReadyHostMaintenanceDidEjectInstallerISO:(BOOL)didEject {
+    if(!self.task.running||!self.windowsAgent.isConnected)return;
+    if(!didEject)[self promptToEjectWindowsInstallerISOIfNeeded];
+    [self syncWindowsGuestDPIIfNeeded];
+    [self applyDeferredWindowsModernHTTPSCheck];
+    [self evaluateVirtioFSStateAndBanners];
+    if(!self.windowsToolsUpdateChecked&&!self.windowsAgent.guestInstallerRunning) {
+        [self checkWindowsGuestToolsVersion];
+    }
+}
+
+- (void)takeOverExpressInstallManually {
+    if(!self.expressState||!self.expressState.isActive)return;
+    [self stopExpressOVMFCDKeyInjection];
+    self.expressState.manualTakeover=YES;
+    self.expressState.stallReason=@"";
+    [self.expressState saveWithError:nil];
+    __weak VIMSession *weakSelf=self;
+    [self detachExpressOverlayAnimated:YES duration:0.25 completion:^{
+        VIMSession *s=weakSelf;
+        if(!s||!s.expressState.isActive)return;
+        [s showExpressManualControlBanner];
+    }];
+}
+
+- (void)finishFloppyExpressInstall {
+    if(!self.expressFloppyAttached||!self.task.running||self.expressInstallCleanupInFlight)return;
+    self.expressInstallCleanupInFlight=YES;
+    VIMQMPConnection *control=self.control;
+    [control execute:@"eject" arguments:@{@"id":@"express-floppy-device",@"force":@YES} completion:^(id ignored,NSError *error){
+        if(self.control!=control)return;
+        self.expressInstallCleanupInFlight=NO;
+        NSError *failure=error;
+        if(!failure&&[self.machine completeWindowsExpressInstall:&failure]) {
+            self.expressFloppyAttached=NO;
+            self.expressInstallCleanupDone=YES;
+            [self dismissWindowsBannerWithID:@"express-manual" invokeDismissBlock:NO];
+            [self updateInstallationActivity];
+            [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+        } else {
+            if(failure)VIMPresentError(failure,self.window);
+            [self showExpressManualControlBanner];
+        }
+    }];
+}
+- (void)showExpressManualControlBanner {
+    if(!self.task.running||!self.window)return;
+    __weak VIMSession *weakSelf=self;
+    // NT 5.x uses a WINNT.SIF floppy and has no overlay or guaranteed resident agent.
+    if(!self.expressState&&self.expressFloppyAttached&&self.machine.isWindowsExpressInstalling) {
+        [self showWindowsBannerWithID:@"express-manual" priority:95 icon:@"opticaldisc"
+                               title:VIMLocalized(@"express.floppy.title", @"Express Install")
+                              detail:VIMLocalized(@"express.floppy.detail", @"After Windows setup finishes, eject the temporary answer disk.")
+                        primaryTitle:VIMLocalized(@"express.floppy.eject", @"Eject Answer Disk")
+                       primaryAction:^{[weakSelf finishFloppyExpressInstall];}
+                      secondaryTitle:nil secondaryAction:nil dismissAction:nil];
+        return;
+    }
+    if(!self.expressState.isActive||!self.expressState.manualTakeover)return;
+    [self showWindowsBannerWithID:@"express-manual"
+                         priority:95
+                             icon:@"hand.raised.fill"
+                            title:VIMLocalized(@"express.banner.manual.title", @"Manual Control")
+                           detail:VIMLocalized(@"express.banner.manual.detail", @"Express Install continues in the background.")
+                     primaryTitle:VIMLocalized(@"express.banner.manual.return", @"Return to Setup")
+                    primaryAction:^{
+                        [weakSelf returnToExpressOverlay];
+                    }
+                   secondaryTitle:VIMLocalized(@"express.banner.manual.end", @"End Express Mode")
+                  secondaryAction:^{
+                        [weakSelf endExpressModePermanently];
+                    }
+                    dismissAction:^{
+                        [weakSelf endExpressModePermanently];
+                    }];
+}
+
+- (void)returnToExpressOverlay {
+    if(!self.expressState||!self.expressState.isActive)return;
+    [self dismissWindowsBannerWithID:@"express-manual" invokeDismissBlock:NO];
+    self.expressState.manualTakeover=NO;
+    [self.expressState saveWithError:nil];
+    [self attachExpressOverlayWithInitialScrim:NO];
+}
+
+- (void)endExpressModePermanently {
+    if(!self.expressState||!self.expressState.isActive)return;
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=VIMLocalized(@"express.end-confirm.title", @"End Express Mode?");
+    alert.informativeText=VIMLocalized(@"express.end-confirm.detail", @"You will continue setting up Windows manually in this window.");
+    [alert addButtonWithTitle:VIMLocalized(@"express.banner.manual.end", @"End Express Mode")];
+    [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+    __weak VIMSession *weakSelf=self;
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        if(response!=NSAlertFirstButtonReturn) {
+            if(s.expressState.isActive&&s.expressState.manualTakeover)[s showExpressManualControlBanner];
+            return;
+        }
+        [s.expressTickTimer invalidate];s.expressTickTimer=nil;
+        [s.expressInstallCleanupTimer invalidate];s.expressInstallCleanupTimer=nil;
+        [s.expressLogonCompleteGraceTimer invalidate];s.expressLogonCompleteGraceTimer=nil;
+        void (^finalizeAbandon)(void)=^{
+            VIMSession *live=weakSelf;
+            if(!live)return;
+            [live.machine abandonWindowsExpressInstallPurgeMedia:YES error:nil];
+            live.expressState=nil;
+            [live dismissWindowsBannerWithID:@"express-manual" invokeDismissBlock:NO];
+            [live detachExpressOverlayAnimated:NO duration:0.0 completion:nil];
+            live.displayView.inputLocked=NO;
+            [live updateInstallationActivity];
+            [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+            if(live.windowsAgent.isConnected)[live runDeferredPostReadyHostMaintenanceDidEjectInstallerISO:NO];
+        };
+        if(s.expressSetupISOAttached&&s.control) {
+            s.expressSetupISOAttached=NO;
+            [s.control execute:@"eject" arguments:@{@"id":@"express-setup-device",@"force":@YES} completion:^(id ignored,NSError *err){
+                (void)ignored;(void)err;
+                finalizeAbandon();
+            }];
+        } else {
+            finalizeAbandon();
+        }
     }];
 }
 @end

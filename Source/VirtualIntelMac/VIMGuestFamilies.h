@@ -1,9 +1,10 @@
 #pragma once
 #import <Foundation/Foundation.h>
+#import "VIMWindowsProfiles.h"
 
-/// Windows XP/Vista/7 (SeaBIOS) and Windows 8/10/11/Server 2022 (UEFI) guests.
+/// Windows guests (Win2k through Win11+ & generic fallback, SeaBIOS/OVMF + Hybrid Hypervisor).
 NS_INLINE BOOL VIMIsWindowsGuest(NSString *guest) {
-    return [@[@"winxp",@"vista",@"win7",@"win8",@"win10",@"win11",@"win2022"] containsObject:guest?:@""];
+    return [VIMWindowsGuestIdentifiers() containsObject:guest?:@""];
 }
 
 /// Legacy 32-bit Windows XP guest (SeaBIOS + PIIX3 IDE + UHCI + RTL8139 + AC97).
@@ -13,7 +14,7 @@ NS_INLINE BOOL VIMIsXPWindowsGuest(NSString *guest) {
 
 /// Modern Windows guests booted with OVMF UEFI + Q35 by default.
 NS_INLINE BOOL VIMIsUEFIWindowsGuest(NSString *guest) {
-    return [@[@"win8",@"win10",@"win11",@"win2022"] containsObject:guest?:@""];
+    return [@[@"win8",@"win81",@"win10",@"win11",@"win2022"] containsObject:guest?:@""];
 }
 
 /// A saved firmware choice overrides the guest-family default, even for Win10 BIOS.
@@ -21,12 +22,9 @@ NS_INLINE NSArray<NSString *> *VIMWindowsFirmwareModes(void) {
     return @[@"bios", @"uefi32", @"uefi64"];
 }
 NS_INLINE NSString *VIMWindowsFirmwareMode(NSDictionary *settings, NSString *guest) {
-    NSString *mode=settings[@"WindowsFirmware"];
-    if([VIMWindowsFirmwareModes() containsObject:mode])return mode;
-    NSString *source=settings[@"FirmwareSource"];
-    if([source isEqual:@"seabios"])return @"bios";
-    if([source isEqual:@"ovmf"]||[source isEqual:@"uefi"])return @"uefi64";
-    return VIMIsUEFIWindowsGuest(guest)?@"uefi64":@"bios";
+    NSString *source=VIMWindowsFirmwareSource(guest,settings);
+    if([source isEqual:@"ovmf-ia32"])return @"uefi32";
+    return [source isEqual:@"ovmf-x64"]?@"uefi64":@"bios";
 }
 NS_INLINE NSArray<NSString *> *VIMWindowsFirmwareLabels(void) {
     return @[@"BIOS",NSLocalizedStringWithDefaultValue(@"windows.firmware.ia32",nil,NSBundle.mainBundle,@"32-bit UEFI",nil),
@@ -34,8 +32,8 @@ NS_INLINE NSArray<NSString *> *VIMWindowsFirmwareLabels(void) {
 }
 
 /// Whether the guest family supports ACPI host battery & AC adapter passthrough
-/// (PNP0C0A + ACPI0003). Windows XP through Windows 11 ship inbox CmBatt.sys /
-/// Acpi.sys drivers that natively mirror host MacBook power telemetry.
+/// (PNP0C0A + ACPI0003). Windows guests ship inbox CmBatt.sys / Acpi.sys drivers
+/// that natively mirror host MacBook power telemetry.
 NS_INLINE BOOL VIMGuestSupportsBatteryPassthrough(NSString *guest) {
     return VIMIsWindowsGuest(guest);
 }
@@ -50,16 +48,16 @@ NS_INLINE BOOL VIMWindowsGuestSupportsLiveHiDPI(NSString *guest) {
 /// Windows 7+ registers ghi.guest.setDisplayScaling in desktopEvents.dll
 /// (Win7/8 cap at 150% and require sign-out; Win10 1607+/11/Server are live).
 NS_INLINE BOOL VIMWindowsGuestSupportsDisplayScaling(NSString *guest) {
-    return [@[@"win7",@"win8",@"win10",@"win11",@"win2022"] containsObject:guest?:@""];
+    return [@[@"win7",@"win8",@"win81",@"win10",@"win11",@"win2022"] containsObject:guest?:@""];
 }
 
-/// Every guest the app can create, oldest first. One source of truth for the
-/// creation grid, the installer catalog and per-family policy below.
+/// Every guest the app can create or open, oldest first. One source of truth for
+/// the installer catalog, package validation, and per-family policy below.
 NS_INLINE NSArray<NSString *> *VIMSupportedGuests(void) {
-    return @[@"winxp",@"win7",@"win8",@"win10",@"win11",@"win2022",@"vista",
-             @"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",@"yosemite",
-             @"elcapitan",@"sierra",@"highsierra",@"mojave",@"catalina",@"bigsur",
-             @"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"];
+    return [VIMWindowsGuestIdentifiers() arrayByAddingObjectsFromArray:@[
+        @"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",@"yosemite",
+        @"elcapitan",@"sierra",@"highsierra",@"mojave",@"catalina",@"bigsur",
+        @"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"]];
 }
 
 /// Mojave and later: Recovery/startosinstall installation, native account
@@ -79,8 +77,7 @@ NS_INLINE BOOL VIMIsPostBigSurGuest(NSString *guest) {
     return [@[@"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"] containsObject:guest?:@""];
 }
 
-// Creation wizard defaults to Windows Mode (local ISO setup).
-// Set VIMEnableMacOSCreationMode=YES in defaults to expose macOS creation choices.
+// Creation wizard targets all primary Windows eras (oldest first).
 NS_INLINE NSArray<NSString *> *VIMCreationGuestChoices(BOOL experimental) {
     if([NSUserDefaults.standardUserDefaults boolForKey:@"VIMEnableMacOSCreationMode"]) {
         NSMutableArray<NSString *> *guests=[NSMutableArray array];
@@ -90,7 +87,14 @@ NS_INLINE NSArray<NSString *> *VIMCreationGuestChoices(BOOL experimental) {
         }
         return guests;
     }
-    return @[@"winxp",@"vista",@"win7",@"win8",@"win10",@"win11",@"win2022"];
+
+    return @[@"winxp",@"vista",@"win7",@"win8",@"win81",@"win10",@"win11",@"win2022"];
+}
+
+/// Whether a guest shown in the New Machine wizard is currently enabled for VM creation.
+/// All Windows creation eras (including Windows 11 with virtual TPM 2.0 + UEFI) are enabled.
+NS_INLINE BOOL VIMCreationGuestIsEnabled(NSString *guest) {
+    return [VIMCreationGuestChoices(YES) containsObject:guest ?: @""];
 }
 
 // Budget populated System/Data bytes, their sparse QCOW2 export and working
@@ -113,11 +117,7 @@ NS_INLINE BOOL VIMUsesVirtIONetwork(NSString *guest) {
 /// their current adapter unless the profile explicitly selects this device.
 NS_INLINE NSString *VIMNetworkDeviceModel(NSString *guest,NSDictionary *configuration) {
     if(VIMIsWindowsGuest(guest)) {
-        NSString *adapter=configuration[@"NetworkAdapter"];
-        if([@[@"e1000",@"e1000e",@"virtio-net-pci",@"rtl8139"] containsObject:adapter])return adapter;
-        if([guest isEqual:@"winxp"])return @"rtl8139";
-        if(VIMIsUEFIWindowsGuest(guest))return @"e1000e";
-        return @"e1000";
+        return VIMWindowsNetworkAdapter(guest,configuration);
     }
     if([guest isEqual:@"leopard"]&&[configuration[@"NetworkAdapter"] isEqual:@"rtl8139"])return @"rtl8139";
     return VIMUsesVirtIONetwork(guest)?@"virtio-net-pci":@"e1000-82545em";
@@ -143,7 +143,7 @@ NS_INLINE NSString *VIMEmulatedCPUModel(NSString *guest,BOOL appleSilicon) {
         if(!appleSilicon)return @"host";
         return @"Westmere,level=0xd,+sse4.2,+popcnt,+aes,+pclmulqdq,+vaes,+vpclmulqdq,+movbe,+xsave,+avx,+avx2,+f16c,+fma,+bmi1,+bmi2,+abm,+adx,+sha-ni,+avx-vnni,-x2apic,-pcid,-tsc-deadline,+invtsc,model=151,stepping=2,model-id=12th Gen Intel(R) Core(TM) i9-12900K,hv_relaxed,hv_runtime,hv_time,hv_frequencies,hv_vapic,hv_spinlocks=0x7f,hv_tlbflush";
     }
-    if(VIMIsWindowsGuest(guest))return appleSilicon?@"max,-avx,-xsave":@"host";
+    if(VIMIsWindowsGuest(guest))return VIMWindowsCPUModel(guest,nil,appleSilicon);
     BOOL cryptex=[@[@"ventura",@"sonoma",@"sequoia",@"tahoe"] containsObject:guest?:@""];
     NSString *model=cryptex?
         @"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+pcid,-tsc-deadline,-invpcid":
@@ -181,7 +181,8 @@ NS_INLINE BOOL VIMRequiresAPFSTarget(NSString *guest) {
 
 /// Release name without the "macOS" prefix, e.g. "Monterey".
 NS_INLINE NSString *VIMReleaseNameForGuest(NSString *guest) {
-    return @{@"win2022":@"Server 2022",@"win11":@"11",@"win10":@"10",@"win8":@"8",@"win7":@"7",@"vista":@"Vista",@"winxp":@"XP",
+    return @{@"win2k":@"2000",@"winxp":@"XP",@"longhorn":@"Longhorn",@"vista":@"Vista",
+             @"win7":@"7",@"win8":@"8",@"win81":@"8.1",@"win10":@"10",@"win11":@"11",@"windows":@"Windows",@"win2022":@"Server 2022",
              @"tiger":@"Tiger",@"leopard":@"Leopard",@"snowleopard":@"Snow Leopard",@"lion":@"Lion",
              @"mountainlion":@"Mountain Lion",@"mavericks":@"Mavericks",@"yosemite":@"Yosemite",
              @"elcapitan":@"El Capitan",@"sierra":@"Sierra",@"highsierra":@"High Sierra",@"mojave":@"Mojave",
@@ -191,7 +192,9 @@ NS_INLINE NSString *VIMReleaseNameForGuest(NSString *guest) {
 
 /// Full marketing title, e.g. "macOS Monterey 12".
 NS_INLINE NSString *VIMSystemTitleForGuest(NSString *guest) {
-    return @{@"win2022":@"Windows Server 2022",@"win11":@"Windows 11",@"win10":@"Windows 10",@"win8":@"Windows 8",@"win7":@"Windows 7",@"vista":@"Windows Vista",@"winxp":@"Windows XP",
+    return @{@"win2k":@"Windows 2000",@"winxp":@"Windows XP",@"longhorn":@"Windows Longhorn",
+             @"vista":@"Windows Vista",@"win7":@"Windows 7",@"win8":@"Windows 8",
+             @"win81":@"Windows 8.1",@"win10":@"Windows 10",@"win11":@"Windows 11",@"windows":@"Windows",@"win2022":@"Windows Server 2022",
              @"tiger":@"Mac OS X Tiger 10.4",@"leopard":@"Mac OS X Leopard 10.5",@"snowleopard":@"Mac OS X Snow Leopard 10.6",
              @"lion":@"Mac OS X Lion 10.7",@"mountainlion":@"OS X Mountain Lion 10.8",@"mavericks":@"OS X Mavericks 10.9",
              @"yosemite":@"OS X Yosemite 10.10",@"elcapitan":@"OS X El Capitan 10.11",@"sierra":@"macOS Sierra 10.12",

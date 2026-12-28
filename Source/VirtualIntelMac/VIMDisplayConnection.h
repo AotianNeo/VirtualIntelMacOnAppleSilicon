@@ -23,6 +23,8 @@ NS_ASSUME_NONNULL_BEGIN
     failure:(void (^)(NSError *error))failure error:(NSError **)error;
 - (void)stop;
 - (void)requestWidth:(NSUInteger)width height:(NSUInteger)height density:(NSUInteger)density;
+/// Set the target rate in millihertz (24000..240000). The explicit refresh
+/// message is sent only to VirtIO. SVGA receives the host rate via visibility.
 - (void)requestRefreshRateMHz:(NSUInteger)refreshMHz;
 - (void)requestDisplaySleeping:(BOOL)sleeping;
 - (void)requestWindowVisible:(BOOL)visible;

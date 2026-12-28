@@ -37,7 +37,7 @@ static uint64_t Allocated(struct stat info) {return (uint64_t)info.st_blocks*512
     compressed:(BOOL)compressed progress:(void (^)(NSString *,double))progress
     completion:(void (^)(NSDictionary *,NSError *))completion error:(NSError **)error {
     NSAssert(NSThread.isMainThread,@"Disk maintenance lifecycle is main-thread owned");
-    if(!URL.isFileURL||!qemuImage.isFileURL||![[NSUUID alloc] initWithUUIDString:identifier])return Fail(error,VIMLocalized(@"diskmaintenance.this-mac-s-disk-maintenance-request-is-invalid", @"This Mac’s disk maintenance request is invalid."));
+    if(!URL.isFileURL||!qemuImage.isFileURL||![[NSUUID alloc] initWithUUIDString:identifier])return Fail(error,VIMLocalized(@"diskmaintenance.this-mac-s-disk-maintenance-request-is-invalid", @"This virtual machine’s disk maintenance request is invalid."));
     @synchronized(self) {
         if(activePackage)return Fail(error,VIMLocalized(@"diskmaintenance.wait-for-the-current-disk-operation-to-finish-then-try-again", @"Wait for the current disk operation to finish, then try again."));
         activePackage=URL.URLByResolvingSymlinksInPath;
@@ -109,7 +109,7 @@ static uint64_t Allocated(struct stat info) {return (uint64_t)info.st_blocks*512
     NSDictionary *specific=info[@"format-specific"],*data=[specific isKindOfClass:NSDictionary.class]?specific[@"data"]:nil;
     if(![info[@"format"] isEqual:@"qcow2"]||![info[@"virtual-size"] isKindOfClass:NSNumber.class]||
        [info[@"virtual-size"] longLongValue]<=0||![data isKindOfClass:NSDictionary.class])return Fail(error,VIMLocalized(@"diskmaintenance.choose-a-valid-qcow2-system-disk", @"Choose a valid QCOW2 system disk."));
-    if([info[@"dirty-flag"] boolValue]||[data[@"corrupt"] boolValue])return Fail(error,VIMLocalized(@"diskmaintenance.this-disk-was-not-closed-cleanly-start-and-shut-down-the-virtual", @"This disk was not closed cleanly. Start and shut down the virtual Mac normally before trying again."));
+    if([info[@"dirty-flag"] boolValue]||[data[@"corrupt"] boolValue])return Fail(error,VIMLocalized(@"diskmaintenance.this-disk-was-not-closed-cleanly-start-and-shut-down-the-virtual", @"This disk was not closed cleanly. Start and shut down the virtual machine normally before trying again."));
     if(info[@"backing-filename"]||info[@"full-backing-filename"]||data[@"data-file"]||[info[@"encrypted"] boolValue]||data[@"encrypt"])
         return Fail(error,VIMLocalized(@"diskmaintenance.disk-maintenance-requires-an-unencrypted-independent-qcow2-disk-without-backing-or-external", @"Disk maintenance requires an unencrypted, independent QCOW2 disk without backing or external data files."));
     for(NSString *key in @[@"snapshots",@"bitmaps"]) {
@@ -144,11 +144,11 @@ static uint64_t Allocated(struct stat info) {return (uint64_t)info.st_blocks*512
     NSFileManager *fm=NSFileManager.defaultManager;
     NSURL *state=[self.package URLByAppendingPathComponent:@"State"],*configuration=[self.package URLByAppendingPathComponent:@"Machine.plist"];
     struct stat info;
-    if(lstat(state.fileSystemRepresentation,&info)||!S_ISDIR(info.st_mode)){Fail(error,VIMLocalized(@"diskmaintenance.this-mac-s-state-folder-is-unavailable", @"This Mac’s State folder is unavailable."));return nil;}
+    if(lstat(state.fileSystemRepresentation,&info)||!S_ISDIR(info.st_mode)){Fail(error,VIMLocalized(@"diskmaintenance.this-mac-s-state-folder-is-unavailable", @"This virtual machine’s State folder is unavailable."));return nil;}
     NSURL *lockURL=[state URLByAppendingPathComponent:@"Session.lock"];
     int lock=open(lockURL.fileSystemRepresentation,O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC,0600);
     if(lock<0||fstat(lock,&info)||!S_ISREG(info.st_mode)||info.st_nlink!=1||flock(lock,LOCK_EX|LOCK_NB)) {
-        if(lock>=0)close(lock);Fail(error,VIMLocalized(@"diskmaintenance.shut-down-this-mac-and-wait-for-its-other-disk-or-session", @"Shut down this Mac and wait for its other disk or session operations to finish, then try again."));return nil;
+        if(lock>=0)close(lock);Fail(error,VIMLocalized(@"diskmaintenance.shut-down-this-mac-and-wait-for-its-other-disk-or-session", @"Shut down this virtual machine and wait for its other disk or session operations to finish, then try again."));return nil;
     }
     self.sessionLock=lock;
     int source=-1,parent=-1;NSURL *stage=nil;
@@ -158,11 +158,11 @@ static uint64_t Allocated(struct stat info) {return (uint64_t)info.st_blocks*512
         NSString *relative=config[@"Disk"];
         if(![config[@"Identifier"] isEqual:self.identifier]||![relative isKindOfClass:NSString.class]||!relative.length||relative.isAbsolutePath||
             [relative.pathComponents containsObject:@".."]||![relative isEqual:relative.stringByStandardizingPath]) {
-            Fail(error,VIMLocalized(@"diskmaintenance.this-mac-s-disk-configuration-changed-close-its-settings-and-try-again", @"This Mac’s disk configuration changed. Close its settings and try again."));return nil;
+            Fail(error,VIMLocalized(@"diskmaintenance.this-mac-s-disk-configuration-changed-close-its-settings-and-try-again", @"This virtual machine’s disk configuration changed. Close its settings and try again."));return nil;
         }
         NSURL *disk=[self.package URLByAppendingPathComponent:relative],*directory=disk.URLByDeletingLastPathComponent;
         if(![disk.URLByResolvingSymlinksInPath.path isEqual:disk.path]||![disk.path hasPrefix:[self.package.path stringByAppendingString:@"/"]]) {
-            Fail(error,VIMLocalized(@"diskmaintenance.disk-maintenance-cannot-follow-links-or-operate-outside-this-mac-s-package", @"Disk maintenance cannot follow links or operate outside this Mac’s package."));return nil;
+            Fail(error,VIMLocalized(@"diskmaintenance.disk-maintenance-cannot-follow-links-or-operate-outside-this-mac-s-package", @"Disk maintenance cannot follow links or operate outside this virtual machine’s package."));return nil;
         }
         source=open(disk.fileSystemRepresentation,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
         struct stat original;
@@ -200,11 +200,12 @@ static uint64_t Allocated(struct stat info) {return (uint64_t)info.st_blocks*512
         NSDictionary *converted=[self JSON:@[@"info",@"--output=json",@"-f",@"qcow2",target.path] error:error];
         if(!converted||![self plainImage:converted error:error])return nil;
         if(![converted[@"virtual-size"] isEqual:metadata[@"virtual-size"]]){Fail(error,VIMLocalized(@"diskmaintenance.the-converted-disk-has-a-different-capacity-the-original-disk-has-been", @"The converted disk has a different capacity. The original disk has been kept."));return nil;}
+        // The freshly converted image must pass check cleanly (exit 0 only, no leaks).
         if(![self run:@[@"check",@"-f",@"qcow2",target.path] phase:nil error:error]||
            ![self run:@[@"compare",@"-p",@"-f",@"qcow2",@"-F",@"qcow2",disk.path,target.path] phase:VIMLocalized(@"diskmaintenance.verifying-disk", @"Verifying disk…") error:error])return nil;
         NSDictionary *latest=[NSDictionary dictionaryWithContentsOfURL:configuration];
         if(![latest[@"Identifier"] isEqual:self.identifier]||![latest[@"Disk"] isEqual:relative]) {
-            Fail(error,VIMLocalized(@"diskmaintenance.this-mac-s-disk-configuration-changed-during-maintenance-the-original-disk-has", @"This Mac’s disk configuration changed during maintenance. The original disk has been kept."));return nil;
+            Fail(error,VIMLocalized(@"diskmaintenance.this-mac-s-disk-configuration-changed-during-maintenance-the-original-disk-has", @"This virtual machine’s disk configuration changed during maintenance. The original disk has been kept."));return nil;
         }
         struct stat current,replacement;
         if(lstat(disk.fileSystemRepresentation,&current)||!SameFile(original,current)||lstat(target.fileSystemRepresentation,&replacement)||!S_ISREG(replacement.st_mode)||replacement.st_nlink!=1) {

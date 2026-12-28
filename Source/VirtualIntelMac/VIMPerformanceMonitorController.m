@@ -1048,7 +1048,7 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 
 #pragma mark - Performance Monitor Controller
 
-@interface VIMPerformanceMonitorController () <NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate>
+@interface VIMPerformanceMonitorController () <NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate>
 @property(nonatomic, strong, readwrite) VIMMachine *machine;
 @property(nonatomic, strong) NSTimer *sampleTimer;
 @property(nonatomic) NSTimeInterval sampleInterval;
@@ -1120,6 +1120,10 @@ static NSMutableDictionary<NSString *, NSDictionary *> *VIMDiskScanCache(void) {
 // Sampling state (delta computation)
 @property(nonatomic) pid_t lastPID;
 @property(nonatomic) BOOL hasPrevRusage;
+@property(nonatomic) pid_t prevRusagePID;
+@property(nonatomic) BOOL hasPrevTreeSample;
+@property(nonatomic) uint64_t prevTreeCPUNanos;
+@property(nonatomic) uint64_t peakTreeFootprint;
 @property(nonatomic) double prevWallTime;
 @property(nonatomic) uint64_t prevUserTicks;
 @property(nonatomic) uint64_t prevSysTicks;
@@ -2264,6 +2268,8 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
 
 - (void)resetProcessTracking {
     self.hasPrevRusage = NO;
+    self.hasPrevTreeSample = NO;
+    self.peakTreeFootprint = 0;
     self.hasPrevBlockStats = NO;
     self.qmpReadBps = 0;
     self.qmpWriteBps = 0;
@@ -2557,6 +2563,12 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     int threadCount = 0;
     NSTimeInterval uptimeSec = 0.0;
 
+    if (!running || pid != self.prevRusagePID) {
+        self.hasPrevRusage = NO;
+        self.hasPrevTreeSample = NO;
+        self.peakTreeFootprint = 0;
+        self.prevRusagePID = pid;
+    }
     if (running && pid > 0) {
         struct rusage_info_v4 ri;
         memset(&ri, 0, sizeof(ri));
@@ -2565,6 +2577,13 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
             physFootprint = ri.ri_phys_footprint;
             rssBytes = ri.ri_resident_size;
             peakFootprint = ri.ri_lifetime_max_phys_footprint;
+            BOOL sampled = [snap[@"hostTreeSampled"] boolValue];
+            uint64_t treeNanos = [snap[@"hostTreeCPUNanos"] unsignedLongLongValue];
+            if (sampled) {
+                physFootprint = [snap[@"hostTreeFootprintBytes"] unsignedLongLongValue];
+                self.peakTreeFootprint = MAX(self.peakTreeFootprint, physFootprint);
+                peakFootprint = MAX(peakFootprint, self.peakTreeFootprint);
+            }
 
             uint64_t nowAbs = mach_absolute_time();
             if (ri.ri_proc_start_abstime > 0 && nowAbs > ri.ri_proc_start_abstime) {
@@ -2578,6 +2597,11 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
                 double userSec = VIMMachTicksToNanoseconds(dUser) / 1e9;
                 double sysSec = VIMMachTicksToNanoseconds(dSys) / 1e9;
                 totalCPUPct = ((userSec + sysSec) / dt) * 100.0;
+                // Fall back to QEMU's own delta when a render worker exits.
+                if (sampled && self.hasPrevTreeSample && treeNanos >= self.prevTreeCPUNanos) {
+                    double treeSec = (treeNanos - self.prevTreeCPUNanos) / 1e9;
+                    totalCPUPct = MAX(totalCPUPct, treeSec / dt * 100.0);
+                }
                 sysRawPct = (sysSec / dt) * 100.0;
                 normCPUPct = fmin(100.0, totalCPUPct / (double)vcpus);
                 sysNormPct = fmin(100.0, sysRawPct / (double)vcpus);
@@ -2598,6 +2622,8 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
                 uint64_t dCycles = (ri.ri_cycles >= self.prevCycles) ? (ri.ri_cycles - self.prevCycles) : 0;
                 if (dCycles > 1000 && dInsns > 0) ipcVal = (double)dInsns / (double)dCycles;
             }
+            self.hasPrevTreeSample = sampled;
+            self.prevTreeCPUNanos = treeNanos;
             self.prevWallTime = now;
             self.prevUserTicks = ri.ri_user_time;
             self.prevSysTicks = ri.ri_system_time;
@@ -2672,8 +2698,8 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
         [self.cpuCard.graphView pushPrimary:0.0 secondary:0.0];
     } else if (running) {
         self.cpuCard.valueLabel.stringValue = [NSString stringWithFormat:@"%.1f%%", normCPUPct];
-        self.cpuCard.detailLabel.stringValue = [NSString stringWithFormat:VIMPerfText(@"Host %.0f%% / %lu00%% · Sys %.0f%% · %d threads",
-                                                                                      @"宿主机 %.0f%% / %lu00%% · 系统 %.0f%% · %d 线程"),
+        self.cpuCard.detailLabel.stringValue = [NSString stringWithFormat:VIMPerfText(@"Host %.0f%% / %lu00%% · QEMU Sys %.0f%% · %d threads",
+                                                                                      @"宿主机 %.0f%% / %lu00%% · QEMU 系统 %.0f%% · %d 线程"),
                                                 totalCPUPct, (unsigned long)vcpus, sysRawPct, threadCount];
         [self.cpuCard.graphView pushPrimary:normCPUPct secondary:sysNormPct];
     } else {
@@ -2688,8 +2714,8 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
     if (running && physFootprint > 0) {
         double footGB = (double)physFootprint / (1024.0 * 1024.0 * 1024.0);
         self.memCard.valueLabel.stringValue = VIMFormatBytesCompact(physFootprint);
-        self.memCard.detailLabel.stringValue = [NSString stringWithFormat:VIMPerfText(@"Guest %.1f GB · RSS %@ · Peak %@",
-                                                                                      @"客户机 %.1f GB · RSS %@ · 峰值 %@"),
+        self.memCard.detailLabel.stringValue = [NSString stringWithFormat:VIMPerfText(@"Guest %.1f GB · QEMU RSS %@ · Peak %@",
+                                                                                      @"客户机 %.1f GB · QEMU RSS %@ · 峰值 %@"),
                                                 memLimitGB, VIMFormatBytesCompact(rssBytes), VIMFormatBytesCompact(peakFootprint)];
         [self.memCard.graphView pushPrimary:footGB secondary:0.0];
     } else {
@@ -2748,7 +2774,6 @@ static NSHashTable<VIMPerformanceMonitorController *> *sLiveMonitors;
 
     // ---- Update Section 3: HVDBT & AOT Optimization Engine Strip ----
     BOOL vmtoolsOK = [snap[@"vmtoolsConnected"] boolValue];
-    NSArray *tcloApps = [snap[@"tcloApps"] isKindOfClass:NSArray.class] ? snap[@"tcloApps"] : @[];
     NSUInteger joinedCount = self.hvdbtJoinedCPUs.count;
 
     uint64_t prioLoaded = MAX(self.hvdbtPrioLoaded, (uint64_t)self.prioSidecarPageCount);

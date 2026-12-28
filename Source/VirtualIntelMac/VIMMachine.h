@@ -9,6 +9,11 @@ typedef void (^VIMWindowsDeploymentProgress)(NSString *phase, uint64_t completed
 /// PublishedKeys includes older queued edits published in the same batch.
 FOUNDATION_EXPORT NSNotificationName const VIMMachineSettingsChanged;
 
+/// Delivered on the main thread when the user asks to start a stopped Windows
+/// VM directly into the SeaBIOS boot menu (object: VIMMachine, userInfo may
+/// contain @"Window": NSWindow).
+FOUNDATION_EXPORT NSNotificationName const VIMMachineStartToBootMenuNotification;
+
 /// Build a single edit under Configuration.lock. Only the base is trusted.
 /// Read the relevant pending keys first, preserving the original guest identity.
 /// Return an empty dictionary for a no-op. Never call UI or guest code here.
@@ -40,8 +45,40 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 @property(nonatomic, readonly) NSDictionary *configuration;
 @property(nonatomic, readonly) NSString *name;
 @property(nonatomic, readonly) NSString *guest;
-/// Windows Vista / Windows 7 / Windows Server 2022 guest.
+/// A Windows guest, including legacy and Server packages.
 @property(nonatomic, readonly) BOOL windowsGuest;
+/// Canonical URL of `<VM>.vintelmac/State/ExpressInstall.plist`.
+@property(nonatomic, readonly) NSURL *expressInstallStateURL;
+/// YES when this Windows VM's `InstallState` is currently `"express-installing"`.
+@property(nonatomic, readonly) BOOL isWindowsExpressInstalling;
+/// DirectX host backend for Windows guests: @"dxmt" (built-in default) or @"d3dmetal" (optional).
+@property(nonatomic, readonly) NSString *neptuneBackend;
+/// Windows keyboard mapping policy: @"default", @"swap", or @"command-to-control".
+@property(nonatomic, readonly) NSString *windowsKeyboardMapping;
+/// Whether full Retina pixel density is enabled for this VM.
+@property(nonatomic, readonly) BOOL retinaEnabled;
+/// Whether Windows DPI scaling is automatically adjusted for Retina displays.
+@property(nonatomic, readonly) BOOL autoDisplayScalingEnabled;
+/// Persisted Auto-Fit target logical width in points (0 when unset).
+@property(nonatomic, readonly) NSInteger autoFitWidth;
+/// Persisted Auto-Fit target logical height in points (0 when unset).
+@property(nonatomic, readonly) NSInteger autoFitHeight;
+/// Whether modern HTTPS (TLS 1.2 + updated root certificates) is enabled.
+@property(nonatomic, readonly) BOOL modernHTTPSEnabled;
+/// Canonical `<VM>.vintelmac/State/tpm` directory holding virtual TPM 2.0 state.
+@property(nonatomic, readonly) NSURL *tpmDirectoryURL;
+/// Canonical `<VM>.vintelmac/State/tpm/tpm2-00.permall` persisted by swtpm.
+@property(nonatomic, readonly) NSURL *tpmStateFileURL;
+/// YES when virtual TPM 2.0 is active for this VM (`windowsGuest && VIMWindowsTPMEnabled(...)`).
+@property(nonatomic, readonly) BOOL tpmEnabled;
+/// YES iff `<VM>.vintelmac/State/tpm/tpm2-00.permall` exists as a non-empty regular file.
+@property(nonatomic, readonly) BOOL hasInitializedTPMState;
+/// Whether Relative Mouse mode uses raw unaccelerated mouse input via GCMouse (default YES).
+@property(nonatomic, readonly) BOOL relativeMouseRawInputEnabled;
+/// Per-VM dismissed Guest Tools update signature, or nil if none dismissed.
+@property(nonatomic, readonly, nullable) NSString *dismissedGuestToolsVersion;
+/// Whether the user permanently dismissed the first-run Guest Tools install banner for this VM.
+@property(nonatomic, readonly) BOOL guestToolsFirstRunPromptDismissed;
 /// PassthroughOpenGL family; independent of developer instrumentation flags.
 @property(nonatomic, readonly) BOOL preMetalGuest;
 @property(nonatomic, readonly) BOOL passthroughOpenGLEnabled;
@@ -64,6 +101,9 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 - (BOOL)prepareConfigurationForLaunch:(NSError **)error;
 /// Called after acquiring Session.lock, before starting the guest.
 - (BOOL)verifyLaunchConfiguration:(NSError **)error;
+@property(nonatomic, readonly, nullable) NSURL *sharedInstallerURL;
+@property(nonatomic, readonly) BOOL missingSharedInstaller;
+- (BOOL)detachMissingSharedInstaller:(NSError **)error;
 /// Media ownership and display selection are independent: a completed native
 /// installation boots PVG for verification while its ISO is still retained.
 @property(nonatomic, readonly) BOOL requiresInstallerDisplay;
@@ -95,6 +135,8 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 /// Called under the session lock before launch. Preserve updater software video
 /// across its reboots until freshly published support for the new OS is ready.
 - (BOOL)prepareUpdaterDisplayForBoot:(NSError **)error;
++ (nullable NSString *)resolvedQemuImgPath;
++ (nullable NSURL *)resolvedQemuImgURL;
 + (nullable instancetype)loadURL:(NSURL *)URL error:(NSError **)error;
 + (nullable instancetype)importDisk:(NSURL *)disk guest:(NSString *)guest name:(NSString *)name
     library:(NSURL *)library firmware:(NSURL *)firmware nvram:(NSURL *)nvram
@@ -107,6 +149,13 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
     cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB diskBus:(nullable NSString *)diskBus
     installerISO:(nullable NSURL *)installerISO library:(NSURL *)library qemuImage:(NSURL *)qemuImage
     error:(NSError **)error;
+/// Creates a Windows VM package with optional profile overrides (GuestArch, GuestVersion,
+/// GuestBuild, FirmwareSource, StorageBus, etc.) and optional staged Express Install media
+/// (`ExpressSetupISOFile` / `ExpressFloppyFile`).
++ (nullable instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB installerISO:(nullable NSURL *)installerISO
+    options:(nullable NSDictionary<NSString *, id> *)options
+    library:(NSURL *)library qemuImage:(NSURL *)qemuImage error:(NSError **)error;
 /// Index zero keeps the traditional optical installation path.
 + (nullable instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
     cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB diskBus:(nullable NSString *)diskBus
@@ -115,6 +164,13 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 + (nullable instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
     cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB diskBus:(nullable NSString *)diskBus
     installerISO:(nullable NSURL *)installerISO firmwareMode:(NSString *)mode imageIndex:(NSUInteger)imageIndex
+    library:(NSURL *)library qemuImage:(NSURL *)qemuImage progress:(nullable VIMWindowsDeploymentProgress)progress
+    error:(NSError **)error;
+/// Full profile options can also accompany direct WIM/ESD deployment.
++ (nullable instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB diskBus:(nullable NSString *)diskBus
+    installerISO:(nullable NSURL *)installerISO firmwareMode:(nullable NSString *)mode imageIndex:(NSUInteger)imageIndex
+    options:(nullable NSDictionary<NSString *, id> *)options
     library:(NSURL *)library qemuImage:(NSURL *)qemuImage progress:(nullable VIMWindowsDeploymentProgress)progress
     error:(NSError **)error;
 + (NSData *)alignedXPMBRForDiskGiB:(NSUInteger)diskGiB;
@@ -132,6 +188,17 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 + (nullable instancetype)publishHostInstallJob:(NSURL *)job library:(NSURL *)library guest:(NSString *)guest
     name:(NSString *)name cores:(NSUInteger)cores memoryMiB:(NSUInteger)memory error:(NSError **)error;
 - (BOOL)rename:(NSString *)name error:(NSError **)error;
+/// Moves a stopped VM package into destinationDirectory (atomic rename on the
+/// same volume; copy, verify, publish, and remove across volumes). Updates URL
+/// and library catalogs on success and returns the new package URL.
+- (nullable NSURL *)movePackageToDirectory:(NSURL *)destinationDirectory error:(NSError **)error;
+/// Enlarges a stopped VM's primary QCOW2 disk to newSizeGiB (shrinking is
+/// refused, and disks with snapshots are refused). Updates DiskGiB in
+/// Machine.plist and posts VIMMachineSettingsChanged on success.
+- (BOOL)resizePrimaryDiskToGiB:(NSUInteger)newSizeGiB qemuImgPath:(nullable NSString *)qemuImgPath error:(NSError **)error;
+/// Permanently clears `<VM>.vintelmac/State/tpm/tpm2-00.permall` and stale `State/tpm/.lock`
+/// while the VM is stopped (acquires `State/Session.lock` non-blocking). Succeeds if already absent.
+- (BOOL)resetTPMState:(NSError **)error;
 - (VIMSettingsResult *)saveSettingsWithResult:(NSDictionary *)settings;
 - (VIMSettingsResult *)saveEditWithResult:(VIMSettingsEdit)edit;
 /// Session edits defer the success notification until the targeted host
@@ -165,5 +232,24 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 - (BOOL)prepareOpenGLRestartWithReport:(NSDictionary *)report error:(NSError **)error;
 - (BOOL)recordOpenGLRestartAcknowledged:(NSError **)error;
 - (BOOL)finishOpenGLSetupWithReport:(NSDictionary *)report error:(NSError **)error;
+/// Purges temporary Express Setup media (`State/express-setup.iso`, `State/express-floppy.img`)
+/// and removes `ExpressSetupISO`/`ExpressFloppy` from `Machine.plist` while preserving
+/// `InstallState = "express-installing"` (used after guest `staged=true`).
+- (BOOL)retireWindowsExpressMedia:(NSError * _Nullable * _Nullable)error;
+/// Transitions a Windows Express VM to `InstallState = "installed"` and purges temporary
+/// Express Setup media without touching Slot 0 `OpticalMedia`.
+- (BOOL)completeWindowsExpressInstall:(NSError * _Nullable * _Nullable)error;
+/// Atomically completes a Windows Express VM (`InstallState = "installed"`), purges temporary
+/// Express Setup media, and ejects Slot 0 `OpticalMedia` ONLY if `InstallState` was
+/// `"express-installing"` and Slot 0 still resolves to `canonicalInstallerPath`.
+- (BOOL)completeWindowsExpressInstallAndEjectInstallerISOMatchingPath:(nullable NSString *)canonicalInstallerPath
+                                                 didEjectInstallerISO:(nullable BOOL *)outDidEject
+                                                                error:(NSError * _Nullable * _Nullable)error;
+/// Permanently exits Express Install mode (`InstallState = "installed"`, marks
+/// `UserDismissedOverlay = YES` in `State/ExpressInstall.plist`, optionally purges temporary
+/// Express media) without touching Slot 0 `OpticalMedia`.
+- (BOOL)abandonWindowsExpressInstallPurgeMedia:(BOOL)purgeMedia
+                                         error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)abandonWindowsExpressInstall:(NSError * _Nullable * _Nullable)error;
 @end
 NS_ASSUME_NONNULL_END

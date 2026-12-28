@@ -134,7 +134,7 @@ static NSString *Output(NSDictionary *result) {
 }
 - (void)requestPowerOperation:(NSString *)operation completion:(void (^)(NSError *))completion {
     NSAssert(NSThread.isMainThread,@"Guest controller is main-thread owned");
-    if(self.closed){completion(GuestError(VIMLocalized(@"guestagent.the-virtual-mac-s-guest-tools-are-not-connected", @"The virtual Mac’s guest tools are not connected.")));return;}
+    if(self.closed){completion(GuestError(VIMLocalized(@"guestagent.the-virtual-mac-s-guest-tools-are-not-connected", @"The virtual machine’s guest tools are not connected.")));return;}
     // Apple's agent supports guest-exec; its guest-shutdown implementation is
     // not assumed to match upstream QGA. A virtual ACPI power button may sleep
     // macOS instead. Use the same native command as the setup restart handoff,
@@ -143,7 +143,7 @@ static NSString *Output(NSDictionary *result) {
         @"arg":@[operation,@"now"],@"capture-output":@NO} completion:^(id reply,NSError *error){
         NSNumber *pid=[reply isKindOfClass:NSDictionary.class]?reply[@"pid"]:nil;
         completion(error?:(![pid isKindOfClass:NSNumber.class]||pid.longLongValue<=0?
-            GuestError(VIMLocalized(@"guestagent.the-virtual-mac-did-not-acknowledge-shutdown-it-may-already", @"The virtual Mac did not acknowledge shutdown. It may already be shutting down; the request was not repeated.")):nil));
+            GuestError(VIMLocalized(@"guestagent.the-virtual-mac-did-not-acknowledge-shutdown-it-may-already", @"The virtual machine did not acknowledge shutdown. It may already be shutting down; the request was not repeated.")):nil));
     }];
 }
 - (void)writeData:(NSData *)data path:(NSString *)path completion:(void (^)(NSError *))completion {
@@ -239,24 +239,24 @@ static NSString *Output(NSDictionary *result) {
     BOOL allowed=[@[@"ssh",@"smb"] containsObject:URL.scheme.lowercaseString]&&numeric&&!URL.password&&!URL.query&&!URL.fragment&&(!URL.port||[URL.port isEqual:@22]);
     if(!allowed){completion(GuestError(VIMLocalized(@"guestagent.choose-a-supported-connection-to-this-mac", @"Choose a supported connection to this Mac.")));return;}
     if(self.preMetalGuest&&[URL.scheme.lowercaseString isEqual:@"ssh"]){
-        if(self.closed||self.collecting||self.staging||self.openingPreferences){completion(GuestError(VIMLocalized(@"guestagent.wait-for-this-virtual-mac-s-current-operation-to-finish", @"Wait for this virtual Mac’s current operation to finish, then try again.")));return;}
+        if(self.closed||self.collecting||self.staging||self.openingPreferences){completion(GuestError(VIMLocalized(@"guestagent.wait-for-this-virtual-mac-s-current-operation-to-finish", @"Wait for this virtual machine’s current operation to finish, then try again.")));return;}
         self.openingPreferences=YES;
         [self runConsoleExecutable:@"/Library/Application Support/Virtual Intel Mac/GuestTools/guest-host-connection"
             arguments:@[@"--ssh",URL.host,URL.user?:NSUserName()] timeout:30 completion:^(NSDictionary *opened,NSError *error){
                 self.openingPreferences=NO;
-                completion(error?:(!Successful(opened)?GuestError(VIMLocalized(@"guestagent.terminal-couldn-t-open-the-modern-ssh-client-inside-this", @"Terminal couldn’t open the modern SSH client inside this virtual Mac. Make sure its guest support is up to date and sign in to its desktop, then try again.")):nil));
+                completion(error?:(!Successful(opened)?GuestError(VIMLocalized(@"guestagent.terminal-couldn-t-open-the-modern-ssh-client-inside-this", @"Terminal couldn’t open the modern SSH client inside this virtual machine. Make sure its guest support is up to date and sign in to its desktop, then try again.")):nil));
             }];return;
     }
     [self openGUIURL:URL.absoluteString completion:completion];
 }
 - (void)openGUIURL:(NSString *)url completion:(void (^)(NSError *))completion {
     if(!url||self.closed||self.collecting||self.staging||self.openingPreferences) {
-        completion(GuestError(VIMLocalized(@"guestagent.start-the-virtual-mac-sign-in-and-wait-for-setup", @"Start the virtual Mac, sign in and wait for setup to finish, then try again. You can also open System Preferences inside the virtual Mac.")));return;
+        completion(GuestError(VIMLocalized(@"guestagent.start-the-virtual-mac-sign-in-and-wait-for-setup", @"Start the virtual machine, sign in and wait for setup to finish, then try again. You can also open System Preferences inside the virtual machine.")));return;
     }
     self.openingPreferences=YES;
     void (^finish)(NSError *)=^(NSError *error){self.openingPreferences=NO;completion(error);};
     [self runConsoleExecutable:@"/usr/bin/open" arguments:@[url] timeout:30 completion:^(NSDictionary *opened,NSError *error){
-        finish(error?:(!Successful(opened)?GuestError(VIMLocalized(@"guestagent.the-connection-could-not-open-inside-the-virtual-mac-sign", @"The connection could not open inside the virtual Mac. Sign in to its desktop and try again.")):nil));
+        finish(error?:(!Successful(opened)?GuestError(VIMLocalized(@"guestagent.the-connection-could-not-open-inside-the-virtual-mac-sign", @"The connection could not open inside the virtual machine. Sign in to its desktop and try again.")):nil));
     }];
 }
 - (void)runConsoleExecutable:(NSString *)path arguments:(NSArray<NSString *> *)arguments timeout:(NSTimeInterval)timeout completion:(void (^)(NSDictionary *,NSError *))completion {
@@ -269,7 +269,7 @@ static NSString *Output(NSDictionary *result) {
         NSString *text=[Output(result) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         NSScanner *scanner=text?[NSScanner scannerWithString:text]:nil;unsigned long long uid=0;
         if(error||!Successful(result)||![scanner scanUnsignedLongLong:&uid]||!scanner.isAtEnd||uid<501||uid>INT_MAX) {
-            completion(nil,error?:GuestError(VIMLocalized(@"guestagent.sign-in-to-the-virtual-mac-s-desktop-before-opening", @"Sign in to the virtual Mac’s desktop before opening its settings.")));return;
+            completion(nil,error?:GuestError(VIMLocalized(@"guestagent.sign-in-to-the-virtual-mac-s-desktop-before-opening", @"Sign in to the virtual machine’s desktop before opening its settings.")));return;
         }
         NSString *account=[@(uid) stringValue];
         // Enter the real Aqua session, then drop root before Launch Services.
@@ -292,7 +292,7 @@ static NSString *Output(NSDictionary *result) {
                    [[line substringFromIndex:scan.scanLocation] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length&&
                    [[[line substringFromIndex:scan.scanLocation] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] isEqual:@"/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"]){pid=@(process).stringValue;break;}
             }
-            if(failure||!Successful(processes)||!pid){completion(nil,failure?:GuestError(VIMLocalized(@"guestagent.sign-in-to-the-virtual-mac-s-desktop-before-opening", @"Sign in to the virtual Mac’s desktop before opening its settings.")));return;}
+            if(failure||!Successful(processes)||!pid){completion(nil,failure?:GuestError(VIMLocalized(@"guestagent.sign-in-to-the-virtual-mac-s-desktop-before-opening", @"Sign in to the virtual machine’s desktop before opening its settings.")));return;}
             [self runExecutable:@"/bin/launchctl" arguments:[@[@"bsexec",pid] arrayByAddingObjectsFromArray:child] timeout:timeout completion:completion];
         }];
     }];

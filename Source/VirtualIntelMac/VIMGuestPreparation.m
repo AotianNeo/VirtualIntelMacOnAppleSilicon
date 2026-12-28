@@ -172,7 +172,7 @@ static NSDictionary *CommandJSON(NSDictionary *r) {
         self.state[@"SupportUnmountResult"]=unmountEvidence;
         if(unmountError||!CommandOK(unmounted)) {
             NSString *message=[unmountEvidence[@"stderr"] containsString:@"loginwindow"]?
-                VIMLocalized(@"guestpreparation.macos-kept-the-support-disc-in-use-unlock-your-virtual", @"macOS kept the support disc in use. Unlock your virtual Mac, then try setup again. No system files were installed."):
+                VIMLocalized(@"guestpreparation.macos-kept-the-support-disc-in-use-unlock-your-virtual", @"macOS kept the support disc in use. Unlock your virtual machine, then try setup again. No system files were installed."):
                 VIMLocalized(@"guestpreparation.macos-couldn-t-release-the-setup-disc-close-any-windows", @"macOS couldn’t release the setup disc. Close any windows using it, then try setup again. No system files were installed.");
             [self finish:nil error:unmountError?:PreparationError(message)];return;
         }

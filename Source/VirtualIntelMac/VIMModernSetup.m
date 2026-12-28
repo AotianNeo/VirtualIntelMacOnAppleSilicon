@@ -163,7 +163,7 @@ static NSError *SetupError(NSString *text){return [NSError errorWithDomain:@"Vir
     }
     [self withHelpersForBoot:boot completion:^(NSError *error){
         if(error){completion(nil,error);return;}
-        if(finishing&&![report[@"DesktopRunning"] isEqual:@YES]){completion(@{@"Handled":@YES,@"Message":VIMLocalized(@"modernsetup.signing-in-to-your-virtual-mac", @"Signing in to your virtual Mac…")},nil);return;}
+        if(finishing&&![report[@"DesktopRunning"] isEqual:@YES]){completion(@{@"Handled":@YES,@"Message":VIMLocalized(@"modernsetup.signing-in-to-your-virtual-mac", @"Signing in to your virtual machine…")},nil);return;}
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
             NSError *issue=nil;NSString *password=finishing?@"":[VIMAutomaticSetup passwordForIdentifier:self.profile[@"CredentialIdentifier"] error:&issue];
             dispatch_async(dispatch_get_main_queue(),^{

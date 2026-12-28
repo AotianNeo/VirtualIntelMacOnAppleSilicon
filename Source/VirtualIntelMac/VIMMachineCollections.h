@@ -130,6 +130,7 @@ static inline VIMCollectionEdit VIMAddSharedFolder(NSURL *directory) {
         for (NSDictionary *entry in entries) {
             if (![entry isKindOfClass:NSDictionary.class] || ![entry[@"Name"] isKindOfClass:NSString.class])
                 return VIMCollectionConflict(@"SharedFolders", error);
+            if ([entry[@"Path"] isEqual:directory.path]) return @{};
             [used addObject:VIMShareNameKey(entry[@"Name"])];
         }
         NSString *unique = VIMUniqueShareName(name, used);

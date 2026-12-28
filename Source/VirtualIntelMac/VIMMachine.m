@@ -23,6 +23,76 @@
 
 NSNotificationName const VIMMachineSettingsChanged = @"VIMMachineSettingsChanged";
 
+NSNotificationName const VIMMachineStartToBootMenuNotification = @"VIMMachineStartToBootMenuNotification";
+
+static NSString *VIMMachineDevelopmentSourceRoot(void) {
+    NSString *runtime = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:runtime]) return nil;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    return [defaults boolForKey:@"VIMDebugMode"] ? [defaults stringForKey:@"VIMDevelopmentSourceRoot"] : nil;
+}
+
+static uint64_t VIMReadQCOW2VirtualSize(NSURL *diskURL, BOOL *validQCOW2) {
+    if (validQCOW2) *validQCOW2 = NO;
+    int fd = open(diskURL.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat info;
+    unsigned char header[32];
+    uint64_t capacity = 0;
+    if (!fstat(fd, &info) && S_ISREG(info.st_mode) && pread(fd, header, sizeof(header), 0) == sizeof(header) &&
+        !memcmp(header, "QFI\xfb", 4) && header[4] == 0 && header[5] == 0 && header[6] == 0 && (header[7] == 2 || header[7] == 3)) {
+        uint64_t size = 0;
+        memcpy(&size, header + 24, sizeof(size));
+        capacity = CFSwapInt64BigToHost(size);
+        if (validQCOW2) *validQCOW2 = YES;
+    }
+    close(fd);
+    return capacity;
+}
+
+static uint64_t VIMAvailableCapacityAtDirectory(NSURL *directory, BOOL *ok) {
+    if (ok) *ok = NO;
+    NSURL *resolved = directory.URLByResolvingSymlinksInPath;
+    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfFileSystemForPath:resolved.path error:NULL];
+    if (!attrs) return 0;
+    uint64_t freeBytes = [attrs[NSFileSystemFreeSize] unsignedLongLongValue];
+    NSNumber *important = nil;
+    if ([resolved getResourceValue:&important forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:NULL] && important) {
+        if (important.unsignedLongLongValue > freeBytes) freeBytes = important.unsignedLongLongValue;
+    }
+    if (ok) *ok = YES;
+    return freeBytes;
+}
+
+static BOOL VIMRunToolCapturingOutput(NSURL *executable, NSArray<NSString *> *arguments,
+                                      NSData **stdoutOut, NSData **stderrOut, int *statusOut, NSError **error) {
+    NSTask *task = [NSTask new];
+    task.executableURL = executable;
+    task.arguments = arguments;
+    NSPipe *outPipe = [NSPipe pipe];
+    NSPipe *errPipe = [NSPipe pipe];
+    task.standardOutput = outPipe;
+    task.standardError = errPipe;
+    task.standardInput = [NSFileHandle fileHandleWithNullDevice];
+    if (![task launchAndReturnError:error]) return NO;
+    // Drain both pipes concurrently to avoid pipe-buffer deadlock on large output.
+    __block NSData *outData = nil;
+    __block NSData *errData = nil;
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        outData = [outPipe.fileHandleForReading readDataToEndOfFile];
+    });
+    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        errData = [errPipe.fileHandleForReading readDataToEndOfFile];
+    });
+    [task waitUntilExit];
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    if (stdoutOut) *stdoutOut = outData ?: [NSData data];
+    if (stderrOut) *stderrOut = errData ?: [NSData data];
+    if (statusOut) *statusOut = task.terminationStatus;
+    return YES;
+}
+
 static BOOL EFIDisk(NSURL *URL) {
     int fd=open(URL.fileSystemRepresentation,O_RDONLY|O_NOFOLLOW);
     if(fd<0)return NO;
@@ -159,23 +229,46 @@ static int ConfigurationLock(NSURL *package, NSError **error) {
     if (error) *error = MachineSettingsError(@"ConfigurationLock", @"Settings", message, POSIXFailure(issue));
     return -1;
 }
-static void RelocatedPackage(NSURL *old,NSURL *new,NSString *identifier) {
+static void RelocatedPackage(NSURL *old,NSURL *newURL,NSString *identifier) {
     NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+    NSString *oldPath=old.URLByResolvingSymlinksInPath.path;
+    NSString *newPath=newURL.URLByResolvingSymlinksInPath.path;
+    NSDictionary *savedRecord=nil;
     for(NSString *key in defaults.dictionaryRepresentation.allKeys) {
-        if([key hasPrefix:@"VIMLibraryOrder-"]||[key isEqual:@"VIMRegisteredPackages"]) {
-            NSArray *paths=[defaults arrayForKey:key];if(![paths containsObject:old.path])continue;
-            NSMutableArray *updated=[paths mutableCopy];for(NSUInteger i=0;i<updated.count;i++)if([updated[i] isEqual:old.path])updated[i]=new.path;
+        if([key hasPrefix:@"VIMLibraryOrder-"]) {
+            NSArray *paths=[defaults arrayForKey:key];if(![paths containsObject:oldPath])continue;
+            NSMutableArray *updated=[paths mutableCopy];for(NSUInteger i=0;i<updated.count;i++)if([updated[i] isEqual:oldPath])updated[i]=newPath;
             [defaults setObject:updated forKey:key];
         } else if([key hasPrefix:@"VIMLibraryKnown-"]) {
-            NSMutableDictionary *known=[[defaults dictionaryForKey:key] mutableCopy];if(!known[old.path])continue;
-            known[new.path]=known[old.path];[known removeObjectForKey:old.path];[defaults setObject:known forKey:key];
+            NSMutableDictionary *known=[[defaults dictionaryForKey:key] mutableCopy];if(!known[oldPath])continue;
+            if(!savedRecord&&[known[oldPath] isKindOfClass:NSDictionary.class])savedRecord=known[oldPath];
+            [known removeObjectForKey:oldPath];[defaults setObject:known forKey:key];
         }
     }
+    NSURL *ownerLibrary=nil;
+    BOOL wasInAnyLibrary=NO;
+    for(NSURL *root in VIMLibraryLocation.allURLs) {
+        NSString *machinesPrefix=[[VIMLibraryLocation machinesURLForLibrary:root].URLByResolvingSymlinksInPath.path stringByAppendingString:@"/"];
+        if([oldPath hasPrefix:machinesPrefix])wasInAnyLibrary=YES;
+        if(!ownerLibrary&&[newPath hasPrefix:machinesPrefix])ownerLibrary=[VIMLibraryLocation rootURLForLibrary:root];
+    }
+    if(ownerLibrary&&savedRecord) {
+        NSString *destKey=[@"VIMLibraryKnown-" stringByAppendingString:ownerLibrary.path];
+        NSMutableDictionary *known=[[defaults dictionaryForKey:destKey] mutableCopy]?:[NSMutableDictionary dictionary];
+        known[newPath]=savedRecord;
+        [defaults setObject:known forKey:destKey];
+    }
+    NSMutableArray *registered=[[defaults arrayForKey:@"VIMRegisteredPackages"] mutableCopy]?:[NSMutableArray array];
+    BOOL hadRegistered=[registered containsObject:oldPath];
+    [registered removeObject:oldPath];
+    BOOL addRegistered=!ownerLibrary&&(hadRegistered||wasInAnyLibrary||savedRecord!=nil);
+    if(addRegistered&&![registered containsObject:newPath])[registered addObject:newPath];
+    if(hadRegistered||addRegistered)[defaults setObject:registered forKey:@"VIMRegisteredPackages"];
     NSMutableDictionary *job=[[defaults dictionaryForKey:@"VIMCreationJob"] mutableCopy];
-    if([job[@"Machine"] isEqual:old.path]){job[@"Machine"]=new.path;[defaults setObject:job forKey:@"VIMCreationJob"];}
-    NSString *oldKey=[@"VIMGuestUsername-" stringByAppendingString:old.path],*newKey=[@"VIMGuestUsername-" stringByAppendingString:new.path];
+    if([job[@"Machine"] isEqual:oldPath]){job[@"Machine"]=newPath;[defaults setObject:job forKey:@"VIMCreationJob"];}
+    NSString *oldKey=[@"VIMGuestUsername-" stringByAppendingString:oldPath],*newKey=[@"VIMGuestUsername-" stringByAppendingString:newPath];
     if([defaults objectForKey:oldKey]){[defaults setObject:[defaults objectForKey:oldKey] forKey:newKey];[defaults removeObjectForKey:oldKey];}
-    dispatch_async(dispatch_get_main_queue(),^{[NSNotificationCenter.defaultCenter postNotificationName:@"VIMMachineRelocated" object:nil userInfo:@{@"OldURL":old,@"URL":new,@"Identifier":identifier}];});
+    dispatch_async(dispatch_get_main_queue(),^{[NSNotificationCenter.defaultCenter postNotificationName:@"VIMMachineRelocated" object:nil userInfo:@{@"OldURL":old,@"URL":newURL,@"Identifier":identifier?:@""}];});
 }
 // Drain progress before waiting for the process. stderr remains a regular log
 // file, so errors and file names cannot be mistaken for progress records.
@@ -517,11 +610,7 @@ static NSDictionary *ValidatedPackage(NSURL *URL, NSData *data, NSError **error)
             if(![path isKindOfClass:NSString.class]||![path isAbsolutePath]) {
                 Fail(error,VIMLocalized(@"ui.shared-installer-path-must-be-absolute", @"Shared installer path must be absolute."));return nil;
             }
-            NSNumber *regular=nil;
-            if(![[NSURL fileURLWithPath:path] getResourceValue:&regular forKey:NSURLIsRegularFileKey error:&failure]||!regular.boolValue) {
-                if (error) *error = MachineSettingsError(@"BaseInvalid", key, VIMLocalized(@"ui.the-shared-installer-is-missing-restore-it-to-its-original-location", @"The shared installer is missing. Restore it to its original location."), failure);
-                return nil;
-            }
+            // Shared media is checked when starting the VM, not when listing it.
             continue;
         }
         if (![path isKindOfClass:NSString.class] || ![path length] || [path isAbsolutePath]) {
@@ -588,6 +677,101 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
 }
 - (NSString *)guest { return self.configuration[@"Guest"]; }
 - (BOOL)windowsGuest { return VIMIsWindowsGuest(self.guest); }
+- (NSURL *)expressInstallStateURL {
+    return [[self.URL URLByAppendingPathComponent:@"State" isDirectory:YES]
+            URLByAppendingPathComponent:@"ExpressInstall.plist"];
+}
+- (BOOL)isWindowsExpressInstalling {
+    return self.windowsGuest && [self.configuration[@"InstallState"] isEqual:@"express-installing"];
+}
+- (NSString *)neptuneBackend {
+    id value=VIMEffectiveVirtIOGPUBackend(self.configuration,@{});
+    return [value isKindOfClass:NSString.class]&&[value isEqual:@"d3dmetal"]?@"d3dmetal":@"dxmt";
+}
+- (NSString *)windowsKeyboardMapping {
+    id value=self.configuration[@"WindowsKeyboardMapping"];
+    if([value isKindOfClass:NSString.class]&&[@[@"default",@"swap",@"command-to-control"] containsObject:value])return value;
+    return @"default";
+}
+- (BOOL)retinaEnabled {
+    id value=self.configuration[@"RetinaEnabled"];
+    if([value isKindOfClass:NSNumber.class])return [value boolValue];
+    id mode=self.configuration[@"DisplayMode"];
+    if([mode isKindOfClass:NSString.class])return ![mode isEqual:@"scaled"];
+    if(self.windowsGuest)return VIMWindowsDefaultRetinaEnabled(self.guest,self.configuration);
+    return YES;
+}
+- (BOOL)autoDisplayScalingEnabled {
+    id value=self.configuration[@"AutoDisplayScalingEnabled"];
+    if([value isKindOfClass:NSNumber.class])return [value boolValue];
+    if(self.windowsGuest)return VIMWindowsDefaultAutoDisplayScalingEnabled(self.guest,self.configuration);
+    return NO;
+}
+- (NSInteger)autoFitWidth {
+    id value=self.configuration[@"AutoFitWidth"];
+    if(![value isKindOfClass:NSNumber.class])return 0;
+    NSInteger width=[value integerValue];
+    return (width>0&&width<=8192)?width:0;
+}
+- (NSInteger)autoFitHeight {
+    id value=self.configuration[@"AutoFitHeight"];
+    if(![value isKindOfClass:NSNumber.class])return 0;
+    NSInteger height=[value integerValue];
+    return (height>0&&height<=8192)?height:0;
+}
+- (BOOL)modernHTTPSEnabled {
+    id value=self.configuration[@"ModernHTTPSEnabled"];
+    if([value isKindOfClass:NSNumber.class])return [value boolValue];
+    return self.windowsGuest&&VIMWindowsCapabilitiesForConfiguration(self.guest,self.configuration).requiresLegacyModernHTTPS;
+}
+- (NSURL *)tpmDirectoryURL {
+    return [[self.URL URLByAppendingPathComponent:@"State" isDirectory:YES]
+            URLByAppendingPathComponent:@"tpm" isDirectory:YES];
+}
+- (NSURL *)tpmStateFileURL {
+    return [self.tpmDirectoryURL URLByAppendingPathComponent:@"tpm2-00.permall"];
+}
+- (BOOL)tpmEnabled {
+    return self.windowsGuest&&VIMWindowsTPMEnabled(self.guest,self.configuration);
+}
+- (BOOL)hasInitializedTPMState {
+    struct stat st;
+    if(lstat(self.tpmStateFileURL.fileSystemRepresentation,&st)!=0)return NO;
+    return S_ISREG(st.st_mode)&&st.st_size>0;
+}
+- (BOOL)relativeMouseRawInputEnabled {
+    id value=self.editableConfiguration[@"RelativeMouseRawInput"];
+    return [value isKindOfClass:NSNumber.class]?[value boolValue]:YES;
+}
+- (NSString *)dismissedGuestToolsVersion {
+    id value=self.configuration[@"DismissedGuestToolsVersion"];
+    return ([value isKindOfClass:NSString.class]&&[value length]>0)?value:nil;
+}
+- (BOOL)guestToolsFirstRunPromptDismissed {
+    id value=self.editableConfiguration[@"GuestToolsFirstRunPromptDismissed"];
+    return [value isKindOfClass:NSNumber.class]?[value boolValue]:NO;
+}
++ (NSString *)resolvedQemuImgPath {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *bundled=[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Runtime/bin/qemu-img"].path;
+    if(bundled.length&&[fm isExecutableFileAtPath:bundled])return bundled;
+    NSString *root=VIMMachineDevelopmentSourceRoot();
+    if(root.length) {
+        NSString *runtimeDir=[NSDictionary dictionaryWithContentsOfFile:[root stringByAppendingPathComponent:@"Build/RuntimeLocation.plist"]][@"Directory"];
+        NSMutableArray<NSString *> *candidates=[NSMutableArray array];
+        if([runtimeDir isKindOfClass:NSString.class]&&runtimeDir.length)
+            [candidates addObject:[runtimeDir stringByAppendingPathComponent:@"qemu-img"]];
+        [candidates addObject:[root stringByAppendingPathComponent:@"Build/QEMU-arm64/qemu-img"]];
+        [candidates addObject:[root stringByAppendingPathComponent:@"Build/qemu/build-arm64-pvg/qemu-img"]];
+        for(NSString *candidate in candidates)
+            if([fm isExecutableFileAtPath:candidate])return candidate;
+    }
+    return nil;
+}
++ (NSURL *)resolvedQemuImgURL {
+    NSString *path=[self resolvedQemuImgPath];
+    return path.length?[NSURL fileURLWithPath:path]:nil;
+}
 - (BOOL)preMetalGuest {return VIMGuestUsesOpenGLDesktop(self.guest);}
 - (BOOL)passthroughOpenGLEnabled {
     id choice=self.configuration[@"PassthroughOpenGLEnabled"]?:self.configuration[@"LegacyDirectGLBridge"];
@@ -678,6 +862,59 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
     machine->_validatedData = data;
     (void)machine.diskCapacityBytes; // Warm on the library's background scan.
     return machine;
+}
+static BOOL InstallerIsMissing(NSURL *URL) {
+    struct stat media;
+    return URL&&lstat(URL.fileSystemRepresentation,&media)&&errno==ENOENT;
+}
+- (NSURL *)sharedInstallerURL {
+    NSString *installer=self.configuration[@"InstallerMedia"];
+    if(!installer.length||![self.configuration[@"InstallerMediaShared"] boolValue])return nil;
+    NSURL *original=[NSURL fileURLWithPath:installer];
+    if(!InstallerIsMissing(original))return original;
+    NSURL *mediaDirectory=original.URLByDeletingLastPathComponent;
+    NSURL *attempt=mediaDirectory.URLByDeletingLastPathComponent;
+    NSURL *machines=self.URL.URLByDeletingLastPathComponent;
+    if(![machines.lastPathComponent isEqual:@"Machines"]||
+       ![attempt.URLByDeletingLastPathComponent.lastPathComponent isEqual:@"Installers"]||
+       ![mediaDirectory.lastPathComponent isEqual:@"Media"]||![[NSUUID alloc] initWithUUIDString:attempt.lastPathComponent]||
+       ![@[@"Installer.iso",@"Installer.img"] containsObject:original.lastPathComponent])return original;
+
+    NSDictionary *owner=[NSDictionary dictionaryWithContentsOfURL:[self.URL URLByAppendingPathComponent:@"Installation/Ownership.plist"]];
+    NSURL *root=[VIMLibraryLocation installersURLForMachines:machines];
+    NSURL *candidate=[root URLByAppendingPathComponent:[NSString pathWithComponents:@[attempt.lastPathComponent,@"Media",original.lastPathComponent]]];
+    struct stat media;
+    if([owner[@"MachineIdentifier"] isEqual:self.configuration[@"Identifier"]]&&[owner[@"Media"] isEqual:installer]&&
+       [candidate.path isEqual:candidate.URLByResolvingSymlinksInPath.path]&&
+       !lstat(candidate.fileSystemRepresentation,&media)&&S_ISREG(media.st_mode)&&
+       [owner[@"Size"] isKindOfClass:NSNumber.class]&&media.st_size==[owner[@"Size"] longLongValue])return candidate;
+    return original;
+}
+- (BOOL)missingSharedInstaller {
+    return InstallerIsMissing(self.sharedInstallerURL);
+}
+- (BOOL)detachMissingSharedInstaller:(NSError **)error {
+    NSURL *lock=[self.URL URLByAppendingPathComponent:@"State/Session.lock"];
+    int fd=open(lock.fileSystemRepresentation,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
+    struct stat info;
+    if(fd<0||fstat(fd,&info)||!S_ISREG(info.st_mode)||info.st_nlink!=1||flock(fd,LOCK_EX|LOCK_NB)) {
+        if(fd>=0)close(fd);
+        return Fail(error,VIMLocalized(@"vimmachine.stop-before-detaching-installer", @"Shut down this virtual machine before detaching its installer."));
+    }
+    int edit=ConfigurationLock(self.URL,error);if(edit<0){close(fd);return NO;}
+    @try {
+        VIMMachine *fresh=[VIMMachine loadURL:self.URL error:error];if(!fresh)return NO;
+        if(![fresh.configuration[@"Identifier"] isEqual:self.configuration[@"Identifier"]]||
+           ![fresh.configuration[@"InstallerMedia"] isEqual:self.configuration[@"InstallerMedia"]]||!fresh.missingSharedInstaller)
+            return Fail(error,VIMLocalized(@"vimmachine.installer-reference-changed", @"The installer is available or its reference changed. Refresh the library and try again."));
+        NSMutableDictionary *config=[fresh.configuration mutableCopy];
+        [config removeObjectsForKeys:@[@"InstallerMedia",@"InstallerMediaKind",@"InstallerMediaShared"]];
+        NSData *data=WritePlist(config,[self.URL URLByAppendingPathComponent:@"Machine.plist"],error);
+        if(!data)return NO;
+        _validatedData=data;
+        _validatedBase=_configuration=[config copy];
+        return YES;
+    } @finally {close(edit);close(fd);}
 }
 - (BOOL)firmwareSelectsInstaller {
     if(self.windowsGuest)return NO;
@@ -929,6 +1166,262 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     if ([self applyPendingChanges:&failure]) return YES;
     if (error) *error = failure.userInfo[@"RetryMachine"] ? failure : PublicationWarning(self, @"Name", failure, nil);
     return NO;
+}
+- (NSURL *)movePackageToDirectory:(NSURL *)destinationDirectory error:(NSError **)error {
+    NSNumber *isDir=nil;
+    if(!destinationDirectory.isFileURL||![destinationDirectory getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:error]||!isDir.boolValue) {
+        Fail(error,VIMLocalized(@"vimmachine.move-invalid-destination", @"The selected destination is not a valid folder."));
+        return nil;
+    }
+    NSFileManager *fm=NSFileManager.defaultManager;
+    destinationDirectory=destinationDirectory.URLByResolvingSymlinksInPath;
+    NSURL *oldURL=self.URL.URLByResolvingSymlinksInPath;
+    if([destinationDirectory.path isEqual:oldURL.path]||[destinationDirectory.path hasPrefix:[oldURL.path stringByAppendingString:@"/"]]) {
+        Fail(error,VIMLocalized(@"vimmachine.move-inside-self", @"A virtual machine can’t be moved inside itself."));
+        return nil;
+    }
+    if([destinationDirectory.path isEqual:oldURL.URLByDeletingLastPathComponent.URLByResolvingSymlinksInPath.path])return oldURL;
+    NSURL *destinationURL=[destinationDirectory URLByAppendingPathComponent:oldURL.lastPathComponent];
+    if([fm fileExistsAtPath:destinationURL.path]) {
+        Fail(error,[NSString stringWithFormat:VIMLocalized(@"vimmachine.move-destination-exists", @"An item named “%@” already exists in the destination folder."),oldURL.lastPathComponent]);
+        return nil;
+    }
+    NSURL *lockURL=[oldURL URLByAppendingPathComponent:@"State/Session.lock"];
+    int sessionFD=open(lockURL.fileSystemRepresentation,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
+    struct stat lockInfo;
+    if(sessionFD<0||fstat(sessionFD,&lockInfo)||!S_ISREG(lockInfo.st_mode)||lockInfo.st_nlink!=1||flock(sessionFD,LOCK_EX|LOCK_NB)) {
+        if(sessionFD>=0)close(sessionFD);
+        Fail(error,VIMLocalized(@"vimmachine.stop-before-moving", @"Shut down this virtual machine before moving it."));
+        return nil;
+    }
+    int configFD=ConfigurationLock(oldURL,error);
+    if(configFD<0){close(sessionFD);return nil;}
+    __block BOOL locksOpen=YES;
+    void (^releaseLocks)(void)=^{
+        if(!locksOpen)return;
+        locksOpen=NO;
+        close(configFD);
+        close(sessionFD);
+    };
+    @try {
+        NSDictionary *base=[self latestBase:error];
+        if(!base)return nil;
+        struct stat srcStat,dstStat;
+        if(stat(oldURL.fileSystemRepresentation,&srcStat)!=0||stat(destinationDirectory.fileSystemRepresentation,&dstStat)!=0) {
+            Fail(error,VIMLocalized(@"vimmachine.move-invalid-destination", @"The selected destination is not a valid folder."));
+            return nil;
+        }
+        BOOL sameVolume=(srcStat.st_dev==dstStat.st_dev);
+        if(sameVolume) {
+            if(![fm moveItemAtURL:oldURL toURL:destinationURL error:error])return nil;
+            releaseLocks();
+        } else {
+            uint64_t totalSize=0;
+            NSDirectoryEnumerator *enumerator=[fm enumeratorAtURL:oldURL
+                includingPropertiesForKeys:@[NSURLIsRegularFileKey,NSURLTotalFileAllocatedSizeKey,NSURLFileSizeKey]
+                options:0 errorHandler:nil];
+            for(NSURL *file in enumerator) {
+                NSNumber *reg=nil;[file getResourceValue:&reg forKey:NSURLIsRegularFileKey error:nil];
+                if(!reg.boolValue)continue;
+                NSNumber *sz=nil;[file getResourceValue:&sz forKey:NSURLTotalFileAllocatedSizeKey error:nil];
+                if(!sz)[file getResourceValue:&sz forKey:NSURLFileSizeKey error:nil];
+                totalSize+=sz.unsignedLongLongValue;
+            }
+            BOOL spaceOK=NO;
+            uint64_t freeBytes=VIMAvailableCapacityAtDirectory(destinationDirectory,&spaceOK);
+            uint64_t required=totalSize+(256ULL<<20);
+            if(spaceOK&&freeBytes<required) {
+                Fail(error,[NSString stringWithFormat:VIMLocalized(@"vimmachine.move-insufficient-space", @"The destination drive needs at least %@ of available space to move this virtual machine."),
+                    [NSByteCountFormatter stringFromByteCount:(long long)required countStyle:NSByteCountFormatterCountStyleFile]]);
+                return nil;
+            }
+            NSData *originalPlist=[NSData dataWithContentsOfURL:[oldURL URLByAppendingPathComponent:@"Machine.plist"] options:0 error:error];
+            if(!originalPlist)return nil;
+            NSString *diskRel=base[@"Disk"];
+            struct stat originalDiskStat;
+            BOOL hasOriginalDisk=[diskRel isKindOfClass:NSString.class]&&diskRel.length&&
+                stat([oldURL URLByAppendingPathComponent:diskRel].fileSystemRepresentation,&originalDiskStat)==0&&S_ISREG(originalDiskStat.st_mode);
+            NSURL *stagingURL=[destinationDirectory URLByAppendingPathComponent:[NSString stringWithFormat:@".%@.moving",NSUUID.UUID.UUIDString]];
+            if(![fm copyItemAtURL:oldURL toURL:stagingURL error:error]) {
+                [fm removeItemAtURL:stagingURL error:nil];
+                return nil;
+            }
+            // Verify copied package metadata and primary disk size before publishing.
+            NSData *copiedPlist=[NSData dataWithContentsOfURL:[stagingURL URLByAppendingPathComponent:@"Machine.plist"] options:0 error:nil];
+            BOOL verified=[copiedPlist isEqualToData:originalPlist]&&RegularDirectory([stagingURL URLByAppendingPathComponent:@"State"]);
+            if(verified&&hasOriginalDisk) {
+                NSURL *copiedDisk=[[stagingURL URLByAppendingPathComponent:diskRel] URLByResolvingSymlinksInPath];
+                struct stat copiedDiskStat;
+                verified=[copiedDisk.path hasPrefix:[stagingURL.URLByResolvingSymlinksInPath.path stringByAppendingString:@"/"]]&&
+                    stat(copiedDisk.fileSystemRepresentation,&copiedDiskStat)==0&&S_ISREG(copiedDiskStat.st_mode)&&
+                    copiedDiskStat.st_size==originalDiskStat.st_size;
+            }
+            if(!verified) {
+                [fm removeItemAtURL:stagingURL error:nil];
+                Fail(error,VIMLocalized(@"vimmachine.move-verification-failed", @"The copied virtual machine could not be verified. The original package was left unchanged."));
+                return nil;
+            }
+            if([fm fileExistsAtPath:destinationURL.path]||![fm moveItemAtURL:stagingURL toURL:destinationURL error:error]) {
+                [fm removeItemAtURL:stagingURL error:nil];
+                if(error&&!*error)Fail(error,[NSString stringWithFormat:VIMLocalized(@"vimmachine.move-destination-exists", @"An item named “%@” already exists in the destination folder."),oldURL.lastPathComponent]);
+                return nil;
+            }
+            // Rename the still-locked source out of the library before removing
+            // it. Partial cleanup must never delete the verified destination.
+            NSURL *retiredURL=[oldURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:
+                [NSString stringWithFormat:@".%@.moved",NSUUID.UUID.UUIDString]];
+            if(![fm moveItemAtURL:oldURL toURL:retiredURL error:error]) return nil;
+            releaseLocks();
+            NSError *removeError=nil;
+            if(![fm removeItemAtURL:retiredURL error:&removeError])
+                NSLog(@"Could not finish removing moved VM at %@: %@",retiredURL.path,removeError);
+        }
+        NSURL *finalURL=destinationURL.URLByResolvingSymlinksInPath;
+        _URL=finalURL;
+        RelocatedPackage(oldURL,finalURL,self.configuration[@"Identifier"]);
+        return finalURL;
+    } @finally {
+        releaseLocks();
+    }
+}
+- (BOOL)resizePrimaryDiskToGiB:(NSUInteger)newSizeGiB qemuImgPath:(NSString *)qemuImgPath error:(NSError **)error {
+    if(newSizeGiB==0||newSizeGiB>2048) {
+        return Fail(error,VIMLocalized(@"vimmachine.resize-invalid-size", @"Choose a disk size up to 2048 GB."));
+    }
+    NSString *toolPath=qemuImgPath.length?qemuImgPath:[VIMMachine resolvedQemuImgPath];
+    if(!toolPath.length||![NSFileManager.defaultManager isExecutableFileAtPath:toolPath]) {
+        return Fail(error,VIMLocalized(@"creation.missing-qemu-img-runtime", @"The qemu-img disk tool is missing from the application runtime."));
+    }
+    NSURL *lockURL=[self.URL URLByAppendingPathComponent:@"State/Session.lock"];
+    int sessionFD=open(lockURL.fileSystemRepresentation,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
+    struct stat lockInfo;
+    if(sessionFD<0||fstat(sessionFD,&lockInfo)||!S_ISREG(lockInfo.st_mode)||lockInfo.st_nlink!=1||flock(sessionFD,LOCK_EX|LOCK_NB)) {
+        if(sessionFD>=0)close(sessionFD);
+        return Fail(error,VIMLocalized(@"vimmachine.stop-before-resizing", @"Shut down this virtual machine before resizing its disk."));
+    }
+    int configFD=ConfigurationLock(self.URL,error);
+    if(configFD<0){close(sessionFD);return NO;}
+    NSString *identifier=nil;
+    BOOL resized=NO;
+    @try {
+        NSDictionary *base=[self latestBase:error];
+        if(!base)return NO;
+        identifier=base[@"Identifier"];
+        NSString *diskRel=base[@"Disk"];
+        if(![diskRel isKindOfClass:NSString.class]||!diskRel.length||diskRel.isAbsolutePath) {
+            return Fail(error,VIMLocalized(@"vimmachine.resize-disk-missing", @"This virtual machine’s disk image is missing or not a valid QCOW2 disk."));
+        }
+        NSURL *diskURL=[[self.URL URLByAppendingPathComponent:diskRel] URLByResolvingSymlinksInPath];
+        if(![diskURL.path hasPrefix:[self.URL.URLByResolvingSymlinksInPath.path stringByAppendingString:@"/"]]) {
+            return Fail(error,VIMLocalized(@"vimmachine.resize-disk-missing", @"This virtual machine’s disk image is missing or not a valid QCOW2 disk."));
+        }
+        BOOL validQCOW2=NO;
+        uint64_t actualBytes=VIMReadQCOW2VirtualSize(diskURL,&validQCOW2);
+        if(!validQCOW2||actualBytes==0) {
+            return Fail(error,VIMLocalized(@"vimmachine.resize-disk-missing", @"This virtual machine’s disk image is missing or not a valid QCOW2 disk."));
+        }
+        uint64_t recordedBytes=0;
+        NSNumber *recorded=base[@"DiskGiB"];
+        if([recorded isKindOfClass:NSNumber.class]&&recorded.doubleValue>0&&recorded.doubleValue<=1048576)
+            recordedBytes=(uint64_t)(recorded.doubleValue*(1ULL<<30));
+        uint64_t currentBytes=MAX(actualBytes,recordedBytes);
+        uint64_t targetBytes=(uint64_t)newSizeGiB<<30;
+        if(targetBytes<=currentBytes) {
+            return Fail(error,VIMLocalized(@"vimmachine.resize-must-be-larger", @"Virtual disks can only be enlarged. Choose a size larger than the current disk capacity."));
+        }
+        NSDictionary *snapPlist=[NSDictionary dictionaryWithContentsOfURL:[self.URL URLByAppendingPathComponent:@"State/Snapshots.plist"]];
+        NSArray *recordedSnaps=[snapPlist[@"Snapshots"] isKindOfClass:NSArray.class]?snapPlist[@"Snapshots"]:nil;
+        if(recordedSnaps.count>0) {
+            return Fail(error,VIMLocalized(@"vimmachine.resize-has-snapshots", @"Delete all snapshots before resizing this virtual disk."));
+        }
+        NSURL *toolURL=[NSURL fileURLWithPath:toolPath];
+        NSData *outData=nil,*errData=nil;
+        int status=0;
+        if(!VIMRunToolCapturingOutput(toolURL,@[@"snapshot",@"-l",diskURL.path],&outData,&errData,&status,error))return NO;
+        if(status!=0) {
+            NSString *detail=[[[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            return Fail(error,detail.length?detail:VIMLocalized(@"vimmachine.resize-failed", @"The virtual disk could not be resized."));
+        }
+        NSString *snapOutput=[[[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if(snapOutput.length>0) {
+            return Fail(error,VIMLocalized(@"vimmachine.resize-has-snapshots", @"Delete all snapshots before resizing this virtual disk."));
+        }
+        outData=nil;errData=nil;status=0;
+        if(!VIMRunToolCapturingOutput(toolURL,@[@"resize",@"-f",@"qcow2",diskURL.path,[NSString stringWithFormat:@"%luG",(unsigned long)newSizeGiB]],&outData,&errData,&status,error))return NO;
+        if(status!=0) {
+            NSString *detail=[[[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if(!detail.length)detail=[[[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            return Fail(error,detail.length?detail:VIMLocalized(@"vimmachine.resize-failed", @"The virtual disk could not be resized."));
+        }
+        uint64_t updatedBytes=VIMReadQCOW2VirtualSize(diskURL,&validQCOW2);
+        if(!validQCOW2||updatedBytes!=targetBytes) {
+            return Fail(error,VIMLocalized(@"vimmachine.resize-failed", @"The virtual disk could not be resized."));
+        }
+        NSMutableDictionary *config=[base mutableCopy];
+        config[@"DiskGiB"]=@(newSizeGiB);
+        NSData *data=WritePlist(config,[self.URL URLByAppendingPathComponent:@"Machine.plist"],error);
+        if(!data)return NO;
+        _validatedData=data;
+        _validatedBase=_configuration=[config copy];
+        _cachedDiskCapacity=@(targetBytes);
+        resized=YES;
+    } @finally {
+        close(configFD);
+        close(sessionFD);
+    }
+    if(resized&&identifier.length) {
+        NSDictionary *info=@{@"Identifier":identifier,@"Keys":[NSSet setWithObject:@"DiskGiB"],
+                             @"Changes":@{@"DiskGiB":@(newSizeGiB)},@"Published":@YES};
+        void (^notify)(void)=^{
+            [NSNotificationCenter.defaultCenter postNotificationName:VIMMachineSettingsChanged object:self userInfo:info];
+        };
+        if(NSThread.isMainThread)notify();
+        else dispatch_async(dispatch_get_main_queue(),notify);
+    }
+    return resized;
+}
+- (BOOL)resetTPMState:(NSError **)error {
+    if(error)*error=nil;
+    if(!RegularDirectory(self.URL)||!RegularDirectory([self.URL URLByAppendingPathComponent:@"State"])) {
+        return Fail(error,VIMLocalized(@"ui.this-mac-s-state-folder-is-missing-or-is-not-a-regular", @"This virtual machine’s State folder is missing or is not a regular folder."));
+    }
+    NSURL *lockURL=[self.URL URLByAppendingPathComponent:@"State/Session.lock"];
+    int sessionFD=open(lockURL.fileSystemRepresentation,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
+    struct stat lockInfo;
+    if(sessionFD<0||fstat(sessionFD,&lockInfo)||!S_ISREG(lockInfo.st_mode)||lockInfo.st_nlink!=1||flock(sessionFD,LOCK_EX|LOCK_NB)) {
+        if(sessionFD>=0)close(sessionFD);
+        return Fail(error,VIMLocalized(@"library.shut-down-the-virtual-mac-and-close-any-other-virtual", @"Shut down the virtual machine and close any other ChimeraVM session using it, then try again."));
+    }
+    int configFD=ConfigurationLock(self.URL,error);
+    if(configFD<0){close(sessionFD);return NO;}
+    @try {
+        if (![self latestBase:error]) return NO;
+        NSURL *tpmDir=self.tpmDirectoryURL;
+        struct stat dirStat;
+        if(lstat(tpmDir.fileSystemRepresentation,&dirStat)!=0) {
+            if(errno==ENOENT)return YES;
+            if(error)*error=[NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+            return NO;
+        }
+        if(!S_ISDIR(dirStat.st_mode)) {
+            if(error)*error=[NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTDIR userInfo:nil];
+            return NO;
+        }
+        NSArray<NSURL *> *targets=@[
+            self.tpmStateFileURL,
+            [tpmDir URLByAppendingPathComponent:@".lock"],
+        ];
+        for(NSURL *target in targets) {
+            if(unlink(target.fileSystemRepresentation)!=0&&errno!=ENOENT) {
+                if(error)*error=[NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+                return NO;
+            }
+        }
+        return YES;
+    } @finally {
+        close(configFD);
+        close(sessionFD);
+    }
 }
 - (BOOL)saveAutomaticSetup:(NSDictionary *)profile error:(NSError **)error {
     if(![VIMAutomaticSetup supportsGuest:self.guest]||![self.configuration[@"InstallState"] isEqual:@"installing"]||
@@ -1446,8 +1939,31 @@ static NSError *SupersededError(NSString *key, NSError *issue) {
     }
     NSMutableDictionary *config = [base mutableCopy];
     [config addEntriesFromDictionary:changes];
-    if (changes[@"WindowsFirmware"]) {
-        config[@"FirmwareSource"] = [changes[@"WindowsFirmware"] isEqual:@"bios"] ? @"seabios" : @"ovmf";
+    if (changes[@"WindowsFirmware"] || changes[@"DiskBus"]) {
+        BOOL profile = config[@"GuestBuild"] || config[@"GuestVersion"] || config[@"MachineChipset"];
+        BOOL uefi = VIMWindowsUsesUEFI(config[@"Guest"], config);
+        if (changes[@"WindowsFirmware"]) {
+            // Keep legacy readers' generic OVMF alias while distinguishing
+            // IA32 and x64 in new profile packages.
+            config[@"FirmwareSource"] = profile ? VIMWindowsFirmwareSource(config[@"Guest"], config)
+                                                : (uefi ? @"ovmf" : @"seabios");
+        }
+        if (profile) {
+            NSString *bus = config[@"DiskBus"] ?: config[@"StorageBus"];
+            if ((uefi && [bus isEqual:@"ide"]) || (!uefi && [bus isEqual:@"nvme"])) {
+                config[@"DiskBus"] = @"ahci";
+            }
+            if (changes[@"WindowsFirmware"] || [changes[@"DiskBus"] isEqual:@"ide"]) {
+                [config removeObjectForKey:@"MachineChipset"];
+                config[@"MachineChipset"] = VIMWindowsChipset(config[@"Guest"], config);
+            }
+            if (config[@"DiskBus"]) config[@"StorageBus"] = config[@"DiskBus"];
+        }
+    }
+    if (changes[@"NeptuneBackend"]) config[@"VirtIOGPUBackend"] = changes[@"NeptuneBackend"];
+    if (changes[@"VirtIOGPUBackend"]) {
+        if ([changes[@"VirtIOGPUBackend"] isEqual:@"auto"]) [config removeObjectForKey:@"NeptuneBackend"];
+        else config[@"NeptuneBackend"] = changes[@"VirtIOGPUBackend"];
     }
     if (launch) {
         NSMutableArray *missing = [NSMutableArray array];
@@ -1830,6 +2346,152 @@ static NSError *SupersededError(NSString *key, NSError *issue) {
             [self.URL URLByAppendingPathComponent:@"State/Install.plist"],error);
     } @finally {flock(fd,LOCK_UN);close(fd);}
 }
+static void VIMRemoveWindowsExpressStateMedia(NSURL *machineURL) {
+    // Delete only the two regular files we create, never a directory or a
+    // resolved symlink target provided through a package's media references.
+    for (NSString *name in @[@"State/express-setup.iso", @"State/express-floppy.img"]) {
+        NSURL *file = [machineURL URLByAppendingPathComponent:name];
+        struct stat info;
+        if (!lstat(file.fileSystemRepresentation, &info) && S_ISREG(info.st_mode)) unlink(file.fileSystemRepresentation);
+    }
+}
+- (BOOL)retireWindowsExpressMedia:(NSError **)error {
+    if (!self.windowsGuest || !self.URL.isFileURL) return YES;
+    int fd = ConfigurationLock(self.URL, error);
+    if (fd < 0) return NO;
+    @try {
+        NSDictionary *latest = [self latestBase:error];
+        if (!latest) return NO;
+        id oldISO = latest[@"ExpressSetupISO"];
+        id oldFloppy = latest[@"ExpressFloppy"];
+        if (oldISO || oldFloppy) {
+            NSMutableDictionary *updated = [latest mutableCopy];
+            [updated removeObjectForKey:@"ExpressSetupISO"];
+            [updated removeObjectForKey:@"ExpressFloppy"];
+            if (!Save(updated, [self.URL URLByAppendingPathComponent:@"Machine.plist"], error)) return NO;
+            _configuration = [updated copy];
+        }
+        VIMRemoveWindowsExpressStateMedia(self.URL);
+        return YES;
+    } @finally {
+        flock(fd, LOCK_UN);
+        close(fd);
+    }
+}
+- (BOOL)completeWindowsExpressInstallAndEjectInstallerISOMatchingPath:(nullable NSString *)canonicalInstallerPath
+                                                 didEjectInstallerISO:(nullable BOOL *)outDidEject
+                                                                error:(NSError **)error {
+    if (outDidEject) *outDidEject = NO;
+    if (!self.windowsGuest || !self.URL.isFileURL) return YES;
+    BOOL ejected = NO;
+    NSString *identifier = nil;
+    int fd = ConfigurationLock(self.URL, error);
+    if (fd < 0) return NO;
+    @try {
+        NSDictionary *latest = [self latestBase:error];
+        if (!latest) return NO;
+        BOOL isExpress = [latest[@"InstallState"] isEqual:@"express-installing"];
+        id oldISO = latest[@"ExpressSetupISO"];
+        id oldFloppy = latest[@"ExpressFloppy"];
+        id curOptical = latest[@"OpticalMedia"];
+        BOOL shouldEjectOptical = NO;
+        if (isExpress && canonicalInstallerPath.length > 0 &&
+            [curOptical isKindOfClass:NSString.class] && [(NSString *)curOptical length] > 0) {
+            NSString *curCanon = [[NSURL fileURLWithPath:(NSString *)curOptical] URLByResolvingSymlinksInPath].path;
+            NSString *targetCanon = [[NSURL fileURLWithPath:canonicalInstallerPath] URLByResolvingSymlinksInPath].path;
+            if (curCanon.length > 0 && [curCanon isEqualToString:targetCanon]) {
+                shouldEjectOptical = YES;
+            }
+        }
+        if (!isExpress && !oldISO && !oldFloppy && !shouldEjectOptical) return YES;
+        NSMutableDictionary *updated = [latest mutableCopy];
+        if (isExpress) updated[@"InstallState"] = @"installed";
+        [updated removeObjectForKey:@"ExpressSetupISO"];
+        [updated removeObjectForKey:@"ExpressFloppy"];
+        if (shouldEjectOptical) {
+            [updated removeObjectForKey:@"OpticalMedia"];
+            ejected = YES;
+        }
+        if (!Save(updated, [self.URL URLByAppendingPathComponent:@"Machine.plist"], error)) return NO;
+        _configuration = [updated copy];
+        identifier = [updated[@"Identifier"] isKindOfClass:NSString.class] ? updated[@"Identifier"] : nil;
+        VIMRemoveWindowsExpressStateMedia(self.URL);
+    } @finally {
+        flock(fd, LOCK_UN);
+        close(fd);
+    }
+    if (outDidEject) *outDidEject = ejected;
+    if (ejected && identifier.length) {
+        NSDictionary *info = @{
+            @"Identifier": identifier,
+            @"Keys": [NSSet setWithObject:@"OpticalMedia"],
+            @"Changes": @{@"OpticalMedia": NSNull.null},
+            @"Published": @YES,
+        };
+        void (^notify)(void) = ^{
+            [NSNotificationCenter.defaultCenter postNotificationName:VIMMachineSettingsChanged object:self userInfo:info];
+        };
+        if (NSThread.isMainThread) notify();
+        else dispatch_async(dispatch_get_main_queue(), notify);
+    }
+    return YES;
+}
+- (BOOL)completeWindowsExpressInstall:(NSError **)error {
+    return [self completeWindowsExpressInstallAndEjectInstallerISOMatchingPath:nil
+                                                          didEjectInstallerISO:NULL
+                                                                         error:error];
+}
+- (BOOL)abandonWindowsExpressInstallPurgeMedia:(BOOL)purgeMedia error:(NSError **)error {
+    if (!self.windowsGuest || !self.URL.isFileURL) return YES;
+    int fd = ConfigurationLock(self.URL, error);
+    if (fd < 0) return NO;
+    @try {
+        NSDictionary *latest = [self latestBase:error];
+        if (!latest) return NO;
+        BOOL isExpress = [latest[@"InstallState"] isEqual:@"express-installing"];
+        id oldISO = latest[@"ExpressSetupISO"];
+        id oldFloppy = latest[@"ExpressFloppy"];
+        NSMutableDictionary *updated = [latest mutableCopy];
+        BOOL changed = NO;
+        if (isExpress) {
+            updated[@"InstallState"] = @"installed";
+            changed = YES;
+        }
+        if (purgeMedia && (oldISO || oldFloppy)) {
+            [updated removeObjectForKey:@"ExpressSetupISO"];
+            [updated removeObjectForKey:@"ExpressFloppy"];
+            changed = YES;
+        }
+        // P1-6: Abandoning Express mode NEVER auto-ejects Slot 0 OpticalMedia.
+        if (changed) {
+            if (!Save(updated, [self.URL URLByAppendingPathComponent:@"Machine.plist"], error)) return NO;
+            _configuration = [updated copy];
+        }
+        if (purgeMedia) {
+            VIMRemoveWindowsExpressStateMedia(self.URL);
+        }
+        NSURL *stateURL = self.expressInstallStateURL;
+        NSData *stateData = [NSData dataWithContentsOfURL:stateURL];
+        if (stateData.length > 0) {
+            id parsed = [NSPropertyListSerialization propertyListWithData:stateData options:NSPropertyListMutableContainersAndLeaves format:NULL error:NULL];
+            if ([parsed isKindOfClass:NSMutableDictionary.class]) {
+                NSMutableDictionary *st = (NSMutableDictionary *)parsed;
+                st[@"UserDismissedOverlay"] = @YES;
+                st[@"ManualTakeover"] = @YES;
+                NSISO8601DateFormatter *fmt = [NSISO8601DateFormatter new];
+                st[@"LastUpdatedUTC"] = [fmt stringFromDate:NSDate.date] ?: @"";
+                (void)Save(st, stateURL, nil);
+            }
+        }
+        return YES;
+    } @finally {
+        flock(fd, LOCK_UN);
+        close(fd);
+    }
+}
+- (BOOL)abandonWindowsExpressInstall:(NSError **)error {
+    return [self abandonWindowsExpressInstallPurgeMedia:YES error:error];
+}
 + (instancetype)importDisk:(NSURL *)disk guest:(NSString *)guest name:(NSString *)name
     library:(NSURL *)library firmware:(NSURL *)firmware nvram:(NSURL *)nvram
     bootMedia:(NSURL *)bootMedia qemuImage:(NSURL *)qemuImage error:(NSError **)error {
@@ -2000,14 +2662,35 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     installerISO:(NSURL *)installerISO firmwareMode:(NSString *)mode imageIndex:(NSUInteger)imageIndex
     library:(NSURL *)library qemuImage:(NSURL *)qemuImage progress:(VIMWindowsDeploymentProgress)progress
     error:(NSError **)error {
+    return [self createWindowsGuest:guest name:name diskGiB:diskGiB cores:cores memoryMiB:memoryMiB
+        diskBus:diskBus installerISO:installerISO firmwareMode:mode imageIndex:imageIndex options:nil
+        library:library qemuImage:qemuImage progress:progress error:error];
+}
++ (instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB installerISO:(NSURL *)installerISO
+    options:(NSDictionary<NSString *, id> *)options
+    library:(NSURL *)library qemuImage:(NSURL *)qemuImage error:(NSError **)error {
+    NSString *mode=options[@"WindowsFirmware"]?:VIMWindowsFirmwareMode(options,guest);
+    NSString *bus=options[@"DiskBus"]?:options[@"StorageBus"];
+    return [self createWindowsGuest:guest name:name diskGiB:diskGiB cores:cores memoryMiB:memoryMiB
+        diskBus:bus installerISO:installerISO firmwareMode:mode imageIndex:0 options:options?:@{}
+        library:library qemuImage:qemuImage progress:nil error:error];
+}
++ (instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB diskBus:(NSString *)diskBus
+    installerISO:(NSURL *)installerISO firmwareMode:(NSString *)mode imageIndex:(NSUInteger)imageIndex
+    options:(NSDictionary<NSString *,id> *)options library:(NSURL *)library qemuImage:(NSURL *)qemuImage
+    progress:(VIMWindowsDeploymentProgress)progress error:(NSError **)error {
+    if(!mode)mode=VIMWindowsFirmwareMode(options,guest);
+    if(!diskBus)diskBus=options[@"DiskBus"]?:options[@"StorageBus"];
     if(![VIMWindowsFirmwareModes() containsObject:mode] ||
        (imageIndex && (!installerISO || (VIMIsXPWindowsGuest(guest) && ![mode isEqual:@"bios"])))) {
         Fail(error,@"Select compatible Windows media and firmware.");return nil;
     }
-    if(!VIMIsWindowsGuest(guest)||!NameValid(name)||diskGiB<20||diskGiB>2048||!library.isFileURL) {
-        Fail(error,@"Choose a supported Windows version, a valid name, and a disk size from 20 to 2048 GB.");return nil;
+    if(!VIMIsWindowsGuest(guest)||!NameValid(name)||diskGiB<8||diskGiB>2048||!library.isFileURL) {
+        Fail(error,VIMLocalized(@"creation.windows-invalid-parameters", @"Choose a supported Windows version, a valid name, and a disk size from 8 to 2048 GB."));return nil;
     }
-    if(diskBus&&![@[@"ide",@"ahci",@"virtio",@"virtio-blk",@"nvme"] containsObject:diskBus]) {
+    if(diskBus&&![@[@"ide",@"ahci",@"virtio",@"virtio-blk",@"virtio-scsi",@"nvme"] containsObject:diskBus]) {
         Fail(error,@"Unsupported Windows disk controller.");return nil;
     }
     if([mode isEqual:@"bios"]&&[diskBus isEqual:@"nvme"]) {
@@ -2018,12 +2701,12 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     if(![fm createDirectoryAtURL:library withIntermediateDirectories:YES attributes:nil error:error])return nil;
     NSNumber *regular=nil;
     if(!qemuImage.isFileURL||![qemuImage.URLByResolvingSymlinksInPath getResourceValue:&regular forKey:NSURLIsRegularFileKey error:error]||!regular.boolValue) {
-        Fail(error,@"The qemu-img disk tool is missing from the application runtime.");return nil;
+        Fail(error,VIMLocalized(@"creation.missing-qemu-img-runtime", @"The qemu-img disk tool is missing from the application runtime."));return nil;
     }
     if(installerISO) {
         NSNumber *isoRegular=nil;
         if(!installerISO.isFileURL||![installerISO.URLByResolvingSymlinksInPath getResourceValue:&isoRegular forKey:NSURLIsRegularFileKey error:error]||!isoRegular.boolValue) {
-            Fail(error,@"The selected Windows ISO image could not be found.");return nil;
+            Fail(error,VIMLocalized(@"creation.windows-iso-not-found", @"The selected Windows ISO image could not be found."));return nil;
         }
     }
     NSString *identifier=NSUUID.UUID.UUIDString;
@@ -2034,6 +2717,16 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     for(NSString *folder in @[@"Disks",@"State",@"Logs"])
         if(!(ok=[fm createDirectoryAtURL:[stage URLByAppendingPathComponent:folder] withIntermediateDirectories:NO attributes:nil error:error]))break;
     NSURL *disk=[stage URLByAppendingPathComponent:@"Disks/System.qcow2"];
+    NSMutableDictionary *seed=[NSMutableDictionary new];
+    for(NSString *k in @[@"GuestArch",@"GuestVersion",@"GuestBuild",@"MachineChipset",@"StorageBus",
+                         @"NetworkAdapter",@"AudioDevice",@"WindowsGPU",@"FirmwareSource",
+                         @"WindowsVRAMMiB",@"SharedFolderBackend",@"TPMEnabled"]) {
+        if(options[k])seed[k]=options[k];
+    }
+    seed[@"WindowsFirmware"]=mode;
+    if(diskBus)seed[@"DiskBus"]=diskBus;
+    if(options)seed[@"GuestArch"]=VIMWindowsCanonicalArch(guest,seed);
+    VIMWindowsCapabilities defaultCaps=VIMWindowsCapabilitiesForConfiguration(guest,seed);
     BOOL isXP=VIMIsXPWindowsGuest(guest);
 #if defined(__arm64__)
     BOOL appleSilicon=YES;
@@ -2041,12 +2734,17 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
     BOOL appleSilicon=NO;
 #endif
     BOOL uefi=![mode isEqual:@"bios"];
-    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:(isXP?2:4),VIMMaximumProcessorCount(nil,appleSilicon)));
+    NSUInteger defaultCores=options?VIMWindowsDefaultCPUCount(guest,seed):(isXP?2:4);
+    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:defaultCores,VIMMaximumProcessorCount(nil,appleSilicon)));
     NSString *architecture=nil;
     BOOL mountISO=NO;
     if(ok) {
         if(imageIndex) {
             NSURL *helper=[qemuImage.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"vim-deploy"];
+            if(![fm isExecutableFileAtPath:helper.path]) {
+                NSString *sourceRoot=VIMMachineDevelopmentSourceRoot();
+                if(sourceRoot.length)helper=[NSURL fileURLWithPath:[sourceRoot stringByAppendingPathComponent:@"Build/ntdeploy/vim-deploy"]];
+            }
             NSURL *log=[stage URLByAppendingPathComponent:@"Logs/Deploy.log"];
             ok=RunWithProgress(helper,@[installerISO.path,@(imageIndex).stringValue,mode,
                 @(diskGiB).stringValue,disk.path,@"--cpus",@(clampedCores).stringValue],
@@ -2056,27 +2754,45 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
                 NSString *details=[NSString stringWithContentsOfURL:log encoding:NSUTF8StringEncoding error:nil];
                 if(details.length)Fail(error,[details substringFromIndex:details.length>1600?details.length-1600:0]);
             }
-        } else if(isXP) {
+        } else if(isXP&&!options[@"ExpressFloppyFile"]&&!options[@"ExpressSetupISOFile"]) {
             ok=CreateAlignedXPDisk(stage,qemuImage,diskGiB,disk,error);
+        } else if(VIMWindowsRequiresPrealignedMBR(guest,seed)) {
+            NSURL *seedFile=[stage URLByAppendingPathComponent:@"Disks/.mbr.raw"];
+            ok=VIMWindowsWriteAlignedFAT32SeedImage(diskGiB,seedFile,error);
+            if(ok) {
+                ok=Run(qemuImage,@[@"convert",@"-f",@"raw",@"-O",@"qcow2",seedFile.path,disk.path],
+                       [stage URLByAppendingPathComponent:@"Logs/CreateDisk.log"],error);
+            }
+            [fm removeItemAtURL:seedFile error:nil];
+            if(ok) {
+                ok=Run(qemuImage,@[@"resize",@"-f",@"qcow2",disk.path,[NSString stringWithFormat:@"%luG",(unsigned long)diskGiB]],
+                       [stage URLByAppendingPathComponent:@"Logs/ResizeDisk.log"],error);
+            }
         } else {
             ok=Run(qemuImage,@[@"create",@"-f",@"qcow2",disk.path,[NSString stringWithFormat:@"%luG",(unsigned long)diskGiB]],
                    [stage URLByAppendingPathComponent:@"Logs/CreateDisk.log"],error);
         }
     }
     if(!ok){[fm removeItemAtURL:stage error:nil];return nil;}
-    NSString *resolvedBus=diskBus.length?diskBus:(isXP?@"ide":@"ahci");
-    if(!diskBus.length&&uefi&&![mode isEqual:@"uefi32"]&&([guest isEqual:@"win10"]||[guest isEqual:@"win11"])&&![architecture isEqual:@"x86"]) {
+    if (architecture) {
+        seed[@"GuestArch"]=architecture;
+        defaultCaps=VIMWindowsCapabilitiesForConfiguration(guest,seed);
+    }
+    NSString *resolvedBus=diskBus.length?diskBus:(options?VIMWindowsStorageBus(guest,seed):(isXP?@"ide":@"ahci"));
+    if(!options&&!diskBus.length&&uefi&&![mode isEqual:@"uefi32"]&&([guest isEqual:@"win10"]||[guest isEqual:@"win11"])&&![architecture isEqual:@"x86"]) {
         resolvedBus=@"nvme";
     }
     NSUInteger maxWinMem=VIMMaximumMemoryMiB(@{@"Guest":guest},appleSilicon);
     NSUInteger clampedMemory=MAX((NSUInteger)(isXP?512:1024),MIN(memoryMiB?:(isXP?3072:4096),maxWinMem));
+    if(options)clampedMemory=VIMWindowsEffectiveMemoryMiB(guest,seed,memoryMiB,maxWinMem);
+    seed[@"MemoryMiB"]=@(clampedMemory);
     NSMutableArray<NSDictionary *> *defaultShares=[NSMutableArray array];
     NSString *downloadsPath=[NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
     BOOL downloadsIsDir=NO;
     if([fm fileExistsAtPath:downloadsPath isDirectory:&downloadsIsDir]&&downloadsIsDir) {
         [defaultShares addObject:@{@"Name":@"Downloads",@"Path":downloadsPath,@"ReadOnly":@YES}];
     }
-    BOOL liveHiDPI=VIMWindowsGuestSupportsLiveHiDPI(guest);
+    BOOL liveHiDPI=options?VIMWindowsDefaultRetinaEnabled(guest,seed):VIMWindowsGuestSupportsLiveHiDPI(guest);
     NSMutableDictionary *base=[@{
         @"FormatVersion":@1,
         @"Identifier":identifier,
@@ -2094,7 +2810,12 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
         @"DriverSignatureCompat":@"whitelist",
         @"TPMEnabled":@(uefi&&[guest isEqual:@"win11"]),
         @"InstallState":@"installed",
-        @"DisplayMode":liveHiDPI?@"retina":@"scaled",
+        @"DisplayMode":liveHiDPI?(options?@"space":@"retina"):@"scaled",
+        @"DisplayScalingFilter":@"auto",
+        @"WindowsKeyboardMapping":@"default",
+        @"RelativeMouseRawInput":@YES,
+        @"ModernHTTPSEnabled":@(defaultCaps.requiresLegacyModernHTTPS),
+        @"ClipboardEnabled":@YES,
         @"RetinaEnabled":@(liveHiDPI),
         @"AutoDisplayScalingEnabled":@(liveHiDPI),
         @"DynamicResolutionEnabled":@YES,
@@ -2107,8 +2828,55 @@ static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskG
         @"AutoFitEnabled":@YES,
         @"SharedFolders":defaultShares,
     } mutableCopy];
+    if(options) {
+        base[@"GuestArch"]=seed[@"GuestArch"];
+        base[@"WindowsImageArchitecture"]=seed[@"GuestArch"];
+        base[@"GuestVersion"]=VIMWindowsVersionString(defaultCaps.version);
+        base[@"GuestBuild"]=@(defaultCaps.version.build).stringValue;
+        base[@"FirmwareSource"]=VIMWindowsFirmwareSource(guest,seed);
+        base[@"MachineChipset"]=VIMWindowsChipset(guest,seed);
+        base[@"StorageBus"]=resolvedBus;
+        base[@"NetworkAdapter"]=VIMWindowsNetworkAdapter(guest,seed);
+        base[@"AudioDevice"]=VIMWindowsAudioDevice(guest,seed);
+        base[@"WindowsGPU"]=VIMEffectiveWindowsGPU(seed,@{});
+        base[@"WindowsVRAMMiB"]=@(VIMWindowsEffectiveVRAMMiB(guest,seed));
+        base[@"SharedFolderBackend"]=VIMWindowsSharedFolderBackend(guest,seed);
+        base[@"PassPowerStatus"]=@YES;
+        base[@"TPMEnabled"]=@(VIMWindowsTPMEnabled(guest,seed));
+        base[@"DisplayRefreshRate"]=VIMWindowsDefaultDisplayRefreshRate(guest,seed);
+    }
     if(architecture)base[@"WindowsImageArchitecture"]=architecture;
     if((!imageIndex||mountISO)&&installerISO.path.length)base[@"OpticalMedia"]=installerISO.URLByResolvingSymlinksInPath.path;
+    BOOL hasExpressMedia=NO;
+    id expressISOSrc=options[@"ExpressSetupISOFile"];
+    NSString *expressISOPath=[expressISOSrc isKindOfClass:NSURL.class]?[(NSURL *)expressISOSrc path]:([expressISOSrc isKindOfClass:NSString.class]?(NSString *)expressISOSrc:nil);
+    if(expressISOPath.length) {
+        NSURL *dst=[stage URLByAppendingPathComponent:@"State/express-setup.iso"];
+        NSData *isoBytes=[NSData dataWithContentsOfFile:expressISOPath options:NSDataReadingMappedIfSafe error:error];
+        if(!isoBytes||!VIMWindowsWriteProtectedFile(isoBytes,dst,error)) {
+            [fm removeItemAtURL:stage error:nil];return nil;
+        }
+        base[@"ExpressSetupISO"]=@"State/express-setup.iso";
+        hasExpressMedia=YES;
+    }
+    id expressFloppySrc=options[@"ExpressFloppyFile"];
+    NSString *expressFloppyPath=[expressFloppySrc isKindOfClass:NSURL.class]?[(NSURL *)expressFloppySrc path]:([expressFloppySrc isKindOfClass:NSString.class]?(NSString *)expressFloppySrc:nil);
+    if(expressFloppyPath.length) {
+        NSURL *dst=[stage URLByAppendingPathComponent:@"State/express-floppy.img"];
+        NSData *floppyBytes=[NSData dataWithContentsOfFile:expressFloppyPath options:NSDataReadingMappedIfSafe error:error];
+        if(!floppyBytes||!VIMWindowsWriteProtectedFile(floppyBytes,dst,error)) {
+            [fm removeItemAtURL:stage error:nil];return nil;
+        }
+        base[@"ExpressFloppy"]=@"State/express-floppy.img";
+        hasExpressMedia=YES;
+    }
+    if(hasExpressMedia)base[@"InstallState"]=@"express-installing";
+    id expressStateDict=options[@"ExpressInstallState"];
+    if([expressStateDict isKindOfClass:NSDictionary.class]) {
+        if(!Save((NSDictionary *)expressStateDict,[stage URLByAppendingPathComponent:@"State/ExpressInstall.plist"],error)) {
+            [fm removeItemAtURL:stage error:nil];return nil;
+        }
+    }
     NSMutableDictionary *configuration=[VIMNetworkConfigurationWithDefaults(base,library,destination) mutableCopy];
     if(!configuration) {
         [fm removeItemAtURL:stage error:nil];

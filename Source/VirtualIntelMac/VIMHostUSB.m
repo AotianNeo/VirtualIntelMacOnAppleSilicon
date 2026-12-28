@@ -3,6 +3,7 @@
 #import "VIMLibraryLocation.h"
 #import "VIMUSBClient.h"
 @import DiskArbitration;
+#include <stdlib.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -10,6 +11,12 @@
 #include <errno.h>
 
 static NSError *USBReleaseError(NSString *text) {return [NSError errorWithDomain:@"VirtualIntelMac.USB" code:1 userInfo:@{NSLocalizedDescriptionKey:text}];}
+static NSString *USBMountSourceDevicePath(const char *mntfromname) {
+    if(!mntfromname)return @"";
+    const char *at=strrchr(mntfromname,'@');
+    if(at&&strncmp(at+1,"/dev/",5)==0)return @(at+1);
+    return @(mntfromname);
+}
 static void USBRegistryChanged(void *context,io_iterator_t iterator) {
     (void)context;
     for(io_object_t device;(device=IOIteratorNext(iterator));IOObjectRelease(device)){}
@@ -35,7 +42,7 @@ void VIMStartHostUSBNotifications(void) {
 @property(copy) void (^completion)(NSError *);
 - (void)next;
 @end
-static void DiskReleased(DADiskRef disk,DADissenterRef dissenter,void *context) {
+static void DiskReleased(__unused DADiskRef disk,DADissenterRef dissenter,void *context) {
     VIMUSBRelease *operation=CFBridgingRelease(context);
     if(dissenter){operation.completion(USBReleaseError(VIMLocalized(@"hostusb.this-mac-is-still-using-the-device-close-apps-that", @"This Mac is still using the device. Close apps that use it, or choose Force Eject if you’re sure it has no unsaved work.")));return;}
     [operation next];
@@ -58,7 +65,20 @@ NSDictionary *VIMHostUSBStorageInfo(NSDictionary *device,NSArray<NSURL *> *prote
             NSNumber *location=CFBridgingRelease(IORegistryEntryCreateCFProperty(service,CFSTR("locationID"),NULL,0));
             NSNumber *vendor=CFBridgingRelease(IORegistryEntryCreateCFProperty(service,CFSTR("idVendor"),NULL,0));
             NSNumber *product=CFBridgingRelease(IORegistryEntryCreateCFProperty(service,CFSTR("idProduct"),NULL,0));
-            if([location unsignedIntValue]==[device[@"LocationID"] unsignedIntValue]&&[vendor isEqual:device[@"VendorID"]]&&[product isEqual:device[@"ProductID"]]){selected=service;IOObjectRetain(selected);}
+            if([location unsignedIntValue]!=[device[@"LocationID"] unsignedIntValue]||![vendor isEqual:device[@"VendorID"]]||![product isEqual:device[@"ProductID"]])continue;
+            NSString *expectedSerial=VIMUSBTrimmedStringProperty(device[@"SerialNumber"]);
+            if(expectedSerial.length) {
+                id rawSerial=CFBridgingRelease(IORegistryEntryCreateCFProperty(service,CFSTR("USB Serial Number"),NULL,0))
+                    ?:CFBridgingRelease(IORegistryEntryCreateCFProperty(service,CFSTR("kUSBSerialNumberString"),NULL,0));
+                if(![VIMUSBTrimmedStringProperty(rawSerial) isEqual:expectedSerial])continue;
+            } else if([device[@"RequireExactRegistryEntry"] boolValue]) {
+                uint64_t entryID=0;
+                NSNumber *expectedEntry=device[@"RegistryEntryID"];
+                if(![expectedEntry isKindOfClass:NSNumber.class]||expectedEntry.unsignedLongLongValue==0||
+                   IORegistryEntryGetRegistryEntryID(service,&entryID)!=KERN_SUCCESS||
+                   entryID!=expectedEntry.unsignedLongLongValue)continue;
+            }
+            selected=service;break;
         }IOObjectRelease(devices);
     }
     if(!selected){if(error)*error=USBReleaseError(VIMLocalized(@"hostusb.the-device-is-no-longer-connected-reconnect-it-and-try", @"The device is no longer connected. Reconnect it and try again."));return nil;}
@@ -80,10 +100,9 @@ NSDictionary *VIMHostUSBStorageInfo(NSDictionary *device,NSArray<NSURL *> *prote
         IOObjectRelease(selected);
         if(error)*error=USBReleaseError(VIMLocalized(@"hostusb.this-mac-couldn-t-check-the-usb-device-reconnect-it", @"This Mac couldn’t check the USB device. Reconnect it and try again."));return nil;
     }IOObjectRelease(selected);
-    struct statfs *mounts=NULL;int count=getmntinfo(&mounts,MNT_NOWAIT);
-    if(count<=0){if(error)*error=USBReleaseError(VIMLocalized(@"hostusb.this-mac-s-mounted-disks-could-not-be-checked-try", @"This Mac’s mounted disks could not be checked. Try again shortly."));return nil;}
+    struct statfs *mounts=NULL;int count=getmntinfo_r_np(&mounts,MNT_NOWAIT);
     NSMutableArray *mounted=[NSMutableArray new];BOOL protected=NO;
-    for(int i=0;i<count;i++)if([allMedia containsObject:@(mounts[i].f_mntfromname)]) {
+    for(int i=0;i<count;i++)if([allMedia containsObject:USBMountSourceDevicePath(mounts[i].f_mntfromname)]) {
         NSString *path=@(mounts[i].f_mntonname);[mounted addObject:path];
         if([path isEqual:@"/"])protected=YES;
         for(NSURL *URL in protectedURLs) {
@@ -92,21 +111,33 @@ NSDictionary *VIMHostUSBStorageInfo(NSDictionary *device,NSArray<NSURL *> *prote
             if([volume.URLByResolvingSymlinksInPath.path isEqual:path]||[resolved isEqual:path]||[resolved hasPrefix:[path stringByAppendingString:@"/"]])protected=YES;
         }
     }
+    free(mounts);
+    if(count<=0){if(error)*error=USBReleaseError(VIMLocalized(@"hostusb.this-mac-s-mounted-disks-could-not-be-checked-try", @"This Mac’s mounted disks could not be checked. Try again shortly."));return nil;}
     return @{@"Disks":names,@"MountedVolumes":mounted,@"Protected":@(protected),@"StorageInterface":@(storageInterface)};
 }
 void VIMHostRequestUSBStorageAccess(NSDictionary *device,NSArray<NSURL *> *protectedURLs,void (^completion)(NSError *)) {
+    VIMHostRequestUSBStorageAccessWithResult(device,protectedURLs,^(BOOL verifiedStorageAccess,NSError *error){
+        (void)verifiedStorageAccess;
+        if(completion)completion(error);
+    });
+}
+void VIMHostRequestUSBStorageAccessWithResult(NSDictionary *device,NSArray<NSURL *> *protectedURLs,void (^completion)(BOOL verifiedStorageAccess,NSError *error)) {
     // A launchd root helper does not acquire removable-volume privacy consent
     // merely by being root. The authenticated user-session plugin preflight
     // requests the actual IOKit permission without opening any raw disk/file.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
-        NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
+        NSMutableArray *protected=[NSMutableArray arrayWithObject:NSBundle.mainBundle.bundleURL];
+        [protected addObjectsFromArray:VIMLibraryLocation.configuredURLs];
         [protected addObjectsFromArray:protectedURLs];
         NSError *failure=nil;NSDictionary *info=VIMHostUSBStorageInfo(device,protected,&failure);
         if(info&&[info[@"Protected"] boolValue])failure=USBReleaseError(VIMLocalized(@"hostusb.this-device-contains-virtual-intel-mac-or-its-library-and", @"This device contains ChimeraVM or its library and cannot be connected. Move those files to another drive first."));
         dispatch_async(dispatch_get_main_queue(),^{
             // A blank, unmounted or recently reset USB drive may have an
             // interface but no IOMedia yet. Consent must not depend on disks.
-            if(failure||(![info[@"StorageInterface"] boolValue]&&![info[@"Disks"] count])){completion(failure);return;}
+            // If neither storage interfaces nor disks are visible yet, report
+            // verifiedStorageAccess=NO so callers never cache an empty snapshot
+            // as positive storage authorization.
+            if(failure||(![info[@"StorageInterface"] boolValue]&&![info[@"Disks"] count])){completion(NO,failure);return;}
             // IOKit's storage-interface policy is distinct from raw-file FDA.
             // A launchd daemon with a self-signed identity cannot be attributed
             // through TCC's same-Team-ID heuristic. Request normal scoped consent
@@ -117,30 +148,37 @@ void VIMHostRequestUSBStorageAccess(NSDictionary *device,NSArray<NSURL *> *prote
             NSDictionary *identity=@{@"LocationID":device[@"LocationID"],@"VendorID":device[@"VendorID"],@"ProductID":device[@"ProductID"]};
             [access checkStorageInterface:identity inUserSession:YES completion:^(NSDictionary *result,NSError *error){
                 (void)access; // own the XPC client through the bounded reply
-                if(error){completion(error);return;}
-                if(![result[@"Found"] boolValue]){completion(USBReleaseError(VIMLocalized(@"hostusb.the-usb-drive-was-disconnected-reconnect-it-and-try-again", @"The USB drive was disconnected. Reconnect it and try again.")));return;}
+                if(error){completion(NO,error);return;}
+                if(![result[@"Found"] boolValue]){completion(NO,USBReleaseError(VIMLocalized(@"hostusb.the-usb-drive-was-disconnected-reconnect-it-and-try-again", @"The USB drive was disconnected. Reconnect it and try again.")));return;}
                 if(![result[@"AuditAvailable"] boolValue]||[result[@"AuditUID"] unsignedIntValue]!=getuid()||
                    [result[@"EffectiveUID"] unsignedIntValue]!=0||![result[@"UserSessionRequested"] boolValue]) {
-                    completion(USBReleaseError(VIMLocalized(@"hostusb.usb-access-could-not-be-checked-in-your-signed-in", @"USB access could not be checked in your signed-in session. Sign in to this Mac and try again.")));return;
+                    completion(NO,USBReleaseError(VIMLocalized(@"hostusb.usb-access-could-not-be-checked-in-your-signed-in", @"USB access could not be checked in your signed-in session. Sign in to this Mac and try again.")));return;
                 }
                 NSArray *interfaces=[result[@"StorageInterfaces"] isKindOfClass:NSArray.class]?result[@"StorageInterfaces"]:nil;
                 if(!interfaces.count||[result[@"WorkerExitStatus"] integerValue]!=0) {
-                    completion(USBReleaseError(VIMLocalized(@"hostusb.the-usb-drive-changed-while-checking-access-reconnect-it-and", @"The USB drive changed while checking access. Reconnect it and try again.")));return;
+                    completion(NO,USBReleaseError(VIMLocalized(@"hostusb.the-usb-drive-changed-while-checking-access-reconnect-it-and", @"The USB drive changed while checking access. Reconnect it and try again.")));return;
                 }
-                for(NSDictionary *interface in interfaces)if(![interface isKindOfClass:NSDictionary.class]||![interface[@"PluginCreated"] boolValue]) {
-                    uint32_t status=[interface[@"IOReturn"] unsignedIntValue];
+                BOOL verifiedPlugin=NO;
+                for(NSDictionary *interface in interfaces) {
+                    if([interface isKindOfClass:NSDictionary.class]&&[interface[@"PluginCreated"] boolValue]) {
+                        verifiedPlugin=YES;
+                        continue;
+                    }
+                    uint32_t status=[interface isKindOfClass:NSDictionary.class]?[interface[@"IOReturn"] unsignedIntValue]:kIOReturnError;
                     // Some older IOUSBLib versions cannot create a legacy
                     // client directly on this native registry interface. The
                     // helper recovered Start's actual Unsupported result;
                     // libusb's capture/compatibility iterator remains the real
-                    // access decision. Never skip an actual denied/busy error.
-                    if(status==kIOReturnUnsupported)continue;
-                    BOOL denied=status==kIOReturnNotPermitted||status==kIOReturnNotPrivileged;
-                    completion([NSError errorWithDomain:@"VirtualIntelMac.USB" code:status userInfo:@{
+                    // access decision for interactive capture. Never treat an
+                    // unsupported-only result as verified storage authorization
+                    // for automatic reboot capture.
+                    if(status==(uint32_t)kIOReturnUnsupported)continue;
+                    BOOL denied=status==(uint32_t)kIOReturnNotPermitted||status==(uint32_t)kIOReturnNotPrivileged;
+                    completion(NO,[NSError errorWithDomain:@"VirtualIntelMac.USB" code:status userInfo:@{
                         NSLocalizedDescriptionKey:denied?VIMLocalized(@"hostusb.allow-access-to-this-usb-drive", @"Allow access to this USB drive"):VIMLocalized(@"hostusb.this-mac-couldn-t-open-the-usb-interface", @"This Mac couldn’t open the USB interface"),
                         NSLocalizedRecoverySuggestionErrorKey:denied?VIMLocalized(@"hostusb.allow-removable-volumes-for-virtual-intel-mac-usb-helper-in", @"Allow Removable Volumes for ChimeraVM USB Helper in System Settings → Privacy & Security → Files and Folders, then try again."):VIMLocalized(@"hostusb.disconnect-it-from-other-virtual-machines-and-close-apps-using", @"Disconnect it from other virtual machines and close apps using it. If that doesn’t help, unplug the device, reconnect it, and try again. macOS did not report a denied privacy permission.")}]);return;
                 }
-                completion(nil);
+                completion(verifiedPlugin,nil);
             }];
         });
     });
@@ -149,7 +187,7 @@ void VIMHostReleaseUSBDisks(NSDictionary *device,NSArray<NSURL *> *protectedURLs
     // Callers must supply an authorization decision, but never a BSD disk name.
     // Recheck all app/library locations immediately before the destructive edge.
     NSMutableArray *protected=[NSMutableArray arrayWithObject:NSBundle.mainBundle.bundleURL];
-    [protected addObject:VIMLibraryLocation.rootURL];[protected addObjectsFromArray:protectedURLs];
+    [protected addObjectsFromArray:VIMLibraryLocation.configuredURLs];[protected addObjectsFromArray:protectedURLs];
     NSError *error=nil;NSDictionary *info=VIMHostUSBStorageInfo(device,protected,&error);
     if(!info||[info[@"Protected"] boolValue]){completion(error?:USBReleaseError(VIMLocalized(@"hostusb.this-device-contains-virtual-intel-mac-or-its-library-and-2", @"This device contains ChimeraVM or its library and cannot be unmounted. Move the app and library to another drive first.")));return;}
     NSArray *names=info[@"Disks"];

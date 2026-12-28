@@ -3,36 +3,7 @@
 #import "VIMLibraryLocation.h"
 #import "VIMAlerts.h"
 #import "VIMD3DMetalManager.h"
-
-static NSString *Redact(NSString *text);
-
-static NSDictionary *D3DMetalDiagnosticsSummary(void) {
-    NSMutableDictionary *summary=[NSMutableDictionary new];
-    Class d3dClass=NSClassFromString(@"VIMD3DMetalManager");
-    if(d3dClass) {
-        NSString *configured=[d3dClass configuredFrameworkPath];
-        NSString *nativeLib=[d3dClass bundledD3DMetalNativeLibraryPath];
-        VIMD3DMetalValidationResult *validation=[d3dClass validateConfiguredFramework];
-        NSString *selfTestFail=[d3dClass lastSelfTestFailureForFrameworkAtPath:configured];
-        summary[@"Configured"]=@(configured.length>0);
-        summary[@"Available"]=@(validation.valid && !selfTestFail.length);
-        summary[@"NativeWrapperPresent"]=@(nativeLib.length>0);
-        if(configured.length) {
-            summary[@"ManagedCopy"]=@(validation.isManagedCopy);
-            summary[@"Version"]=validation.displayVersion?:@"";
-            if(validation.sourceVersionDisplay.length)summary[@"SourceVersion"]=validation.sourceVersionDisplay;
-            if(validation.requiredMinOSString.length)summary[@"RequiredMinOS"]=validation.requiredMinOSString;
-            summary[@"ARM64SliceCount"]=@(validation.arm64SliceCount);
-            summary[@"ExpectedBinaryCount"]=@(validation.expectedBinaryCount);
-        }
-        if(!validation.valid&&validation.failureReason.length)summary[@"Status"]=Redact(validation.failureReason);
-        else if(selfTestFail.length)summary[@"Status"]=Redact(selfTestFail);
-    } else {
-        NSString *configured=[NSUserDefaults.standardUserDefaults stringForKey:@"VIMD3DMetalFrameworkPath"];
-        summary[@"Configured"]=@(configured.length>0);
-    }
-    return summary;
-}
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 static NSString *Redact(NSString *text) {
     // Logs can mention a guest username, home/library path, MAC or forwarded IP.
@@ -74,6 +45,82 @@ static id RedactValue(id value) {
     }
     return value;
 }
+static NSString *DecodeLogData(NSData *data) {
+    if(!data.length)return nil;
+    NSString *text=[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if(!text)text=[[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+    return text;
+}
+static id SanitizePlistValue(id value) {
+    if(!value||value==NSNull.null)return nil;
+    if([value isKindOfClass:NSString.class]||[value isKindOfClass:NSNumber.class]||
+       [value isKindOfClass:NSDate.class]||[value isKindOfClass:NSData.class])return value;
+    if([value isKindOfClass:NSArray.class]) {
+        NSMutableArray *result=[NSMutableArray new];
+        for(id item in value){id clean=SanitizePlistValue(item);if(clean)[result addObject:clean];}
+        return result;
+    }
+    if([value isKindOfClass:NSDictionary.class]) {
+        NSMutableDictionary *result=[NSMutableDictionary new];
+        for(id key in value) {
+            if(![key isKindOfClass:NSString.class])continue;
+            id clean=SanitizePlistValue(value[key]);
+            if(clean)result[key]=clean;
+        }
+        return result;
+    }
+    return nil;
+}
+static NSDictionary *BundledGuestToolsInfo(void) {
+    NSMutableArray<NSString *> *candidates=[NSMutableArray new];
+    NSString *bundled=[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/GuestToolsVersion.json"];
+    if(bundled.length)[candidates addObject:bundled];
+    NSString *runtimeDir=[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime"];
+    if(![NSFileManager.defaultManager fileExistsAtPath:runtimeDir]) {
+        NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+        NSString *root=[defaults boolForKey:@"VIMDebugMode"]?[defaults stringForKey:@"VIMDevelopmentSourceRoot"]:nil;
+        if(root.length) {
+            [candidates addObject:[root stringByAppendingPathComponent:@"Build/Win7-Drivers/ChimeraVMTools.version.json"]];
+            [candidates addObject:[root stringByAppendingPathComponent:@"Build/Win7-Drivers/VirtualAeroGlassTools.version.json"]];
+        }
+    }
+    for(NSString *path in candidates) {
+        NSData *data=[NSData dataWithContentsOfFile:path];
+        if(!data.length)continue;
+        id parsed=[NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if([parsed isKindOfClass:NSDictionary.class])return SanitizePlistValue(parsed);
+    }
+    return nil;
+}
+static NSDictionary *D3DMetalDiagnosticsSummary(void) {
+    NSMutableDictionary *summary=[NSMutableDictionary new];
+    Class d3dClass=NSClassFromString(@"VIMD3DMetalManager");
+    if(d3dClass) {
+        NSString *configured=[d3dClass configuredFrameworkPath];
+        NSString *nativeLib=[d3dClass bundledD3DMetalNativeLibraryPath];
+        VIMD3DMetalValidationResult *validation=[d3dClass validateConfiguredFramework];
+        summary[@"Configured"]=@(configured.length>0);
+        NSString *selfTestFail=[d3dClass lastSelfTestFailureForFrameworkAtPath:configured];
+        summary[@"Available"]=@(validation.valid&&!selfTestFail.length);
+        summary[@"NativeWrapperPresent"]=@(nativeLib.length>0);
+        if(configured.length) {
+            summary[@"ManagedCopy"]=@(validation.isManagedCopy);
+            if(validation.displayVersion.length)summary[@"Version"]=validation.displayVersion;
+            if(validation.sourceVersionDisplay.length)summary[@"SourceVersion"]=validation.sourceVersionDisplay;
+            if(validation.requiredMinOSString.length)summary[@"RequiredMinOS"]=validation.requiredMinOSString;
+            summary[@"HostOSCompatible"]=@(validation.hostOSCompatible);
+            summary[@"AllARM64Present"]=@(validation.allARM64Present);
+            summary[@"ARM64SliceCount"]=@(validation.arm64SliceCount);
+            summary[@"ExpectedBinaryCount"]=@(validation.expectedBinaryCount);
+        }
+        if(!validation.valid&&validation.failureReason.length)summary[@"Status"]=Redact(validation.failureReason);
+        else if(selfTestFail.length)summary[@"Status"]=Redact(selfTestFail);
+    } else {
+        NSString *configured=[NSUserDefaults.standardUserDefaults stringForKey:@"VIMD3DMetalFrameworkPath"];
+        summary[@"Configured"]=@(configured.length>0);
+    }
+    return summary;
+}
 static BOOL WriteRecord(NSDictionary *record,NSURL *URL,NSError **error) {
     NSData *data=[NSPropertyListSerialization dataWithPropertyList:RedactValue(record) format:NSPropertyListXMLFormat_v1_0 options:0 error:error];
     return data&&[data writeToURL:URL options:NSDataWritingAtomic error:error];
@@ -82,15 +129,16 @@ static BOOL WriteRecord(NSDictionary *record,NSURL *URL,NSError **error) {
 + (void)exportFromWindow:(NSWindow *)window {
     NSSavePanel *panel=[NSSavePanel savePanel];panel.title=VIMLocalized(@"diagnostics.export-diagnostics", @"Export Diagnostics");
     panel.nameFieldStringValue=@"ChimeraVM Diagnostics.zip";
-    panel.message=VIMLocalized(@"diagnostics.includes-app-and-virtual-mac-configuration-summaries-and-recent-logs", @"Includes app and virtual Mac configuration summaries and recent logs. Review the archive before sharing it.");
-    panel.allowedFileTypes=@[@"zip"];panel.canCreateDirectories=YES;
+    panel.message=VIMLocalized(@"diagnostics.includes-app-and-virtual-mac-configuration-summaries-and-recent-logs", @"Includes app and virtual machine configuration summaries and recent logs. Review the archive before sharing it.");
+    panel.allowedContentTypes=@[UTTypeZIP];panel.canCreateDirectories=YES;
     NSURL *library=VIMLibraryLocation.machinesURL;
+    NSArray<NSURL *> *machines=[self knownMachineURLs];
     void (^complete)(NSModalResponse)=^(NSModalResponse response){
         if(response!=NSModalResponseOK)return;
         NSURL *destination=panel.URL;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
             NSError *error=nil;
-            [self writeArchiveToURL:destination library:library error:&error];
+            [self writeArchiveToURL:destination library:library machines:machines error:&error];
             dispatch_async(dispatch_get_main_queue(),^{
                 if(error)VIMPresentError(error,window);
                 else [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[destination]];
@@ -100,7 +148,32 @@ static BOOL WriteRecord(NSDictionary *record,NSURL *URL,NSError **error) {
     if(window)[panel beginSheetModalForWindow:window completionHandler:complete];
     else [panel beginWithCompletionHandler:complete];
 }
+// Every VM the library window lists: each library's Machines folder, VMs opened
+// from elsewhere (registered packages) and the libraries' catalogs.
++ (NSArray<NSURL *> *)knownMachineURLs {
+    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+    NSMutableOrderedSet<NSString *> *paths=[NSMutableOrderedSet new];
+    for(NSURL *root in VIMLibraryLocation.allURLs) {
+        NSArray *files=[NSFileManager.defaultManager contentsOfDirectoryAtURL:[VIMLibraryLocation machinesURLForLibrary:root]
+            includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL];
+        for(NSURL *URL in files)[paths addObject:URL.path];
+        NSDictionary *known=[defaults dictionaryForKey:[@"VIMLibraryKnown-" stringByAppendingString:[VIMLibraryLocation rootURLForLibrary:root].path]];
+        for(id path in known)if([path isKindOfClass:NSString.class])[paths addObject:path];
+    }
+    for(id path in [defaults arrayForKey:@"VIMRegisteredPackages"]?:@[])if([path isKindOfClass:NSString.class])[paths addObject:path];
+    NSMutableArray<NSURL *> *result=[NSMutableArray new];NSMutableSet<NSString *> *seen=[NSMutableSet new];
+    for(NSString *path in paths) {
+        NSURL *URL=[NSURL fileURLWithPath:path isDirectory:YES];
+        NSString *resolved=URL.URLByResolvingSymlinksInPath.path;
+        if(![URL.pathExtension.lowercaseString isEqual:@"vintelmac"]||[seen containsObject:resolved])continue;
+        [seen addObject:resolved];[result addObject:[NSURL fileURLWithPath:resolved isDirectory:YES]];
+    }
+    return result;
+}
 + (BOOL)writeArchiveToURL:(NSURL *)destination library:(NSURL *)library error:(NSError **)outError {
+    return [self writeArchiveToURL:destination library:library machines:nil error:outError];
+}
++ (BOOL)writeArchiveToURL:(NSURL *)destination library:(NSURL *)library machines:(NSArray<NSURL *> *)known error:(NSError **)outError {
             NSFileManager *fm=NSFileManager.defaultManager;NSError *error=nil;
             NSURL *temporary=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString] isDirectory:YES];
             NSURL *folder=[temporary URLByAppendingPathComponent:@"ChimeraVM Diagnostics" isDirectory:YES];
@@ -111,20 +184,30 @@ static BOOL WriteRecord(NSDictionary *record,NSURL *URL,NSError **error) {
 #else
                 NSString *architecture=@"x86_64";
 #endif
-                BOOL ok=WriteRecord(@{@"AppVersion":info[@"CFBundleShortVersionString"]?:@"",
+                NSMutableDictionary *appInfo=[@{@"AppVersion":info[@"CFBundleShortVersionString"]?:@"",
                     @"AppBuild":info[@"CFBundleVersion"]?:@"",@"HostOS":NSProcessInfo.processInfo.operatingSystemVersionString,
                     @"AppArchitecture":architecture,
                     @"ExportedAt":NSDate.date,
-                    @"D3DMetal":D3DMetalDiagnosticsSummary()},[folder URLByAppendingPathComponent:@"App.plist"],&error);
-                NSArray *keys=@[@"Guest",@"CPUCount",@"MemoryMiB",@"DiskGiB",@"X87Mode",@"DisplayMode",@"RetinaEnabled",@"DisplayScalingFilter",@"DisplayFSRSharpness",@"DisplayRefreshRate",@"DisplayAdaptiveRefresh",@"WindowsGPU",@"VirtIOGPUBackend",@"WindowsVRAMMiB",@"TPMEnabled",@"SecureBootEnabled",@"DriverSignatureCompat",@"NetworkConnected",@"NetworkMode",@"BridgeInterface",@"AudioEnabled"];
-                NSArray *records=@[@"GuestStatus.plist",@"GuestInstallation.plist",@"GuestPreparation.plist"];
-                NSArray *reportKeys=@[@"Phase",@"Guest",@"ProductVersion",@"ProductBuildVersion",@"KernelBuild",@"DesktopRunning",@"SetupComplete",@"RebootRequired",@"ProtocolVersion",@"UpdatedAt",@"Error",@"Message"];
+                    @"D3DMetal":D3DMetalDiagnosticsSummary()} mutableCopy];
+                NSDictionary *bundledTools=BundledGuestToolsInfo();
+                if(bundledTools)appInfo[@"BundledGuestTools"]=bundledTools;
+                BOOL ok=WriteRecord(appInfo,[folder URLByAppendingPathComponent:@"App.plist"],&error);
+                NSArray *keys=@[@"Guest",@"CPUCount",@"MemoryMiB",@"DiskGiB",@"CPUBackend",@"X87Mode",
+                    @"DisplayMode",@"RetinaEnabled",@"DisplayScalingFilter",@"DisplayMetalFXSharpness",@"DisplayFSRSharpness",@"DisplayRefreshRate",@"DynamicResolutionEnabled",
+                    @"WindowsGPU",@"WindowsVRAMMiB",@"NeptuneBackend",@"VirtIOGPUBackend",@"TPMEnabled",@"SecureBootEnabled",@"DriverSignatureCompat",@"DisplayAdaptiveRefresh",
+                    @"SharedFolderBackend",
+                    @"NetworkConnected",@"NetworkMode",@"BridgeInterface",@"ModernHTTPSEnabled",
+                    @"AudioEnabled",@"AudioOutputDevice",@"AudioInputDevice",
+                    @"RelativeMouseRawInput",@"PassPowerStatus",@"ClipboardEnabled",@"GuestToolsFirstRunPromptDismissed",@"SharedFolders"];
+                NSArray *records=@[@"GuestStatus.plist",@"GuestInstallation.plist",@"GuestPreparation.plist",@"GuestToolsStatus.plist"];
+                NSArray *reportKeys=@[@"Phase",@"Guest",@"ProductVersion",@"ProductBuildVersion",@"KernelBuild",@"DesktopRunning",@"SetupComplete",@"RebootRequired",@"ProtocolVersion",@"AgentVersion",@"DriverVersion",@"UpdatedAt",@"Error",@"Message"];
                 NSUInteger index=0;
-                for(NSURL *machine in [fm contentsOfDirectoryAtURL:library includingPropertiesForKeys:@[NSURLIsSymbolicLinkKey] options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL]) {
+                NSArray<NSURL *> *machines=known?:[fm contentsOfDirectoryAtURL:library includingPropertiesForKeys:@[NSURLIsSymbolicLinkKey] options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL];
+                for(NSURL *machine in machines) {
                     if(!ok||index>=100)break;
                     NSNumber *link=nil;[machine getResourceValue:&link forKey:NSURLIsSymbolicLinkKey error:NULL];
-                    if(link.boolValue||![machine.pathExtension isEqual:@"vintelmac"])continue;
-                    NSURL *out=[folder URLByAppendingPathComponent:[NSString stringWithFormat:@"Mac %lu",(unsigned long)++index]];
+                    if(link.boolValue||![machine.pathExtension.lowercaseString isEqual:@"vintelmac"])continue;
+                    NSURL *out=[folder URLByAppendingPathComponent:[NSString stringWithFormat:@"VM %lu",(unsigned long)++index]];
                     ok=[fm createDirectoryAtURL:out withIntermediateDirectories:NO attributes:nil error:&error];
                     NSDictionary *config=ReadRecord([machine URLByAppendingPathComponent:@"Machine.plist"]);
                     NSMutableDictionary *summary=[NSMutableDictionary new];
@@ -138,9 +221,9 @@ static BOOL WriteRecord(NSDictionary *record,NSURL *URL,NSError **error) {
                         for(NSString *key in reportKeys)if(report[key])selected[key]=report[key];
                         if(ok)ok=WriteRecord(selected,[out URLByAppendingPathComponent:name],&error);
                     }
-                    for(NSString *name in @[@"session.log",@"serial.log",@"firmware.log"]) {
+                    for(NSString *name in @[@"session.log",@"com1.log",@"serial.log",@"firmware.log"]) {
                         NSData *data=Tail([machine URLByAppendingPathComponent:[@"State/" stringByAppendingString:name]]);
-                        NSString *text=data?[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]:nil;
+                        NSString *text=DecodeLogData(data);
                         if(ok&&text)ok=[[Redact(text) dataUsingEncoding:NSUTF8StringEncoding] writeToURL:[out URLByAppendingPathComponent:name] options:NSDataWritingAtomic error:&error];
                     }
                 }

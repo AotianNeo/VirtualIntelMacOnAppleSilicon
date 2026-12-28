@@ -19,7 +19,7 @@ static NSString *VIMDebugSanitizedFilename(NSString *identifier) {
         unichar c = [identifier characterAtIndex:i];
         BOOL ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                   (c >= '0' && c <= '9') || c == '-' || c == '_';
-        [out appendFormat:@"%C", ok ? c : (unichar)'_'];
+        [out appendFormat:@"%C", (unichar)(ok ? c : '_')];
     }
     return out.length ? out : @"session";
 }

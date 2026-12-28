@@ -18,13 +18,20 @@ static BOOL ValidMediaPath(id path) {
     return [path isKindOfClass:NSString.class] && (![path length] || [path isAbsolutePath]);
 }
 
+static BOOL ValidPackageOrAbsoluteMediaPath(id path) {
+    if (![path isKindOfClass:NSString.class]) return NO;
+    NSString *value = (NSString *)path;
+    if (!value.length) return YES;
+    return value.length <= 4096 && ![[value pathComponents] containsObject:@".."];
+}
+
 static BOOL ValidSharedFolder(id item) {
     if (![item isKindOfClass:NSDictionary.class]) return NO;
     NSString *name = item[@"Name"], *path = item[@"Path"];
     return [name isKindOfClass:NSString.class] && name.length && name.length <= 255 &&
            ![name isEqual:@"."] && ![name isEqual:@".."] &&
            [name rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:\0"]].location == NSNotFound &&
-           [path isKindOfClass:NSString.class] && path.isAbsolutePath &&
+           [path isKindOfClass:NSString.class] && path.isAbsolutePath && path.length <= 4096 &&
            (!item[@"ReadOnly"] || ValidSettingBoolean(item[@"ReadOnly"]));
 }
 
@@ -67,7 +74,7 @@ static NSDictionary<NSString *, VIMSettingRule> *EditableSettingRules(void) {
             @"InputReleaseShortcut": SettingChoice(@[@"command-option", @"control-option"]),
             @"NetworkMode": SettingChoice(@[@"shared", @"host", @"bridged"]),
             @"BridgeInterface": SettingText(64),
-            @"NetworkAdapter": SettingChoice(@[@"e1000", @"e1000e", @"virtio-net-pci", @"rtl8139"]),
+            @"NetworkAdapter": SettingChoice(@[@"e1000", @"e1000e", @"virtio-net-pci", @"rtl8139", @"e1000-82545em"]),
             @"NetworkConnected": flag,
             @"MACAddress": ^BOOL(id value, NSString *guest) {
                 return [value isKindOfClass:NSString.class] && (![value length] || VIMNetworkMACAddressIsValid(value));
@@ -92,12 +99,21 @@ static NSDictionary<NSString *, VIMSettingRule> *EditableSettingRules(void) {
                 for (id item in value) if (!ValidPriorityExecutable(item)) return NO;
                 return YES;
             },
+            @"WindowsKeyboardMapping": SettingChoice(@[@"default", @"swap", @"command-to-control"]),
+            @"ModernHTTPSEnabled": flag,
+            @"SharedFolderBackend": SettingChoice(@[@"auto", @"virtiofs", @"webdav"]),
+            @"DisplayMetalFXSharpness": ^BOOL(id value, NSString *guest) { return ValidSettingInteger(value, 0, 100); },
+            @"AutoFitWidth": ^BOOL(id value, NSString *guest) { return ValidSettingInteger(value, 0, 8192); },
+            @"AutoFitHeight": ^BOOL(id value, NSString *guest) { return ValidSettingInteger(value, 0, 8192); },
+            @"NeptuneBackend": SettingChoice(@[@"dxmt", @"d3dmetal"]),
+            @"DismissedGuestToolsVersion": SettingText(256),
+            @"GuestToolsFirstRunPromptDismissed": flag,
             @"DisplayMode": SettingChoice(@[@"retina", @"scaled", @"space"]),
-            @"DisplayScalingFilter": SettingChoice(@[@"linear", @"nearest", @"fsr1"]),
+            @"DisplayScalingFilter": SettingChoice(@[@"auto", @"linear", @"nearest", @"metalfx", @"fsr1"]),
             @"DisplayFSRSharpness": ^BOOL(id value, NSString *guest) { return ValidSettingInteger(value, 0, 100); },
             @"DisplayRefreshRate": SettingChoice(@[@"auto", @"60", @"75", @"90", @"120", @"144"]),
             @"DisplayAdaptiveRefresh": flag,
-            @"DiskBus": SettingChoice(@[@"virtio", @"virtio-blk", @"ahci", @"ide", @"nvme"]),
+            @"DiskBus": SettingChoice(@[@"virtio", @"virtio-blk", @"virtio-scsi", @"ahci", @"ide", @"nvme"]),
             @"WindowsGPU": SettingChoice(@[@"vmware-svga", @"virtio-gpu", @"svga", @"vga"]),
             @"VirtIOGPUBackend": SettingChoice(@[@"auto", @"dxmt", @"d3dmetal"]),
             @"WindowsVRAMMiB": ^BOOL(id value, NSString *guest) {
@@ -137,10 +153,36 @@ static NSDictionary<NSString *, VIMSettingRule> *PackageSettingRules(void) {
         NSMutableDictionary *all = [EditableSettingRules() mutableCopy];
         all[@"DiskFormat"] = SettingChoice(@[@"raw", @"qcow2"]);
         all[@"DiskExternal"] = ^BOOL(id value, NSString *guest) { return ValidSettingBoolean(value); };
-        all[@"FirmwareSource"] = SettingChoice(@[@"application", @"package", @"seabios", @"ovmf", @"uefi"]);
+        all[@"FirmwareSource"] = SettingChoice(@[@"application", @"package", @"seabios", @"ovmf", @"uefi", @"ovmf-x64", @"ovmf-ia32"]);
         all[@"UEFIFirmware"] = SettingText(1024);
         // Legacy read alias: allow existing VM plists with "qxl" to validate so VIMEffectiveWindowsGPU() falls back to vmware-svga.
-        all[@"WindowsGPU"] = SettingChoice(@[@"vmware-svga", @"virtio-gpu", @"svga", @"qxl", @"vga"]);
+        all[@"WindowsGPU"] = SettingChoice(@[@"vmware-svga", @"virtio-gpu", @"svga", @"qxl", @"vga", @"neptune", @"virtio-vga-gl"]);
+        all[@"GuestArch"] = SettingChoice(@[@"x86", @"x64"]);
+        all[@"GuestVersion"] = ^BOOL(id value, NSString *guest) {
+            if (![value isKindOfClass:NSString.class]) return NO;
+            NSString *str = (NSString *)value;
+            if (!str.length) return YES;
+            return str.length <= 64 && VIMWindowsParseNTVersionString(str, guest, nil, NULL, NULL);
+        };
+        all[@"GuestBuild"] = ^BOOL(id value, NSString *guest) {
+            if ([value isKindOfClass:NSString.class]) {
+                NSString *str = (NSString *)value;
+                if (!str.length) return YES;
+                return str.length <= 64 && VIMWindowsParseNTVersionString(str, guest, nil, NULL, NULL);
+            }
+            return VIMWindowsExtractIntegerNumber(value, 1, 999999, NULL);
+        };
+        all[@"MachineChipset"] = SettingChoice(@[@"pc", @"q35"]);
+        all[@"StorageBus"] = all[@"DiskBus"];
+        all[@"AudioDevice"] = SettingChoice(@[@"ac97", @"es1370", @"usb-audio", @"intel-hda", @"ich9-intel-hda"]);
+        all[@"ExpressSetupISO"] = ^BOOL(id value, NSString *guest) {
+            (void)guest;
+            return ValidPackageOrAbsoluteMediaPath(value);
+        };
+        all[@"ExpressFloppy"] = ^BOOL(id value, NSString *guest) {
+            (void)guest;
+            return ValidPackageOrAbsoluteMediaPath(value);
+        };
         rules = [all copy];
     });
     return rules;

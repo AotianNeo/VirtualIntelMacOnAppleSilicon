@@ -3,6 +3,7 @@
 #import "VIMAutomaticSetup.h"
 #import "VIMMachine.h"
 #import <Security/Security.h>
+#import <LocalAuthentication/LocalAuthentication.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -15,6 +16,11 @@ static NSDictionary *Credential(NSString *identifier) {
     return @{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecAttrService:@"com.mac.virtualintelmac.automatic-setup",
         (__bridge id)kSecAttrAccount:identifier};
+}
+static LAContext *NoninteractiveCredentialContext(void) {
+    LAContext *context=[LAContext new];
+    context.interactionNotAllowed=YES;
+    return context;
 }
 static int CredentialDirectory(BOOL create,NSError **error) {
     NSURL *support=[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
@@ -91,12 +97,12 @@ static BOOL PrivateCredential(struct stat *st) {return S_ISREG(st->st_mode)&&st-
     // Compatibility only: migrate a previously approved Keychain item without
     // ever presenting an authorization dialog. New setups do not use Keychain.
     NSMutableDictionary *query=[identity mutableCopy];query[(__bridge id)kSecReturnData]=@YES;query[(__bridge id)kSecMatchLimit]=(__bridge id)kSecMatchLimitOne;
-    query[(__bridge id)kSecUseAuthenticationUI]=(__bridge id)kSecUseAuthenticationUIFail;
+    query[(__bridge id)kSecUseAuthenticationContext]=NoninteractiveCredentialContext();
     CFTypeRef result=NULL;OSStatus status=SecItemCopyMatching((__bridge CFDictionaryRef)query,&result);
-    if(status!=errSecSuccess){SetupFailure(error,VIMLocalized(@"automaticsetup.enter-the-virtual-mac-s-setup-password-again-its-saved", @"Enter the virtual Mac’s setup password again. Its saved credential is not available on this Mac."));return nil;}
+    if(status!=errSecSuccess){SetupFailure(error,VIMLocalized(@"automaticsetup.enter-the-virtual-mac-s-setup-password-again-its-saved", @"Enter the virtual machine’s setup password again. Its saved credential is not available on this Mac."));return nil;}
     NSData *data=CFBridgingRelease(result);NSString *password=[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     if(!password||![self savePassword:password identifier:identifier error:error])return nil;
-    NSMutableDictionary *cleanup=[identity mutableCopy];cleanup[(__bridge id)kSecUseAuthenticationUI]=(__bridge id)kSecUseAuthenticationUIFail;
+    NSMutableDictionary *cleanup=[identity mutableCopy];cleanup[(__bridge id)kSecUseAuthenticationContext]=NoninteractiveCredentialContext();
     SecItemDelete((__bridge CFDictionaryRef)cleanup);return password;
 }
 + (BOOL)removePasswordForIdentifier:(NSString *)identifier error:(NSError **)error {
@@ -106,7 +112,7 @@ static BOOL PrivateCredential(struct stat *st) {return S_ISREG(st->st_mode)&&st-
         BOOL safe=found==0?PrivateCredential(&st):errno==ENOENT;
         BOOL removed=safe&&(found!=0||unlinkat(directory,identifier.UTF8String,0)==0);close(directory);
         if(!removed)return SetupFailure(error,VIMLocalized(@"automaticsetup.the-temporary-setup-password-could-not-be-retired-safely-its", @"The temporary setup password could not be retired safely. Its record was retained."));}
-    NSMutableDictionary *cleanup=[query mutableCopy];cleanup[(__bridge id)kSecUseAuthenticationUI]=(__bridge id)kSecUseAuthenticationUIFail;
+    NSMutableDictionary *cleanup=[query mutableCopy];cleanup[(__bridge id)kSecUseAuthenticationContext]=NoninteractiveCredentialContext();
     SecItemDelete((__bridge CFDictionaryRef)cleanup);return YES;
 }
 + (NSURL *)configurationMediaForMachine:(VIMMachine *)machine error:(NSError **)error {
