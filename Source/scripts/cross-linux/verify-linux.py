@@ -38,7 +38,7 @@ def main():
         *sorted(p for p in (rt / "lib").glob("*.dylib") if not p.is_symlink()),
         *sorted(p for p in (rt / "aero-runtime/lib").glob("*.dylib") if not p.is_symlink()),
     ]
-    bad_prefixes = ("/work/", "/tmp/", "/home/", "/root/", "/opt/homebrew", "/usr/local", "/Users/", "/private/")
+    bad_prefixes = ("/__w/", "/work/", "/tmp/", "/home/", "/root/", "/opt/homebrew", "/usr/local", "/Users/", "/private/")
     forbidden_qemu = (
         "AppKit.framework", "Cocoa.framework", "OpenGL.framework",
         "ApplicationServices.framework", "CoreGraphics.framework", "libSDL2",

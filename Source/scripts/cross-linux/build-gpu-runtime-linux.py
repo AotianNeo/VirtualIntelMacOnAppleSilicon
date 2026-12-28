@@ -272,7 +272,35 @@ def build_angle_cross(webkit_dir: Path, gpu_dir: Path, work: Path, bin_dir: Path
     return angle_inc_dst
 
 
-def build_vtpm_cross(libtpms_dir: Path, swtpm_dir: Path, gpu_dir: Path, brew: Path, bin_dir: Path, jobs: int):
+def ensure_sdk_pkgconfig(work: Path, sdk: Path) -> Path:
+    sdk_pc = work / "sdk-pkgconfig"
+    sdk_pc.mkdir(parents=True, exist_ok=True)
+    defaults = {
+        "libffi.pc": (
+            f"prefix={sdk}/usr\n"
+            "Name: libffi\n"
+            "Description: Library supporting Foreign Function Interfaces (macOS SDK)\n"
+            "Version: 3.4-rc1\n"
+            "Libs: -lffi\n"
+            f"Cflags: -I{sdk}/usr/include/ffi\n"
+        ),
+        "zlib.pc": (
+            f"prefix={sdk}/usr\n"
+            "Name: zlib\n"
+            "Description: zlib compression library (macOS SDK)\n"
+            "Version: 1.2.12\n"
+            "Libs: -lz\n"
+            "Cflags:\n"
+        ),
+    }
+    for name, body in defaults.items():
+        p = sdk_pc / name
+        if not p.is_file():
+            p.write_text(body, encoding="utf-8")
+    return sdk_pc
+
+
+def build_vtpm_cross(libtpms_dir: Path, swtpm_dir: Path, gpu_dir: Path, brew: Path, bin_dir: Path, sdk_pc: Path, jobs: int):
     print("--- Cross-compiling out-of-process vTPM 2.0 (static libtpms + swtpm) ---", flush=True)
     openssl_prefix = brew / "opt/openssl@3"
     if not (openssl_prefix / "lib/pkgconfig/libcrypto.pc").is_file():
@@ -284,7 +312,7 @@ def build_vtpm_cross(libtpms_dir: Path, swtpm_dir: Path, gpu_dir: Path, brew: Pa
         stage.mkdir(parents=True)
 
         vtpm_pkgcfg = Path(tmp) / "vtpm-pkg-config"
-        pc_path = f"{stage}/lib/pkgconfig:{openssl_prefix}/lib/pkgconfig:{brew}/lib/pkgconfig:{brew}/share/pkgconfig"
+        pc_path = f"{stage}/lib/pkgconfig:{openssl_prefix}/lib/pkgconfig:{brew}/lib/pkgconfig:{brew}/share/pkgconfig:{sdk_pc}"
         vtpm_pkgcfg.write_text(
             "#!/usr/bin/env bash\n"
             f'export PKG_CONFIG_LIBDIR="{pc_path}"\n'
@@ -399,12 +427,13 @@ def build_gpu_and_vtpm_runtime(
         if p.exists():
             shutil.rmtree(p)
 
-    # Dedicated pkg-config wrapper that sees gpu_dir/lib/pkgconfig + brew/lib/pkgconfig (NEVER openssl@3)
+    # Dedicated pkg-config wrapper that sees gpu_dir/lib/pkgconfig + brew/lib/pkgconfig + sdk-pkgconfig (NEVER openssl@3)
+    sdk_pc = ensure_sdk_pkgconfig(work, sdk)
     gpu_pkgcfg = work / "cross-bin/darwin-gpu-pkg-config"
     gpu_pkgcfg.write_text(
         "#!/usr/bin/env bash\n"
-        f'export PKG_CONFIG_LIBDIR="{gpu_dir}/lib/pkgconfig:{brew}/lib/pkgconfig:{brew}/share/pkgconfig"\n'
-        f'export PKG_CONFIG_PATH="{gpu_dir}/lib/pkgconfig:{brew}/lib/pkgconfig:{brew}/share/pkgconfig"\n'
+        f'export PKG_CONFIG_LIBDIR="{gpu_dir}/lib/pkgconfig:{brew}/lib/pkgconfig:{brew}/share/pkgconfig:{sdk_pc}"\n'
+        f'export PKG_CONFIG_PATH="{gpu_dir}/lib/pkgconfig:{brew}/lib/pkgconfig:{brew}/share/pkgconfig:{sdk_pc}"\n'
         'exec /usr/bin/pkg-config "$@"\n',
         encoding="utf-8",
     )
@@ -502,7 +531,7 @@ def build_gpu_and_vtpm_runtime(
     # 6. Out-of-process vTPM 2.0 (swtpm + static libtpms)
     libtpms_dir = clone_and_patch("libtpms", manifest["libtpms"], src_dir, repo)
     swtpm_dir = clone_and_patch("swtpm", manifest["swtpm"], src_dir, repo)
-    build_vtpm_cross(libtpms_dir, swtpm_dir, gpu_dir, brew, bin_dir, jobs)
+    build_vtpm_cross(libtpms_dir, swtpm_dir, gpu_dir, brew, bin_dir, sdk_pc, jobs)
 
     # Verify all outputs exist before stamping cache
     missing = [str(p) for p in required if not p.is_file()]

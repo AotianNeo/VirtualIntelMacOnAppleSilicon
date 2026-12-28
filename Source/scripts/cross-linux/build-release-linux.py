@@ -113,9 +113,12 @@ def macho_rpaths(path: Path):
 
 
 def is_dev_rpath(rp: str, work_prefix: str) -> bool:
+    if rp.startswith(("@loader_path", "@executable_path", "@rpath", "/System/", "/usr/lib/")):
+        return False
     return (
-        rp.startswith((work_prefix, "/work/", "/tmp/", "/home/", "/root/", "/opt/homebrew", "/usr/local", "/Users/", "/private/"))
+        rp.startswith((work_prefix, "/__w/", "/work/", "/tmp/", "/home/", "/root/", "/opt/homebrew", "/usr/local", "/Users/", "/private/"))
         or "Cellar" in rp
+        or rp.startswith("/")
     )
 
 
@@ -201,10 +204,97 @@ fi
     write_cc_wrapper("darwin-clang", "/usr/bin/clang")
     write_cc_wrapper("darwin-clang++", "/usr/bin/clang++")
 
+    sdk_pc = work / "sdk-pkgconfig"
+    sdk_pc.mkdir(parents=True, exist_ok=True)
+    sdk_shims = {
+        "libffi.pc": (
+            f"prefix={sdk}/usr\n"
+            "Name: libffi\n"
+            "Description: Library supporting Foreign Function Interfaces (macOS SDK)\n"
+            "Version: 3.4-rc1\n"
+            "Libs: -lffi\n"
+            f"Cflags: -I{sdk}/usr/include/ffi\n"
+        ),
+        "zlib.pc": (
+            f"prefix={sdk}/usr\n"
+            "Name: zlib\n"
+            "Description: zlib compression library (macOS SDK)\n"
+            "Version: 1.2.12\n"
+            "Libs: -lz\n"
+            "Cflags:\n"
+        ),
+        "bzip2.pc": (
+            f"prefix={sdk}/usr\n"
+            "Name: bzip2\n"
+            "Description: bzip2 compression library (macOS SDK)\n"
+            "Version: 1.0.8\n"
+            "Libs: -lbz2\n"
+            "Cflags:\n"
+        ),
+        "expat.pc": (
+            f"prefix={sdk}/usr\n"
+            "Name: expat\n"
+            "Description: expat XML parser (macOS SDK)\n"
+            "Version: 2.6.0\n"
+            "Libs: -lexpat\n"
+            "Cflags:\n"
+        ),
+        "libxml-2.0.pc": (
+            f"prefix={sdk}/usr\n"
+            "Name: libXML\n"
+            "Description: libXML library (macOS SDK)\n"
+            "Version: 2.9.13\n"
+            "Libs: -lxml2\n"
+            f"Cflags: -I{sdk}/usr/include/libxml2\n"
+        ),
+        "sqlite3.pc": (
+            f"prefix={sdk}/usr\n"
+            "Name: SQLite\n"
+            "Description: SQL database engine (macOS SDK)\n"
+            "Version: 3.43.2\n"
+            "Libs: -lsqlite3\n"
+            "Cflags:\n"
+        ),
+        "libcurl.pc": (
+            f"prefix={sdk}/usr\n"
+            "Name: libcurl\n"
+            "Description: Library to transfer files with ftp, http, etc. (macOS SDK)\n"
+            "Version: 8.7.1\n"
+            "Libs: -lcurl\n"
+            "Cflags:\n"
+        ),
+        "ncurses.pc": (
+            f"prefix={sdk}/usr\n"
+            "Name: ncurses\n"
+            "Description: ncurses library (macOS SDK)\n"
+            "Version: 5.7\n"
+            "Libs: -lncurses\n"
+            "Cflags:\n"
+        ),
+        "libedit.pc": (
+            f"prefix={sdk}/usr\n"
+            "Name: libedit\n"
+            "Description: command line editor library (macOS SDK)\n"
+            "Version: 3.0\n"
+            "Libs: -ledit\n"
+            "Cflags:\n"
+        ),
+        "uuid.pc": (
+            f"prefix={sdk}/usr\n"
+            "Name: uuid\n"
+            "Description: Universally unique id library (macOS SDK)\n"
+            "Version: 1.0.0\n"
+            "Libs:\n"
+            "Cflags:\n"
+        ),
+    }
+    for pc_name, pc_body in sdk_shims.items():
+        (sdk_pc / pc_name).write_text(pc_body, encoding="utf-8")
+
     pkgcfg = bin_dir / "darwin-pkg-config"
     pkgcfg.write_text(f"""#!/usr/bin/env bash
-export PKG_CONFIG_LIBDIR="{brew}/lib/pkgconfig:{brew}/share/pkgconfig"
-export PKG_CONFIG_PATH="{brew}/lib/pkgconfig:{brew}/share/pkgconfig"
+export PKG_CONFIG_LIBDIR="{brew}/lib/pkgconfig:{brew}/share/pkgconfig:{sdk_pc}"
+export PKG_CONFIG_PATH="{brew}/lib/pkgconfig:{brew}/share/pkgconfig:{sdk_pc}"
 exec /usr/bin/pkg-config "$@"
 """)
     pkgcfg.chmod(0o755)
@@ -777,10 +867,11 @@ def build_qemu(repo: Path, work: Path, sdk: Path, brew: Path, bin_dir: Path, eng
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     env["MACOSX_DEPLOYMENT_TARGET"] = DEPLOY_TARGET
 
-    # Dedicated QEMU pkg-config wrapper: sees gpu_dir/lib/pkgconfig + brew/lib/pkgconfig,
+    # Dedicated QEMU pkg-config wrapper: sees gpu_dir/lib/pkgconfig + brew/lib/pkgconfig + sdk-pkgconfig,
     # NEVER isolated openssl@3 or llvm@15 (strict GPLv2-only QEMU license boundary).
     qemu_pkgcfg = bin_dir / "darwin-qemu-pkg-config"
-    pc_dirs = f"{gpu_dir}/lib/pkgconfig:{brew}/lib/pkgconfig:{brew}/share/pkgconfig"
+    sdk_pc = work / "sdk-pkgconfig"
+    pc_dirs = f"{gpu_dir}/lib/pkgconfig:{brew}/lib/pkgconfig:{brew}/share/pkgconfig:{sdk_pc}"
     qemu_pkgcfg.write_text(
         "#!/usr/bin/env bash\n"
         f'export PKG_CONFIG_LIBDIR="{pc_dirs}"\n'
