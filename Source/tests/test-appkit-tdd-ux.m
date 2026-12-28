@@ -49,6 +49,7 @@ static void Expect(BOOL cond, int line, NSString *msg) {
 @interface VIMTDDMockMachine : NSObject
 @property(copy) NSString *guest;
 @property BOOL windowsGuest;
+@property(getter=isWindowsExpressInstalling) BOOL windowsExpressInstalling;
 @property BOOL preMetalGuest;
 @property(copy) NSString *name;
 @property(strong) NSURL *URL;

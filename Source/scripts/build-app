@@ -58,6 +58,8 @@ parser.add_argument('--output', type=Path, help='new packaged .app path; never o
 parser.add_argument('--configuration', choices=['Debug', 'Release'], default='Debug')
 parser.add_argument('--signing-identity', default=os.environ.get('VIM_CODESIGN_IDENTITY'),
                     help='persistent Keychain signing identity; preserves the app identity across development updates')
+parser.add_argument('--build-manifest', type=Path, help='build-manifest.json for multi-OS Windows guest tools ISO packaging')
+parser.add_argument('--win7-setup', type=Path, help='pre-built Setup.exe path for Windows guest tools ISO packaging')
 args = parser.parse_args()
 if args.package_release:
     if args.ui_only:

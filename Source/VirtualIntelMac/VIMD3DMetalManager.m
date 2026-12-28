@@ -1646,7 +1646,10 @@ static NSURL *VIMD3DMetalApplicationSupportURL(void) {
         if (!target.length) continue;
         VIMSubprocessOutput *detach = VIMD3DMetalRunSubprocess(@"/usr/bin/hdiutil", @[@"detach", @"-quiet", target], nil, @{@"LC_ALL": @"C"}, 30.0);
         if (detach.exitCode != 0 || detach.timedOut) {
-            VIMD3DMetalRunSubprocess(@"/usr/bin/hdiutil", @[@"detach", @"-force", @"-quiet", target], nil, @{@"LC_ALL": @"C"}, 30.0);
+            VIMSubprocessOutput *forceDetach = VIMD3DMetalRunSubprocess(@"/usr/bin/hdiutil", @[@"detach", @"-force", @"-quiet", target], nil, @{@"LC_ALL": @"C"}, 30.0);
+            if (forceDetach.exitCode != 0 || forceDetach.timedOut) {
+                VIMD3DMetalRunSubprocess(@"/usr/sbin/diskutil", @[@"eject", @"force", target], nil, @{@"LC_ALL": @"C"}, 30.0);
+            }
         }
     }
 }

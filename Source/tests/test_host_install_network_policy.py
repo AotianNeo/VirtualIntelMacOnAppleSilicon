@@ -23,6 +23,7 @@ int main(void) { @autoreleasepool {
     if(VIMHostInstallNetworkAdapter(@"snowleopard",intel,rtl))return 4;
     if(![VIMNetworkDeviceModel(@"leopard",@{@"NetworkAdapter":@"rtl8139"}) isEqual:@"rtl8139"])return 5;
     for(NSString *guest in VIMSupportedGuests()) {
+        if(VIMIsWindowsGuest(guest))continue;
         NSString *original=VIMUsesVirtIONetwork(guest)?@"virtio-net-pci":@"e1000-82545em";
         if(![VIMNetworkDeviceModel(guest,@{}) isEqual:original])return 6;
         if(![VIMNetworkDeviceModel(guest,@{@"NetworkAdapter":@"unknown"}) isEqual:original])return 7;

@@ -7,42 +7,15 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import runpy
 import shutil
 import subprocess
 import sys
 
-SYSTEM_PREFIXES = ('/System/Library/', '/usr/lib/')
-
-
-def is_system_dep(dep: str) -> bool:
-    return dep.startswith(SYSTEM_PREFIXES)
-
-
-def otool_deps(path: Path) -> list[str]:
-    out = subprocess.check_output(['otool', '-L', str(path)], text=True)
-    deps = []
-    for idx, line in enumerate(out.splitlines()):
-        line = line.strip()
-        if idx == 0 or not line:
-            continue
-        dep = line.split(' (', 1)[0]
-        if dep:
-            deps.append(dep)
-    return deps
-
-
-def otool_rpaths(path: Path) -> list[str]:
-    out = subprocess.check_output(['otool', '-l', str(path)], text=True)
-    rpaths = []
-    lines = out.splitlines()
-    for i, line in enumerate(lines):
-        if line.strip() == 'cmd LC_RPATH':
-            for j in range(i + 1, min(i + 5, len(lines))):
-                s = lines[j].strip()
-                if s.startswith('path '):
-                    rpaths.append(s[5:].split(' (offset', 1)[0])
-                    break
-    return rpaths
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_signing
+import build_usb_deps
+from build_usb_deps import is_system_dep, otool_deps, otool_rpaths
 
 
 def resolve_dep_path(dep: str, requester: Path, search_dirs: list[Path]) -> Path | None:
@@ -224,7 +197,9 @@ def verify_portability(app: Path) -> None:
         'MoltenVK.framework',
         'libMoltenVK.dylib',
     )
-    magics = (b'\xca\xfe\xba\xbe', b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe')
+    magics = {bytes.fromhex(magic) for magic in (
+        'cafebabe', 'cafebabf', 'feedface', 'feedfacf', 'bebafeca', 'bfbafeca', 'cefaedfe', 'cffaedfe'
+    )}
     for path in sorted(app.rglob('*')):
         if path.name.lower() in forbidden_apple_names:
             raise RuntimeError(f'Forbidden Apple proprietary D3DMetal file inside app bundle: {path}')
@@ -235,7 +210,9 @@ def verify_portability(app: Path) -> None:
         with path.open('rb') as f:
             if f.read(4) not in magics:
                 continue
+        build_usb_deps.reject_dynamic_usb(path, path.name)
         for dep in otool_deps(path):
+            build_usb_deps.reject_dynamic_usb(path, dep)
             if any(bad in dep for bad in forbidden):
                 raise RuntimeError(f'Unrelocated external dependency in {path}: {dep}')
             if any(bad in dep for bad in forbidden_apple_deps):
@@ -245,13 +222,76 @@ def verify_portability(app: Path) -> None:
         for rp in otool_rpaths(path):
             if any(bad in rp for bad in forbidden):
                 raise RuntimeError(f'External LC_RPATH in {path}: {rp}')
-    # Enforce GPLv2-only QEMU separation: Apache-2.0 OpenSSL and libtpms belong strictly to out-of-process swtpm.
     qemu_bin = app / 'Contents/Resources/Runtime/bin/qemu-system-x86_64'
     if qemu_bin.is_file():
-        for dep in otool_deps(qemu_bin):
-            dep_lower = Path(dep).name.lower()
-            if any(bad in dep_lower for bad in ('libcrypto', 'libssl', 'libtpms', 'libswtpm')):
-                raise RuntimeError(f'GPLv2 license boundary violation in {qemu_bin}: {dep}')
+        build_usb_deps.verify_qemu_linkage(qemu_bin, bundle=app)
+
+
+USB_HELPER_LABELS = (
+    'com.aotianneo.chimeravm.usb-helper',
+    'com.hongyus.virtualaeroglass.usb-helper',
+    'com.mac.virtualintelmac.usb-helper',
+)
+
+
+def strip_inherited_usb_helper(app: Path) -> None:
+    """Remove any inherited SMJobBless USB helper binary and metadata before applying policy."""
+    launch_services = app / 'Contents/Library/LaunchServices'
+    for label in USB_HELPER_LABELS:
+        helper_bin = launch_services / label
+        if helper_bin.is_symlink() or helper_bin.is_file():
+            helper_bin.unlink()
+        elif helper_bin.is_dir():
+            shutil.rmtree(helper_bin)
+    if launch_services.is_dir():
+        try:
+            next(launch_services.iterdir())
+        except StopIteration:
+            launch_services.rmdir()
+
+    info_path = app / 'Contents/Info.plist'
+    if info_path.is_file():
+        info = plistlib.loads(info_path.read_bytes())
+        changed = False
+        privileged = info.get('SMPrivilegedExecutables')
+        if isinstance(privileged, dict):
+            for label in USB_HELPER_LABELS:
+                if label in privileged:
+                    privileged.pop(label, None)
+                    changed = True
+            if not privileged and 'SMPrivilegedExecutables' in info:
+                info.pop('SMPrivilegedExecutables', None)
+                changed = True
+        if 'VIMUSBHelperSourceHash' in info:
+            info.pop('VIMUSBHelperSourceHash', None)
+            changed = True
+        if changed:
+            info_path.write_bytes(plistlib.dumps(info))
+
+    receipt_path = app / 'Contents/Resources/Runtime/Packaging.plist'
+    if receipt_path.is_file():
+        receipt = plistlib.loads(receipt_path.read_bytes())
+        if 'USBHelper' in receipt:
+            receipt.pop('USBHelper', None)
+            receipt_path.write_bytes(plistlib.dumps(receipt))
+
+
+def smoke_check_runtime(app: Path) -> None:
+    """Verify packaged QEMU tools execute in a clean environment with usb-redir support."""
+    rt_bin = app / 'Contents/Resources/Runtime/bin'
+    clean_env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': os.environ.get('HOME', '/tmp')}
+    for smoke_bin in (rt_bin / 'qemu-system-x86_64', rt_bin / 'qemu-img'):
+        res = subprocess.run([str(smoke_bin), '--version'], env=clean_env, capture_output=True, text=True)
+        if res.returncode != 0:
+            sys.stderr.write(res.stdout)
+            sys.stderr.write(res.stderr)
+            raise RuntimeError(f'Clean-environment smoke check failed for {smoke_bin} (rc={res.returncode})')
+    usb_help = subprocess.run([str(rt_bin / 'qemu-system-x86_64'), '-device', 'usb-redir,help'],
+                              env=clean_env, capture_output=True, text=True)
+    if usb_help.returncode != 0:
+        sys.stderr.write(usb_help.stdout)
+        sys.stderr.write(usb_help.stderr)
+        raise RuntimeError(f'Packaged qemu-system-x86_64 lacks usb-redir support (rc={usb_help.returncode})')
 
 
 def extract_guest_tools_metadata_from_iso(iso_path: Path, out_json: Path) -> None:
@@ -319,6 +359,10 @@ def main() -> int:
     parser.add_argument('--qemu-build', type=Path, default=source / 'Build/QEMU-arm64')
     parser.add_argument('--qemu-src', type=Path, default=source / 'vendor/qemu')
     parser.add_argument('--gpu-build', type=Path, default=source / 'Build/GPU-arm64')
+    parser.add_argument('--usb-deps', type=Path, default=source / 'Build/USBDeps-arm64',
+                        help='Static arm64 libusb/usbredir dependency prefix for USBHelper')
+    parser.add_argument('--usb-helper', choices=('auto', 'require', 'skip'), default='auto',
+                        help='Embed SMJobBless USBHelper (auto: embed whenever signing identity is persistent)')
     parser.add_argument('--guest-tools-iso', type=Path, help='Existing VirtualAeroGlassTools.iso path')
     parser.add_argument('--tools-version-json', type=Path, help='Existing GuestToolsVersion.json path')
     parser.add_argument('--build-manifest', type=Path, help='build-manifest.json from build-win7-drivers.ps1 for multi-OS ISO build')
@@ -326,9 +370,13 @@ def main() -> int:
     parser.add_argument('--win7-agent', type=Path, help='vag-agent.exe path for ISO build')
     parser.add_argument('--win7-setup', type=Path, help='Setup.exe path for ISO build')
     parser.add_argument('--without-guest-tools', action='store_true')
-    parser.add_argument('--signing-identity', default='-')
+    parser.add_argument('--signing-identity', default=os.environ.get('VIM_CODESIGN_IDENTITY', '-'))
     args = parser.parse_args()
 
+    cert_info = build_signing.resolve_certificate(source, args.signing_identity)
+    identity = cert_info.fingerprint
+    embed_usb_helper = build_signing.should_embed_usb_helper(identity, args.usb_helper)
+    usb_deps_root = args.usb_deps.resolve()
     in_app = args.app.resolve()
     out_app = args.output.resolve()
     qemu_build = args.qemu_build.resolve()
@@ -339,6 +387,7 @@ def main() -> int:
         shutil.rmtree(out_app)
     out_app.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(['/usr/bin/ditto', str(in_app), str(out_app)], check=True)
+    strip_inherited_usb_helper(out_app)
 
     runtime = out_app / 'Contents/Resources/Runtime'
     rt_bin = runtime / 'bin'
@@ -492,23 +541,37 @@ def main() -> int:
     verify_portability(out_app)
 
     # Sign inside-out
-    identity = args.signing_identity or '-'
-    sign_flags = ['codesign', '--force', '--sign', identity]
-    if identity == '-':
-        sign_flags += ['--timestamp=none']
-    else:
-        sign_flags += ['--options', 'runtime', '--timestamp']
-
+    sign_flags = build_signing.codesign_flags(cert_info)
     for dylib in sorted(rt_lib.glob('*.dylib')):
         if not dylib.is_symlink():
             subprocess.run(sign_flags + [str(dylib)], check=True)
-    subprocess.run(sign_flags + ['--identifier', 'com.hongyus.virtualaeroglass.virgl-render-server', str(rt_libexec / 'virgl_render_server')], check=True)
-    subprocess.run(sign_flags + ['--identifier', 'com.hongyus.virtualaeroglass.swtpm', str(rt_libexec / 'swtpm')], check=True)
-    subprocess.run(sign_flags + ['--identifier', 'com.hongyus.virtualaeroglass.qemu-img', str(rt_bin / 'qemu-img')], check=True)
+    subprocess.run(sign_flags + ['--identifier', 'com.aotianneo.chimeravm.virgl-render-server', str(rt_libexec / 'virgl_render_server')], check=True)
+    subprocess.run(sign_flags + ['--identifier', 'com.aotianneo.chimeravm.swtpm', str(rt_libexec / 'swtpm')], check=True)
+    subprocess.run(sign_flags + ['--identifier', 'com.aotianneo.chimeravm.qemu-img', str(rt_bin / 'qemu-img')], check=True)
     qemu_entitlements = source / 'support/QEMU.entitlements'
     if not qemu_entitlements.is_file():
         qemu_entitlements = qemu_src / 'accel/hvf/entitlements.plist'
-    subprocess.run(sign_flags + ['--identifier', 'com.hongyus.virtualaeroglass.qemu', '--entitlements', str(qemu_entitlements), str(rt_bin / 'qemu-system-x86_64')], check=True)
+    subprocess.run(sign_flags + ['--identifier', 'com.aotianneo.chimeravm.qemu', '--entitlements', str(qemu_entitlements), str(rt_bin / 'qemu-system-x86_64')], check=True)
+
+    if embed_usb_helper:
+        if not build_usb_deps.usb_deps_outputs_ready(usb_deps_root, source):
+            build_usb_deps.build_usb_deps(source, usb_deps_root)
+        usb_helper_receipt = runpy.run_path(str(source / 'scripts/build-usb-helper.py'))['build'](
+            source,
+            out_app,
+            identity,
+            dependencies=usb_deps_root,
+            kind='usb',
+            archs=('arm64',),
+            check_freshness=False,
+        )
+        print(f'Embedded privileged USB helper: {usb_helper_receipt}', flush=True)
+        # Re-verify bundle portability so the embedded helper cannot leak external dylibs.
+        verify_portability(out_app)
+    elif args.usb_helper == 'auto':
+        print('Note: ad-hoc signing ("-") selected; skipping SMJobBless USB helper (pass --signing-identity local or a Developer ID to enable USB passthrough).', flush=True)
+
+    build_usb_deps.stage_usb_licenses(source, out_app, usb_deps_root)
 
     helpers_dir = out_app / 'Contents/Helpers'
     if helpers_dir.is_dir():
@@ -530,13 +593,7 @@ def main() -> int:
     subprocess.run(app_sign + [str(out_app)], check=True)
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(out_app)], check=True)
 
-    clean_env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': os.environ.get('HOME', '/tmp')}
-    for smoke_bin in (rt_bin / 'qemu-system-x86_64', rt_bin / 'qemu-img'):
-        res = subprocess.run([str(smoke_bin), '--version'], env=clean_env, capture_output=True, text=True)
-        if res.returncode != 0:
-            sys.stderr.write(res.stdout)
-            sys.stderr.write(res.stderr)
-            raise RuntimeError(f'Clean-environment smoke check failed for {smoke_bin} (rc={res.returncode})')
+    smoke_check_runtime(out_app)
 
     print(f'Packaged self-contained runtime ({len(copied_libs)} relocated dylibs): {out_app}')
     return 0

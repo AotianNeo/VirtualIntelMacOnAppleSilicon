@@ -2369,16 +2369,17 @@ static View *view_find(u64 cr3_key, u32 cpl) {
 
 // The view that keeps code marks for a shared kernel domain: whichever view first translated from it. It is not evicted, so a write to a
 // kernel PTE always meets a mark, however many views have come and gone. Shortcut: a fixed table, more slots than kernels use.
+#define MAX_DOMAIN_KEEPERS 128u
 static struct {
     u64 target;
     u32 view;
-} domain_keepers[128];
+} domain_keepers[MAX_DOMAIN_KEEPERS];
 static u32 domain_keeper_count;
 static View *domain_keeper(u64 pml4e_target, View *requester) {
     for (u32 i = 0; i < domain_keeper_count; i++)
         if (domain_keepers[i].target == pml4e_target)
             return &views[domain_keepers[i].view];
-    if (domain_keeper_count == 128)
+    if (domain_keeper_count == MAX_DOMAIN_KEEPERS)
         stop(STOP_UNSUPPORTED, 0, 16, pml4e_target, 0);
     domain_keepers[domain_keeper_count].target = pml4e_target;
     domain_keepers[domain_keeper_count].view = (u32)(requester - views);

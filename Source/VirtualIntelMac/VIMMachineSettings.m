@@ -1123,8 +1123,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                     :(maxVRAM<=2048
                         ?VIMLocalized(@"settings.vram.hint-vista", @"Windows Vista is limited to 2 GB VRAM for Aero Glass compatibility.")
                         :(maxVRAM>=8192
-                            ?VIMLocalized(@"settings.vram.hint-x64", @"Allocated as needed; takes effect after restart. 4–8 GB recommended for 3D games.")
-                            :VIMLocalized(@"settings.vram.hint-x64-4gb", @"Allocated as needed; takes effect after restart. 4 GB recommended for 3D games.")));
+                            ?VIMLocalized(@"settings.vram.hint-x64", @"Allocated as needed. 4–8 GB recommended for 3D games.")
+                            :VIMLocalized(@"settings.vram.hint-x64-4gb", @"Allocated as needed. 4 GB recommended for 3D games.")));
                 NSTextField *vramHint=VIMText(vramHintText,NO);
                 vramHint.font=[NSFont systemFontOfSize:11];
                 vramHint.textColor=NSColor.secondaryLabelColor;
@@ -1486,8 +1486,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         return column;
     }
     if([category isEqual:kVIMSettingsCategoryBattery]) {
-        NSButton *passPower=[self toggle:@"PassPowerStatus" title:VIMLocalized(@"settings.battery.pass-power-status", @"Share Mac power status")];
-        NSTextField *description=VIMText(VIMLocalized(@"settings.battery.description", @"Applies after restart."),NO);
+        NSButton *passPower=[self toggle:@"PassPowerStatus" title:VIMLocalized(@"settings.battery.pass-power-status", @"Pass power status to VM")];
+        NSTextField *description=VIMText(VIMLocalized(@"settings.battery.description", @"Exposes a virtual ACPI battery and AC adapter mirroring your Mac’s power status. Changes take effect the next time this virtual machine starts."),NO);
         NSStackView *column=VIMColumn(@[passPower,description]);
         [description.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
         return column;

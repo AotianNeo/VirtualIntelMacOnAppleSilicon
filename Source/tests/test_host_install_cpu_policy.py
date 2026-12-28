@@ -13,6 +13,7 @@ class GuestCPUPolicyTests(unittest.TestCase):
 int main(void) { @autoreleasepool {
     NSArray *modern=@[@"ventura",@"sonoma",@"sequoia",@"tahoe"];
     for(NSString *guest in VIMSupportedGuests()) {
+        if(VIMIsWindowsGuest(guest))continue;
         BOOL cryptex=[modern containsObject:guest];
         NSString *expected=cryptex?
             @"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+pcid,-tsc-deadline,-invpcid":

@@ -34,7 +34,7 @@ class RosettaInstallerTests(unittest.TestCase):
                             str(SOURCE/'probes/rosetta-preflight.m'),
                             str(SOURCE/'VirtualIntelMac/VIMHostSupport.m'),
                             str(SOURCE/'VirtualIntelMac/VIMAlerts.m'),
-                            '-framework', 'AppKit', '-o', str(binary)], check=True)
+                            '-framework', 'AppKit', '-framework', 'IOKit', '-o', str(binary)], check=True)
             subprocess.run(['codesign', '--force', '--sign', '-', binary], check=True)
             # Same finite helper returns64. ARM-only is a real EBADARCH with
             # an Intel binpref, even on a host where Rosetta is installed.

@@ -2,6 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
     <key>NSRemovableVolumesUsageDescription</key><string>Allow a USB drive you choose to be connected to a ChimeraVM virtual machine instead of this Mac.</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Allow ChimeraVM virtual machines to communicate with devices on your local network.</string>
     <key>CFBundleDocumentTypes</key><array><dict>
         <key>CFBundleTypeName</key><string>ChimeraVM Machine</string>
         <key>CFBundleTypeRole</key><string>Editor</string>

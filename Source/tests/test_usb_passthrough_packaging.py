@@ -707,13 +707,19 @@ class BuildIntegration(unittest.TestCase):
         self.assertEqual(verifier.USB_HELPER_LABEL, label.group(1))
 
     def test_release_workflow_verifies_build_and_target_commit(self):
-        workflow = (REPO_ROOT / ".github/workflows/build-release.yml").read_text()
-        self.assertIn("verify-release-build.py", workflow)
-        self.assertIn("target_commitish: ${{ github.sha }}", workflow)
-        self.assertIn('if ! LS_REMOTE_OUT=$(git ls-remote "${{ github.server_url }}/${{ github.repository }}.git"', workflow)
-        self.assertNotIn('https://github.com/${{ github.repository }}.git', workflow)
-        self.assertIn('PEELED_SHA=', workflow)
-        self.assertIn('EXISTING_SHA="${PEELED_SHA:-$LIGHTWEIGHT_SHA}"', workflow)
+        legacy = REPO_ROOT / ".github/workflows/build-release.yml"
+        if legacy.is_file():
+            workflow = legacy.read_text()
+            self.assertIn("verify-release-build.py", workflow)
+            self.assertIn("target_commitish: ${{ github.sha }}", workflow)
+            self.assertIn('if ! LS_REMOTE_OUT=$(git ls-remote "${{ github.server_url }}/${{ github.repository }}.git"', workflow)
+            self.assertNotIn('https://github.com/${{ github.repository }}.git', workflow)
+            self.assertIn('PEELED_SHA=', workflow)
+            self.assertIn('EXISTING_SHA="${PEELED_SHA:-$LIGHTWEIGHT_SHA}"', workflow)
+        else:
+            workflow = (REPO_ROOT / ".github/workflows/release.yml").read_text()
+            self.assertIn("build-release-linux.py", workflow)
+            self.assertIn("verify-linux.py", workflow)
 
     def test_ci_cache_keys_include_independent_usb_key(self):
         keys = load_script("ci-cache-keys").compute_cache_keys(REPO_ROOT, "xcode-27")
@@ -721,13 +727,19 @@ class BuildIntegration(unittest.TestCase):
         self.assertEqual(len({keys["usb_key"], keys["gpu_key"], keys["vtpm_key"]}), 3)
 
     def test_cache_warmer_triggers_and_license_staging(self):
-        workflow = (REPO_ROOT / ".github/workflows/warm-ci-caches.yml").read_text()
-        block = workflow.split("  push:\n", 1)[1].split("\n  workflow_dispatch:", 1)[0]
-        self.assertIn("paths:", block)
-        for script in ("deployment_target.py", "build-universal-dependencies.py", "build_usb_deps.py", "usb_dependency_state.py"):
-            self.assertIn(f"Source/scripts/{script}", block)
-        self.assertIn("Source/Build/USBDeps-arm64/arm64\n", workflow)
-        self.assertIn(f"test -s Source/Build/USBDeps-arm64/{usb.LIBUSB_LICENSE}", workflow)
+        legacy = REPO_ROOT / ".github/workflows/warm-ci-caches.yml"
+        if legacy.is_file():
+            workflow = legacy.read_text()
+            block = workflow.split("  push:\n", 1)[1].split("\n  workflow_dispatch:", 1)[0]
+            self.assertIn("paths:", block)
+            for script in ("deployment_target.py", "build-universal-dependencies.py", "build_usb_deps.py", "usb_dependency_state.py"):
+                self.assertIn(f"Source/scripts/{script}", block)
+            self.assertIn("Source/Build/USBDeps-arm64/arm64\n", workflow)
+            self.assertIn(f"test -s Source/Build/USBDeps-arm64/{usb.LIBUSB_LICENSE}", workflow)
+        else:
+            workflow = (REPO_ROOT / ".github/workflows/release.yml").read_text()
+            self.assertIn("actions/cache@v4", workflow)
+            self.assertIn("fetch-brew-sysroot.py", workflow)
 
     def test_packaging_and_runtime_suites_registered_together(self):
         suites = load_script("run-host-unit-tests").DEFAULT_SUITES

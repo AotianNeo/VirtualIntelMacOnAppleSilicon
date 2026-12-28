@@ -1027,6 +1027,7 @@ def build_appkit_and_package(
     run([
         cc, "-O2", "-fobjc-arc", f"-mmacosx-version-min={DEPLOY_TARGET}",
         *[str(o) for o in objs], *fw_args,
+        "-weak_framework", "MetalFX",
         "-lbsm", "-lcompression", "-lz", "-lobjc",
         "-o", str(app_bin),
     ])
@@ -1064,6 +1065,9 @@ def build_appkit_and_package(
     for plist_name in ("HostInstallTimings.plist", "InstallerCatalog.plist"):
         if (vim_src / plist_name).is_file():
             shutil.copyfile(vim_src / plist_name, res / plist_name)
+    support_src = vim_src / "Support"
+    if support_src.is_dir():
+        shutil.copytree(support_src, res / "Support", dirs_exist_ok=True)
 
     # 3. Copy & relocate QEMU, vim-deploy, libexec helpers (virgl_render_server, swtpm),
     #    VirtIO-GPU/Neptune dylibs, and all transitive non-system dylibs.

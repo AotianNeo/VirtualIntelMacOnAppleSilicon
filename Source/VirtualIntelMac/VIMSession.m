@@ -6885,18 +6885,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 - (void)updateInputCoalescerInterval {
     if(!self.inputCoalescer)return;
-    uint32_t hz=self.displayView?[self.displayView currentHostRefreshHz]:0;
-    if(hz<24||hz>240) {
-        uint32_t mhz=60000u;
-        VIMScreenRefreshPeriodNs(self.window.screen?:NSScreen.mainScreen,&mhz);
-        hz=(mhz+500)/1000;
-    }
-    NSTimeInterval normalInterval=(hz>=24&&hz<=240)?MAX(0.004,MIN(0.0167,0.5/(double)hz)):0.004;
-    if(self.displayView.relativeMouseMode) {
-        self.inputCoalescer.minDispatchInterval=MIN(normalInterval,0.004);
-    } else {
-        self.inputCoalescer.minDispatchInterval=normalInterval;
-    }
+    // Keep 250 Hz (4 ms) motion dispatch independent of host display refresh rate.
+    self.inputCoalescer.minDispatchInterval=0.004;
 }
 - (VIMInputCoalescer *)ensureInputCoalescer {
     if(!self.inputCoalescer) {
@@ -7775,6 +7765,16 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
                 session.vmwareTools.sharedFoldersEnabled=[changes[@"SharedFoldersEnabled"] boolValue];
             } else if(changes[@"ClipboardSyncEnabled"]) {
                 session.vmwareTools.clipboardSyncEnabled=[changes[@"ClipboardSyncEnabled"] boolValue];
+            } else if(changes[@"AutoFitEnabled"]) {
+                BOOL enabled=[changes[@"AutoFitEnabled"] boolValue];
+                session.vmwareTools.autoFitEnabled=enabled;
+                if(enabled) {
+                    session.lastRequestedSize=NSZeroSize;
+                    [session scheduleResize];
+                } else {
+                    [session.resizeTimer invalidate];
+                    session.resizeTimer=nil;
+                }
             }
             [session refreshSharingToolbarMenu];
         }
@@ -11720,7 +11720,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
 }
 - (IBAction)pauseMachine:(id)sender {
     (void)sender;
-    if(!self.task.running||!self.control||self.isPaused||self.pauseTransitionPending||self.shutdownRequested||self.forceResetRequested)return;
+    if(!self.task.running||!self.control||self.isPaused||self.startupCoordinationPending||self.pauseTransitionPending||self.shutdownRequested||self.forceResetRequested)return;
     // The view emits one synchronous release batch on the main thread.
     // Admit it through the normal input handler before closing that gate.
     [self.displayView releasePressedKeys];
@@ -11737,7 +11737,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
 }
 - (IBAction)resumeMachine:(id)sender {
     (void)sender;
-    if(!self.task.running||!self.control||!self.isPaused||self.pauseTransitionPending||self.shutdownRequested||self.forceResetRequested)return;
+    if(!self.task.running||!self.control||!self.isPaused||self.startupCoordinationPending||self.pauseTransitionPending||self.shutdownRequested||self.forceResetRequested)return;
     NSUInteger generation=[self beginPauseTransition];
     __weak VIMSession *weakSelf=self;
     [self.control execute:@"cont" arguments:@{} completion:^(id result,NSError *error){
@@ -11959,7 +11959,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     __weak VIMSession *weakSelf=self;
     [self.control execute:@"query-mice" arguments:@{} completion:^(id result,NSError *error){
         VIMSession *session=weakSelf;
-        if(!session.task.running||generation!=session.inputGeneration)return;
+        if(!session||!session.task.running||generation!=session.inputGeneration){if(completion)completion();return;}
         if(error||![result isKindOfClass:NSArray.class]){if(completion)completion();return;}
         NSDictionary *chosen=nil;
         for(NSDictionary *mouse in result) {
@@ -12829,7 +12829,9 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
             if(persisted.width<=0||persisted.height<=0)persisted=[session storedAutoFitLogicalSize];
             NSSize effectiveLogical=VIMEffectiveAutoFitLogicalSize(currentView,persisted,preserve);
             BOOL xp=VIMIsXPWindowsGuest(session.machine.guest);
-            NSSize pixels=VIMRequestedWindowsGuestPixelSizeWithin(effectiveLogical,factor,xp?3840.0:5120.0,xp?2160.0:2880.0);
+            NSSize pixels=NSEqualSizes(effectiveLogical,currentView)
+                ?[session windowsRequestedPixelSizeForFactor:factor]
+                :VIMRequestedWindowsGuestPixelSizeWithin(effectiveLogical,factor,xp?3840.0:5120.0,xp?2160.0:2880.0);
             if(!session.window.inLiveResize&&!preserve&&effectiveLogical.width>0&&effectiveLogical.height>0&&
                !NSEqualSizes(effectiveLogical,session.persistedAutoFitLogicalSize)) {
                 session.persistedAutoFitLogicalSize=effectiveLogical;

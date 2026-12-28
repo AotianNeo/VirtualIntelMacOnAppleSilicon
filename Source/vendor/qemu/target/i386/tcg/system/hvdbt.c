@@ -1967,6 +1967,7 @@ static void hvdbt_put_state(CPUState *cs)
     s.fs_base = lma ? env->segs[R_FS].base : (uint32_t)env->segs[R_FS].base;
     s.gs_base = lma ? env->segs[R_GS].base : (uint32_t)env->segs[R_GS].base;
     s.kernel_gs_base = env->kernelgsbase;
+    s.tsc_aux = env->tsc_aux;
     s.gdt_base = lma ? env->gdt.base : (uint32_t)env->gdt.base;
     s.gdt_limit = env->gdt.limit;
     s.idt_base = lma ? env->idt.base : (uint32_t)env->idt.base;
@@ -2184,6 +2185,7 @@ static void hvdbt_get_state(CPUState *cs)
     env->sysenter_esp = lma ? s.sysenter_esp : (uint32_t)s.sysenter_esp;
     env->sysenter_eip = lma ? s.sysenter_eip : (uint32_t)s.sysenter_eip;
     env->kernelgsbase = s.kernel_gs_base;
+    env->tsc_aux = s.tsc_aux;
     if (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES) {
         env->spec_ctrl = engine_get_spec_ctrl(HV(cs)->engine);
     }
