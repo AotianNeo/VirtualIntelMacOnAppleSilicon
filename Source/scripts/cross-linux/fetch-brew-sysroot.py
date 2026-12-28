@@ -13,6 +13,7 @@ import urllib.request
 
 ROOT_FORMULAS = [
     "glib",
+    "json-glib",
     "pixman",
     "libslirp",
     "gnutls",
@@ -26,6 +27,14 @@ ROOT_FORMULAS = [
     "vulkan-loader",
     "vulkan-headers",
     "sdl2-compat",
+]
+
+# Isolated formulas are extracted into Cellar/ and opt/<name> with relocated
+# dylibs and .pc files, but NEVER symlinked into the top-level sysroot/{lib,include}
+# so GPLv2-only QEMU cannot accidentally see OpenSSL or LLVM@15 headers/libs.
+ISOLATED_FORMULAS = [
+    "openssl@3",
+    "llvm@15",
 ]
 
 SKIP_DEPS = {
@@ -175,8 +184,16 @@ def main():
         (sysroot / sub).mkdir(parents=True, exist_ok=True)
 
     print("Resolving Homebrew arm64 formula closure...", flush=True)
-    formulas = resolve_closure(ROOT_FORMULAS, cache_dir)
-    print(f"Resolved {len(formulas)} formulas", flush=True)
+    root_formulas = resolve_closure(ROOT_FORMULAS, cache_dir)
+    isolated_only = set()
+    formulas = dict(root_formulas)
+    for iso in ISOLATED_FORMULAS:
+        iso_closure = resolve_closure([iso], cache_dir)
+        for k, v in iso_closure.items():
+            if k not in formulas:
+                formulas[k] = v
+                isolated_only.add(k)
+    print(f"Resolved {len(formulas)} formulas ({len(isolated_only)} isolated: {sorted(isolated_only)})", flush=True)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         futs = [ex.submit(download_and_extract, k, v, sysroot, cache_dir) for k, v in sorted(formulas.items())]
@@ -225,8 +242,9 @@ def main():
             if tool_args:
                 subprocess.run(["llvm-install-name-tool", *tool_args, str(dylib)], check=True)
 
-        for sub in ("include", "lib", "share", "etc"):
-            link_tree(keg / sub, sysroot / sub)
+        if pkg_dir.name not in isolated_only:
+            for sub in ("include", "lib", "share", "etc"):
+                link_tree(keg / sub, sysroot / sub)
 
     pcs = sorted(p.name for p in (sysroot / "lib/pkgconfig").glob("*.pc"))
     print(f"Homebrew arm64 sysroot ready at {sysroot} ({len(pcs)} .pc files)", flush=True)

@@ -1,0 +1,35 @@
+{
+  "dxmt_commit": "2c2ebf19cd02d405d7bd72c88c76216425544155",
+  "metal_flags": [
+    "-std=metal3.0",
+    "--target=air64-apple-macos13.0"
+  ],
+  "metal_files": {
+    "bb1f622f63026a0154164ed385e91e9d759f5bada897e6b0a76ff7710bc5565d": {
+      "source": "src/airconv/shaders/air_msad.metal",
+      "air": "air_msad.air",
+      "air_sha256": "6c2a2b4d77e234a695ba58d8fa730681eb2bc586010356887c8267d061420f10"
+    },
+    "f17da691bffe9d2ab60d20e137d3ee71c3cbade714de3f35c0ee827578f320b8": {
+      "source": "src/airconv/shaders/air_samplepos.metal",
+      "air": "air_samplepos.air",
+      "air_sha256": "15523eeab9a764b3baf41676f3b7f9b9b89ff4390bc6e86f7b86ebc305039040"
+    },
+    "bd65b186ebc7572513d7873cf603521e500973f2629c2dd420f27ec163813653": {
+      "source": "src/airconv/shaders/air_tessellation.metal",
+      "air": "air_tessellation.air",
+      "air_sha256": "3e1af4b1846842d81c8405e904a7ca0df481274b10fc26895ae60932efcb1f21"
+    },
+    "63e6f8f47ca0139f9f270f4b12745ee8a5e3a745e78271fc4fec26a907b96159": {
+      "source": "src/dxmt/dxmt_command.metal",
+      "air": "dxmt_command.air",
+      "air_sha256": "21b3bcb760bad7c7804c1c6e4b3f576f87c4c4eb66a3a310bf420500159d939e"
+    }
+  },
+  "air_to_metallib": {
+    "21b3bcb760bad7c7804c1c6e4b3f576f87c4c4eb66a3a310bf420500159d939e": {
+      "metallib": "dxmt_command.metallib",
+      "metallib_sha256": "70ff423e0452f82e632702bace9e3643a5b69083adfba52521936f4447d6cef9"
+    }
+  }
+}

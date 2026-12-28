@@ -225,25 +225,73 @@ exec /usr/bin/pkg-config "$@"
 
     xcrun = bin_dir / "xcrun"
     xcrun.write_text(f"""#!/usr/bin/env bash
-case "$1" in
-  --find)
-    if [ "${{2:-}}" = "swiftc" ]; then
-      echo "{res_dir}/bin/swiftc"
-      exit 0
-    fi
-    which "$2"
-    ;;
-  --show-sdk-path)
-    echo "{sdk}"
-    ;;
-  --sdk)
-    shift 2
-    exec "$0" "$@"
-    ;;
-  *)
-    exec "$@"
-    ;;
-esac
+set -euo pipefail
+if [ "${{1:-}}" = "--find" ]; then
+  if [ "${{2:-}}" = "swiftc" ]; then
+    echo "{res_dir}/bin/swiftc"
+    exit 0
+  fi
+  which "$2"
+  exit $?
+fi
+if [ "${{1:-}}" = "--show-sdk-path" ]; then
+  echo "{sdk}"
+  exit 0
+fi
+if [ "${{1:-}}" = "--sdk" ] || [ "${{1:-}}" = "-sdk" ]; then
+  shift 2
+fi
+tool="${{1:-}}"
+if [ "$tool" = "metal" ] || [ "$tool" = "metallib" ]; then
+  shift
+  exec python3 - "$tool" "$@" <<'PY'
+import hashlib, json, os, shutil, sys
+from pathlib import Path
+
+tool = sys.argv[1]
+args = sys.argv[2:]
+shader_dir = Path(os.environ.get("VIM_DXMT_PREBUILT_SHADERS", ""))
+if not shader_dir.is_dir():
+    sys.exit(f"xcrun {{tool}} shim: VIM_DXMT_PREBUILT_SHADERS not set or missing: {{shader_dir}}")
+manifest = json.loads((shader_dir / "manifest.json").read_text(encoding="utf-8"))
+
+out_path = None
+in_path = None
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "-o" and i + 1 < len(args):
+        out_path = Path(args[i + 1])
+        i += 2
+    elif a == "-c" and i + 1 < len(args):
+        in_path = Path(args[i + 1])
+        i += 2
+    elif a.startswith("-"):
+        i += 1
+    else:
+        in_path = Path(a)
+        i += 1
+
+if not out_path or not in_path or not in_path.is_file():
+    sys.exit(f"xcrun {{tool}} shim: unable to parse input/output from args={{args!r}}")
+
+sha = hashlib.sha256(in_path.read_bytes()).hexdigest()
+if tool == "metal":
+    entry = manifest.get("metal_files", {{}}).get(sha)
+    if not entry:
+        sys.exit(f"xcrun metal shim: no prebuilt AIR for {{in_path}} (sha256={{sha}}). Regenerate Source/prebuilt/dxmt-shaders/.")
+    src_art = shader_dir / entry["air"]
+else:
+    entry = manifest.get("air_to_metallib", {{}}).get(sha)
+    if not entry:
+        sys.exit(f"xcrun metallib shim: no prebuilt metallib for {{in_path}} (sha256={{sha}}). Regenerate Source/prebuilt/dxmt-shaders/.")
+    src_art = shader_dir / entry["metallib"]
+
+out_path.parent.mkdir(parents=True, exist_ok=True)
+shutil.copyfile(src_art, out_path)
+PY
+fi
+exec "$@"
 """)
     xcrun.chmod(0o755)
 
@@ -315,6 +363,7 @@ objcpp_link_args = ['-L{brew}/lib', '-mmacosx-version-min={DEPLOY_TARGET}']
 
 [host_machine]
 system = 'darwin'
+subsystem = 'macos'
 cpu_family = 'aarch64'
 cpu = 'aarch64'
 endian = 'little'
@@ -716,8 +765,8 @@ def build_aero_runtime(repo: Path, work: Path, brew: Path, bin_dir: Path, cross_
     print(f"Built & stamped aero-runtime (stamp={aero_stamp[:12]})", flush=True)
 
 
-def build_qemu(repo: Path, work: Path, sdk: Path, brew: Path, bin_dir: Path, eng_pkg: Path, jobs: int):
-    print("=== [Stage 3/4] Cross-compiling QEMU (qemu-system-x86_64 + qemu-img) ===", flush=True)
+def build_qemu(repo: Path, work: Path, sdk: Path, brew: Path, bin_dir: Path, eng_pkg: Path, gpu_dir: Path, jobs: int):
+    print("=== [Stage 3/4] Cross-compiling QEMU (qemu-system-x86_64 + qemu-img + qemu-nbd) ===", flush=True)
     q_build = work / "qemu-build"
     if q_build.exists():
         shutil.rmtree(q_build)
@@ -727,10 +776,24 @@ def build_qemu(repo: Path, work: Path, sdk: Path, brew: Path, bin_dir: Path, eng
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     env["MACOSX_DEPLOYMENT_TARGET"] = DEPLOY_TARGET
-    env["PKG_CONFIG"] = str(bin_dir / "darwin-pkg-config")
-    env["PKG_CONFIG_LIBDIR"] = f"{brew}/lib/pkgconfig:{brew}/share/pkgconfig"
-    env["PKG_CONFIG_PATH"] = f"{brew}/lib/pkgconfig:{brew}/share/pkgconfig"
 
+    # Dedicated QEMU pkg-config wrapper: sees gpu_dir/lib/pkgconfig + brew/lib/pkgconfig,
+    # NEVER isolated openssl@3 or llvm@15 (strict GPLv2-only QEMU license boundary).
+    qemu_pkgcfg = bin_dir / "darwin-qemu-pkg-config"
+    pc_dirs = f"{gpu_dir}/lib/pkgconfig:{brew}/lib/pkgconfig:{brew}/share/pkgconfig"
+    qemu_pkgcfg.write_text(
+        "#!/usr/bin/env bash\n"
+        f'export PKG_CONFIG_LIBDIR="{pc_dirs}"\n'
+        f'export PKG_CONFIG_PATH="{pc_dirs}"\n'
+        'exec /usr/bin/pkg-config "$@"\n',
+        encoding="utf-8",
+    )
+    qemu_pkgcfg.chmod(0o755)
+    env["PKG_CONFIG"] = str(qemu_pkgcfg)
+    env["PKG_CONFIG_LIBDIR"] = pc_dirs
+    env["PKG_CONFIG_PATH"] = pc_dirs
+
+    angle_inc = gpu_dir / "include/angle"
     run([
         str(repo / "Source/vendor/qemu/configure"),
         f"--cross-prefix={prefix}",
@@ -746,6 +809,15 @@ def build_qemu(repo: Path, work: Path, sdk: Path, brew: Path, bin_dir: Path, eng
         "--disable-sdl",
         "--enable-pixman",
         "--enable-slirp",
+        "--enable-coreaudio",
+        "--enable-libusb",
+        "--enable-gnutls",
+        "--enable-png",
+        "--enable-vmnet",
+        "--enable-tpm",
+        "--enable-zstd",
+        "--enable-opengl",
+        "--enable-virglrenderer",
         "--enable-tools",
         "--disable-pvg",
         "--disable-docs",
@@ -755,18 +827,26 @@ def build_qemu(repo: Path, work: Path, sdk: Path, brew: Path, bin_dir: Path, eng
         "--disable-plugins",
         "--disable-tests",
         "--disable-nettle",
-        f"--extra-cflags=-I{brew}/include -mmacosx-version-min={DEPLOY_TARGET}",
-        f"--extra-cxxflags=-I{brew}/include -mmacosx-version-min={DEPLOY_TARGET}",
-        f"--extra-objcflags=-I{brew}/include -mmacosx-version-min={DEPLOY_TARGET}",
-        f"--extra-ldflags=-L{brew}/lib -L{sdk}/usr/lib/swift -mmacosx-version-min={DEPLOY_TARGET}",
+        f"--extra-cflags=-I{angle_inc} -I{gpu_dir}/include -I{brew}/include -mmacosx-version-min={DEPLOY_TARGET}",
+        f"--extra-cxxflags=-I{angle_inc} -I{gpu_dir}/include -I{brew}/include -mmacosx-version-min={DEPLOY_TARGET}",
+        f"--extra-objcflags=-I{angle_inc} -I{gpu_dir}/include -I{brew}/include -mmacosx-version-min={DEPLOY_TARGET}",
+        f"--extra-ldflags=-L{gpu_dir}/lib -L{brew}/lib -L{sdk}/usr/lib/swift -mmacosx-version-min={DEPLOY_TARGET}",
         "-Dvmsvga3d=enabled",
         "-Dvmport_ext=enabled",
         f"-Dhvdbt_engine={eng_pkg}",
         f"--python={sys.executable}",
     ], cwd=q_build, env=env)
 
-    run(["ninja", "-C", str(q_build), f"-j{jobs}", "qemu-system-x86_64", "qemu-img"], env=env)
-    return q_build / "qemu-system-x86_64", q_build / "qemu-img"
+    run(["ninja", "-C", str(q_build), f"-j{jobs}", "qemu-system-x86_64", "qemu-img", "qemu-nbd"], env=env)
+
+    # Enforce strict GPLv2-only QEMU separation: never link Apache-2.0 OpenSSL or libtpms into QEMU.
+    q_bin = q_build / "qemu-system-x86_64"
+    for dep in macho_deps(q_bin):
+        dep_name = Path(dep).name.lower()
+        if any(bad in dep_name for bad in ("libcrypto", "libssl", "libtpms", "libswtpm")):
+            raise RuntimeError(f"GPLv2 license boundary violation: qemu-system-x86_64 linked {dep}")
+
+    return q_bin, q_build / "qemu-img", q_build / "qemu-nbd"
 
 
 def compile_xcstrings(vim_src: Path, res_dir: Path):
@@ -792,7 +872,7 @@ def compile_xcstrings(vim_src: Path, res_dir: Path):
 
 def build_appkit_and_package(
     repo: Path, work: Path, bin_dir: Path, brew: Path,
-    q_bin: Path, q_img: Path, aero_dir: Path,
+    q_bin: Path, q_img: Path, q_nbd: Path, aero_dir: Path, gpu_dir: Path, ntdeploy_dir: Path,
     out_app: Path, dist_dir: Path, jobs: int, xp_iso: Path | None,
 ):
     print("=== [Stage 4/4] Cross-compiling AppKit, Relocating, Signing & Packaging ===", flush=True)
@@ -847,7 +927,7 @@ def build_appkit_and_package(
     frameworks = [
         "Foundation", "AppKit", "AVFoundation", "ApplicationServices",
         "Carbon", "CoreAudio", "CoreFoundation", "CoreGraphics", "CoreVideo",
-        "DiskArbitration", "IOKit", "IOSurface", "Metal", "QuartzCore",
+        "DiskArbitration", "GameController", "IOKit", "IOSurface", "Metal", "QuartzCore",
         "Security", "ServiceManagement", "SystemConfiguration",
         "UniformTypeIdentifiers", "vmnet",
     ]
@@ -894,20 +974,55 @@ def build_appkit_and_package(
         if (vim_src / plist_name).is_file():
             shutil.copyfile(vim_src / plist_name, res / plist_name)
 
-    # 3. Copy & relocate QEMU + transitive dylibs
+    # 3. Copy & relocate QEMU, vim-deploy, libexec helpers (virgl_render_server, swtpm),
+    #    VirtIO-GPU/Neptune dylibs, and all transitive non-system dylibs.
     bin_out = runtime / "bin"
+    libexec_out = runtime / "libexec"
     lib_out = runtime / "lib"
     bin_out.mkdir(parents=True, exist_ok=True)
+    libexec_out.mkdir(parents=True, exist_ok=True)
     lib_out.mkdir(parents=True, exist_ok=True)
     copied = {}
     queue = []
     relocated = []
-    for src_bin in (q_bin.resolve(), q_img.resolve()):
+    search_lib_dirs = [
+        gpu_dir / "lib",
+        brew / "lib",
+        brew / "opt/openssl@3/lib",
+    ]
+
+    for src_bin in (q_bin.resolve(), q_img.resolve(), q_nbd.resolve(), (ntdeploy_dir / "vim-deploy").resolve()):
         dst_bin = bin_out / src_bin.name
         shutil.copyfile(src_bin, dst_bin)
         dst_bin.chmod(0o755)
         queue.append((src_bin, dst_bin, False))
         relocated.append(dst_bin)
+
+    for helper_name in ("virgl_render_server", "swtpm"):
+        src_h = (gpu_dir / "libexec" / helper_name).resolve()
+        dst_h = libexec_out / helper_name
+        shutil.copyfile(src_h, dst_h)
+        dst_h.chmod(0o755)
+        queue.append((src_h, dst_h, False))
+        relocated.append(dst_h)
+
+    for gpu_lib_name in (
+        "libEGL.dylib",
+        "libGLESv2.dylib",
+        "libepoxy.0.dylib",
+        "libvirglrenderer.1.dylib",
+        "libdxmt-native.dylib",
+        "libd3dmetal-native.dylib",
+    ):
+        src_l = (gpu_dir / "lib" / gpu_lib_name).resolve()
+        if not src_l.is_file():
+            raise FileNotFoundError(f"Missing required GPU runtime dylib: {src_l}")
+        dst_l = lib_out / src_l.name
+        copied[src_l.name] = src_l
+        shutil.copyfile(src_l, dst_l)
+        dst_l.chmod(0o755)
+        queue.append((src_l, dst_l, True))
+        relocated.append(dst_l)
 
     while queue:
         orig, dest, is_dylib = queue.pop(0)
@@ -931,10 +1046,22 @@ def build_appkit_and_package(
                     if cand.is_file():
                         resolved = cand
                         break
+                if not resolved:
+                    for sd in search_lib_dirs:
+                        cand = (sd / rel).resolve()
+                        if cand.is_file():
+                            resolved = cand
+                            break
             else:
                 cand = Path(dep)
                 if cand.is_file():
                     resolved = cand.resolve()
+                else:
+                    for sd in search_lib_dirs:
+                        cand2 = (sd / cand.name).resolve()
+                        if cand2.is_file():
+                            resolved = cand2
+                            break
             if not resolved or not resolved.is_file():
                 raise RuntimeError(f"Unresolved non-system dylib {dep!r} in {orig}")
             target = lib_out / resolved.name
@@ -948,11 +1075,19 @@ def build_appkit_and_package(
             if dep != rel_ref:
                 subprocess.run(["llvm-install-name-tool", "-change", dep, rel_ref, str(dest)], check=True)
 
+    for link_name, target_name in (
+        ("libepoxy.dylib", "libepoxy.0.dylib"),
+        ("libvirglrenderer.dylib", "libvirglrenderer.1.dylib"),
+    ):
+        lp = lib_out / link_name
+        if (lib_out / target_name).is_file() and not lp.exists() and not lp.is_symlink():
+            os.symlink(target_name, lp)
+
     work_prefix = str(work.resolve())
     for b in relocated:
         strip_dev_rpaths(b, work_prefix)
 
-    # 4. Bundle pc-bios, OVMF, aero-runtime, optional XP tools ISO
+    # 4. Bundle pc-bios, OVMF (x64 + IA32), DeploymentLicenses, Drivers/viogpu3d, aero-runtime, optional XP tools ISO
     dest_bios = runtime / "pc-bios"
     dest_bios.mkdir(parents=True, exist_ok=True)
     for pat in ("*.rom", "bios*.bin", "vgabios*.bin", "kvmvapic.bin", "linuxboot*.bin", "multiboot*.bin", "pvh.bin", "README"):
@@ -962,7 +1097,22 @@ def build_appkit_and_package(
     for sub in ("keymaps", "descriptors"):
         if (qemu_src / "pc-bios" / sub).is_dir():
             shutil.copytree(qemu_src / "pc-bios" / sub, dest_bios / sub, dirs_exist_ok=True)
-    shutil.copyfile(src / "prebuilt/firmware/OVMF_CODE.fd", runtime / "Firmware/OVMF_CODE.fd")
+    for fw_name in ("OVMF_CODE.fd", "OVMF_VARS.fd", "OVMF_IA32_CODE.fd", "OVMF_IA32_VARS.fd"):
+        fw_src = src / "prebuilt/firmware" / fw_name
+        if fw_src.is_file():
+            shutil.copyfile(fw_src, runtime / "Firmware" / fw_name)
+    if (ntdeploy_dir / "licenses").is_dir():
+        shutil.copytree(ntdeploy_dir / "licenses", runtime / "DeploymentLicenses", dirs_exist_ok=True)
+
+    viogpu_src = src / "drivers/viogpu3d"
+    for pkg in ("win2022-pkg", "win7-pkg"):
+        pkg_src = viogpu_src / pkg
+        if (pkg_src / "viogpu3d.inf").is_file():
+            pkg_dst = runtime / "Drivers/viogpu3d" / pkg
+            pkg_dst.mkdir(parents=True, exist_ok=True)
+            for entry in sorted(pkg_src.iterdir()):
+                if entry.is_file() and not entry.name.startswith("."):
+                    shutil.copyfile(entry, pkg_dst / entry.name)
 
     dest_aero = runtime / "aero-runtime"
     dest_aero_lib = dest_aero / "lib"
@@ -1012,10 +1162,13 @@ def build_appkit_and_package(
     if not ent.is_file():
         ent = src / "HybridHypervisor/Engine.entitlements"
     for item in sorted(set(relocated + aero_libs)):
-        if item.parent == bin_out:
+        if item.parent in (bin_out, libexec_out):
             continue
         subprocess.run(["rcodesign", "sign", str(item)], check=True, stdout=subprocess.DEVNULL)
-    subprocess.run(["rcodesign", "sign", str(bin_out / "qemu-img")], check=True, stdout=subprocess.DEVNULL)
+    for helper in ("virgl_render_server", "swtpm"):
+        subprocess.run(["rcodesign", "sign", str(libexec_out / helper)], check=True, stdout=subprocess.DEVNULL)
+    for tool in ("qemu-img", "qemu-nbd", "vim-deploy"):
+        subprocess.run(["rcodesign", "sign", str(bin_out / tool)], check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["rcodesign", "sign", "--entitlements-xml-path", str(ent), str(bin_out / "qemu-system-x86_64")], check=True, stdout=subprocess.DEVNULL)
     run([
         "rcodesign", "sign",
@@ -1068,6 +1221,8 @@ def main():
     ap.add_argument("--sdk", type=Path, required=True)
     ap.add_argument("--brew-sysroot", type=Path, required=True)
     ap.add_argument("--aero-runtime", type=Path, required=True)
+    ap.add_argument("--gpu-runtime", type=Path, default=None)
+    ap.add_argument("--ntdeploy-cache", type=Path, default=None)
     ap.add_argument("--work", type=Path, required=True)
     ap.add_argument("--output-app", type=Path, required=True)
     ap.add_argument("--dist", type=Path, required=True)
@@ -1082,6 +1237,8 @@ def main():
     aero_dir = args.aero_runtime.resolve()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
+    gpu_dir = (args.gpu_runtime.resolve() if args.gpu_runtime else (work / "gpu-runtime")).resolve()
+    ntdeploy_dir = (args.ntdeploy_cache.resolve() if args.ntdeploy_cache else (work / "ntdeploy-cache")).resolve()
     swift_cache = (
         args.swift_cache.resolve()
         if args.swift_cache
@@ -1090,19 +1247,41 @@ def main():
 
     bin_dir, res_dir, cross_ini = setup_toolchain(work, sdk, brew)
 
-    # Single-machine multi-process pipelining: overlap aero-runtime (git clone + meson + DXVK)
-    # with HybridEngine (swiftc + CEngine) and QEMU (configure + ninja)
-    # so idle cores during configure/clone/link tails stay saturated.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    tools_dir = Path(__file__).resolve().parent
+    sys.path.insert(0, str(tools_dir))
+    import importlib.util
+
+    def load_helper(fname: str):
+        spec = importlib.util.spec_from_file_location(fname.replace("-", "_").replace(".py", ""), tools_dir / fname)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    nt_mod = load_helper("build-ntdeploy-linux.py")
+    gpu_mod = load_helper("build-gpu-runtime-linux.py")
+
+    # Overlap independent cross-builds (aero-runtime, ntdeploy, GPU+vTPM runtime, HybridEngine)
+    # before QEMU links against HybridEngine + virglrenderer/libepoxy/ANGLE.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         aero_fut = pool.submit(
             build_aero_runtime, repo, work, brew, bin_dir, cross_ini, aero_dir, args.jobs
         )
-        eng_pkg = build_hybrid_engine(repo, work, sdk, bin_dir, res_dir, args.jobs, swift_cache=swift_cache)
-        q_bin, q_img = build_qemu(repo, work, sdk, brew, bin_dir, eng_pkg, args.jobs)
+        nt_fut = pool.submit(
+            nt_mod.build_ntdeploy, repo, work, sdk, bin_dir, ntdeploy_dir, max(2, args.jobs // 2)
+        )
+        eng_fut = pool.submit(
+            build_hybrid_engine, repo, work, sdk, bin_dir, res_dir, args.jobs, swift_cache
+        )
+        gpu_mod.build_gpu_and_vtpm_runtime(
+            repo, work, sdk, brew, bin_dir, cross_ini, gpu_dir, args.jobs
+        )
+        eng_pkg = eng_fut.result()
+        q_bin, q_img, q_nbd = build_qemu(repo, work, sdk, brew, bin_dir, eng_pkg, gpu_dir, args.jobs)
         aero_fut.result()
+        nt_fut.result()
 
     build_appkit_and_package(
-        repo, work, bin_dir, brew, q_bin, q_img, aero_dir,
+        repo, work, bin_dir, brew, q_bin, q_img, q_nbd, aero_dir, gpu_dir, ntdeploy_dir,
         args.output_app.resolve(), args.dist.resolve(), args.jobs, args.xp_vmware_tools_iso,
     )
 

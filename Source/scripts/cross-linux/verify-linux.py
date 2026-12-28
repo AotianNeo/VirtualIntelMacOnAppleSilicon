@@ -31,11 +31,19 @@ def main():
         app / "Contents/MacOS/ChimeraVM",
         rt / "bin/qemu-system-x86_64",
         rt / "bin/qemu-img",
+        rt / "bin/qemu-nbd",
+        rt / "bin/vim-deploy",
+        rt / "libexec/virgl_render_server",
+        rt / "libexec/swtpm",
         *sorted(p for p in (rt / "lib").glob("*.dylib") if not p.is_symlink()),
         *sorted(p for p in (rt / "aero-runtime/lib").glob("*.dylib") if not p.is_symlink()),
     ]
     bad_prefixes = ("/work/", "/tmp/", "/home/", "/root/", "/opt/homebrew", "/usr/local", "/Users/", "/private/")
-    forbidden_qemu = ("AppKit.framework", "Cocoa.framework", "OpenGL.framework", "ApplicationServices.framework", "CoreGraphics.framework", "libSDL2")
+    forbidden_qemu = (
+        "AppKit.framework", "Cocoa.framework", "OpenGL.framework",
+        "ApplicationServices.framework", "CoreGraphics.framework", "libSDL2",
+        "libcrypto", "libssl", "libtpms", "libswtpm",
+    )
 
     for m in machos:
         if not m.is_file():
@@ -84,6 +92,21 @@ def main():
         app / "Contents/Resources/en.lproj/Localizable.strings",
         app / "Contents/Resources/zh-Hans.lproj/Localizable.strings",
         rt / "Firmware/OVMF_CODE.fd",
+        rt / "Firmware/OVMF_IA32_CODE.fd",
+        rt / "Firmware/OVMF_IA32_VARS.fd",
+        rt / "DeploymentLicenses/wimlib.txt",
+        rt / "Drivers/viogpu3d/win2022-pkg/viogpu3d.inf",
+        rt / "Drivers/viogpu3d/win7-pkg/viogpu3d.inf",
+        rt / "bin/qemu-nbd",
+        rt / "bin/vim-deploy",
+        rt / "libexec/virgl_render_server",
+        rt / "libexec/swtpm",
+        rt / "lib/libEGL.dylib",
+        rt / "lib/libGLESv2.dylib",
+        rt / "lib/libepoxy.0.dylib",
+        rt / "lib/libvirglrenderer.1.dylib",
+        rt / "lib/libdxmt-native.dylib",
+        rt / "lib/libd3dmetal-native.dylib",
         rt / "pc-bios/bios-256k.bin",
         rt / "pc-bios/vgabios-stdvga.bin",
         rt / "pc-bios/efi-virtio.rom",
@@ -131,7 +154,8 @@ def main():
         "#pragma once\n#include <stddef.h>\n"
         "static inline int sysctlbyname(const char *n, void *o, size_t *ol, void *np, size_t nl) { (void)n;(void)o;(void)ol;(void)np;(void)nl; return -1; }\n"
     )
-    c_srcs = sorted(p for p in cdir.rglob("*.c") if p.name != "monitor_blob.c")
+    # halt.c is Apple-only kqueue + AudioToolbox/AudioWorkInterval scheduling (verified via Darwin cross-compile in Stage 1).
+    c_srcs = sorted(p for p in cdir.rglob("*.c") if p.name not in ("monitor_blob.c", "halt.c"))
     for src in c_srcs:
         subprocess.run([
             "clang", "-O2", "-march=armv8.5-a+crc",
