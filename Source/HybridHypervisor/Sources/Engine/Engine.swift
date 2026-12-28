@@ -84,13 +84,24 @@ public enum RunOutcome: Equatable, Sendable {
     case fallback(rip: UInt64)
 }
 
-/// Who is in the code cache. Resetting it needs them all out, each at an x86 boundary or out of the engine, and none back in until it is done.
+/// Coordinates two distinct SMP barriers across vCPUs:
+/// 1. Code-cache barrier (`inside` / `flushing`): held while a vCPU holds any pointer into the
+///    translated code cache (including mid-block `elr` across `HC_MMIO` / `HC_PORT` / `HC_VMPORT`).
+///    Released only at clean x86 boundaries (`HC_PARK`, `HC_HLT`, `HC_BOUNDARY`, runLoop exit) so
+///    code-cache resets and ring evictions never zero translated code a vCPU will `eret` back into.
+/// 2. Stage-2 barrier (`stage2Inside` / `stage2Remapping`): held while a vCPU may execute inside
+///    `hv_vcpu_run()`. Released across blocking device I/O (`HC_MMIO`, `HC_PORT`, `HC_VMPORT`) and
+///    while parked in a code-cache flush so `remapDirect()` can update stage-2 mappings without
+///    AB-BA deadlocking against BQL-taking MMIO (e.g., `virtio_gpu_reset()`) or a concurrent flush.
 final class CodeCacheGate: @unchecked Sendable {
     let condition = NSCondition()
     var inside = 0
     var insideThreads: [UInt: Int] = [:]
     var flushing = false
     var flushGeneration: UInt64 = 0
+    var stage2Inside = 0
+    var stage2InsideThreads: [UInt: Int] = [:]
+    var stage2Remapping = false
     var engines: [Engine] = []
     var byIndex: [Engine?] = Array(repeating: nil, count: Int(kMaxVcpus))
     /// Lock-free vCPU handle table indexed by cpuIndex (0..<kMaxVcpus), written once at vCPU setup before any IPI targets it.
@@ -120,12 +131,26 @@ final class CodeCacheGate: @unchecked Sendable {
         condition.unlock()
     }
 
+    private func incrementThread(_ map: inout [UInt: Int], tid: UInt) {
+        map[tid, default: 0] += 1
+    }
+
+    private func decrementThread(_ map: inout [UInt: Int], tid: UInt) {
+        if let n = map[tid], n > 1 {
+            map[tid] = n - 1
+        } else {
+            map.removeValue(forKey: tid)
+        }
+    }
+
     func enter() {
         let tid = UInt(bitPattern: pthread_self())
         condition.lock()
-        while flushing { condition.wait() }
+        while flushing || stage2Remapping { condition.wait() }
         inside += 1
-        insideThreads[tid, default: 0] += 1
+        incrementThread(&insideThreads, tid: tid)
+        stage2Inside += 1
+        incrementThread(&stage2InsideThreads, tid: tid)
         condition.unlock()
     }
 
@@ -133,13 +158,68 @@ final class CodeCacheGate: @unchecked Sendable {
         let tid = UInt(bitPattern: pthread_self())
         condition.lock()
         inside -= 1
-        if let n = insideThreads[tid], n > 1 {
-            insideThreads[tid] = n - 1
-        } else {
-            insideThreads.removeValue(forKey: tid)
-        }
-        if flushing { condition.broadcast() }
+        decrementThread(&insideThreads, tid: tid)
+        stage2Inside -= 1
+        decrementThread(&stage2InsideThreads, tid: tid)
+        if flushing || stage2Remapping { condition.broadcast() }
         condition.unlock()
+    }
+
+    /// Release only the stage-2 execution barrier across blocking device I/O while keeping
+    /// the code-cache barrier held so this vCPU's mid-block `elr` cannot be evicted.
+    func leaveStage2() {
+        let tid = UInt(bitPattern: pthread_self())
+        condition.lock()
+        stage2Inside -= 1
+        decrementThread(&stage2InsideThreads, tid: tid)
+        if stage2Remapping { condition.broadcast() }
+        condition.unlock()
+    }
+
+    /// Re-acquire the stage-2 execution barrier after device I/O. Never waits on `flushing`
+    /// because this vCPU still holds `inside` and must resume EL1 to reach an x86 boundary.
+    func enterStage2() {
+        let tid = UInt(bitPattern: pthread_self())
+        condition.lock()
+        while stage2Remapping { condition.wait() }
+        stage2Inside += 1
+        incrementThread(&stage2InsideThreads, tid: tid)
+        condition.unlock()
+    }
+
+    /// Park a vCPU that hit `flushing` while already at a clean x86 boundary (e.g., HC_TRANSLATE).
+    /// Caller must hold `condition`. Returns with `condition` unlocked and both barriers re-acquired.
+    func yieldToActiveFlushLocked() {
+        let tid = UInt(bitPattern: pthread_self())
+        inside -= 1
+        decrementThread(&insideThreads, tid: tid)
+        stage2Inside -= 1
+        decrementThread(&stage2InsideThreads, tid: tid)
+        condition.broadcast()
+        while flushing || stage2Remapping { condition.wait() }
+        inside += 1
+        incrementThread(&insideThreads, tid: tid)
+        stage2Inside += 1
+        incrementThread(&stage2InsideThreads, tid: tid)
+        condition.unlock()
+    }
+
+    /// Release this thread's stage-2 occupancy while it coordinates a code-cache flush on the host.
+    /// Caller must hold `condition`.
+    func dropSelfStage2Locked() {
+        let tid = UInt(bitPattern: pthread_self())
+        stage2Inside -= 1
+        decrementThread(&stage2InsideThreads, tid: tid)
+        if stage2Remapping { condition.broadcast() }
+    }
+
+    /// Re-acquire this thread's stage-2 occupancy after a code-cache flush completes.
+    /// Caller must hold `condition`.
+    func restoreSelfStage2Locked() {
+        let tid = UInt(bitPattern: pthread_self())
+        while stage2Remapping { condition.wait() }
+        stage2Inside += 1
+        incrementThread(&stage2InsideThreads, tid: tid)
     }
 }
 
@@ -416,11 +496,7 @@ public final class Engine {
     private func resetCodeCacheWithOthersOut(afterGeneration: UInt64? = nil, forceAll: Bool = false, forcePrivate: Bool = false) {
         gate.condition.lock()
         if gate.flushing { // another vCPU got here first: this one counts as out
-            gate.inside -= 1
-            gate.condition.broadcast()
-            while gate.flushing { gate.condition.wait() }
-            gate.inside += 1
-            gate.condition.unlock()
+            gate.yieldToActiveFlushLocked()
             return
         }
         if let expected = afterGeneration, gate.flushGeneration != expected {
@@ -428,6 +504,7 @@ public final class Engine {
             return
         }
         gate.flushing = true
+        gate.dropSelfStage2Locked()
         while gate.inside > 1 {
             for engine in gate.engines where engine !== self { engine.requestBoundary() }
             gate.condition.wait(until: Date(timeIntervalSinceNow: 0.001))
@@ -447,6 +524,7 @@ public final class Engine {
         gate.flushGeneration &+= 1
         gate.flushing = false
         gate.condition.broadcast()
+        gate.restoreSelfStage2Locked()
         gate.condition.unlock()
     }
 
@@ -454,14 +532,11 @@ public final class Engine {
         if severalVCPUs {
             gate.condition.lock()
             if gate.flushing {
-                gate.inside -= 1
-                gate.condition.broadcast()
-                while gate.flushing { gate.condition.wait() }
-                gate.inside += 1
-                gate.condition.unlock()
+                gate.yieldToActiveFlushLocked()
                 return
             }
             gate.flushing = true
+            gate.dropSelfStage2Locked()
             while gate.inside > 1 {
                 for engine in gate.engines where engine !== self { engine.requestBoundary() }
                 gate.condition.wait(until: Date(timeIntervalSinceNow: 0.001))
@@ -478,8 +553,10 @@ public final class Engine {
         translatorLock.unlock()
         if severalVCPUs {
             gate.condition.lock()
+            gate.flushGeneration &+= 1
             gate.flushing = false
             gate.condition.broadcast()
+            gate.restoreSelfStage2Locked()
             gate.condition.unlock()
         }
     }
@@ -1293,10 +1370,12 @@ public final class Engine {
             if c.pointee.req_a.4 != 0 {
                 tally?.mmioSample(rip: c.pointee.req_a.4, gpa: c.pointee.req_a.0, size: c.pointee.req_a.1, write: c.pointee.req_a.2 != 0)
             }
-            // Release CodeCacheGate across BQL-taking MMIO so paths like virtio_gpu_reset()
-            // (qemu_cond_wait_bql) cannot AB-BA deadlock against qemu_main calling remapDirect().
-            gate.leave()
-            defer { gate.enter() }
+            // Release only the stage-2 barrier across BQL-taking MMIO so paths like
+            // virtio_gpu_reset() (qemu_cond_wait_bql) cannot AB-BA deadlock against qemu_main
+            // calling remapDirect(), while keeping the code-cache barrier held because EL1
+            // returns directly to this translated block's mid-block `elr`.
+            gate.leaveStage2()
+            defer { gate.enterStage2() }
             if c.pointee.req_a.2 != 0 {
                 machine.mmioWrite(address: c.pointee.req_a.0, size: Int(c.pointee.req_a.1), value: c.pointee.req_a.3)
             } else {
@@ -1306,8 +1385,8 @@ public final class Engine {
             guard let machine else { throw EngineError.stop("port access with no machine attached") }
             tally?.port(UInt16(truncatingIfNeeded: c.pointee.req_a.0))
             portCount += 1
-            gate.leave()
-            defer { gate.enter() }
+            gate.leaveStage2()
+            defer { gate.enterStage2() }
             if c.pointee.req_a.2 != 0 {
                 machine.portWrite(
                     port: UInt16(truncatingIfNeeded: c.pointee.req_a.0), size: Int(c.pointee.req_a.1),
@@ -1481,8 +1560,8 @@ public final class Engine {
                 c.pointee.x.0, c.pointee.x.1, c.pointee.x.2, c.pointee.x.3,
                 c.pointee.x.5, c.pointee.x.6, c.pointee.x.7,
             ]
-            gate.leave()
-            defer { gate.enter() }
+            gate.leaveStage2()
+            defer { gate.enterStage2() }
             if machine.vmport(regs: &regs, port: port, size: size, isWrite: isWrite) {
                 c.pointee.x.0 = regs[0]
                 c.pointee.x.1 = regs[1]
@@ -1847,29 +1926,29 @@ public final class Engine {
         }
         let caller = UInt(bitPattern: pthread_self())
         gate.condition.lock()
-        let selfInside = gate.insideThreads[caller] ?? 0
-        while gate.flushing {
-            if selfInside > 0 {
-                // Avoid deadlocking another active flusher waiting for inside <= 0/1.
-                gate.inside -= selfInside
+        let selfStage2Inside = gate.stage2InsideThreads[caller] ?? 0
+        while gate.stage2Remapping {
+            if selfStage2Inside > 0 {
+                // Avoid deadlocking another concurrent remapper waiting for stage2Inside <= 0/1.
+                gate.stage2Inside -= selfStage2Inside
                 gate.condition.broadcast()
                 gate.condition.wait()
-                gate.inside += selfInside
+                gate.stage2Inside += selfStage2Inside
             } else {
                 gate.condition.wait()
             }
         }
-        gate.flushing = true
+        gate.stage2Remapping = true
         let engines = gate.engines
         for engine in engines { engine.ctx.pointee.direct_flush = 1 }
-        while gate.inside > selfInside {
+        while gate.stage2Inside > selfStage2Inside {
             for engine in engines { engine.requestBoundary() }
             gate.condition.wait(until: Date(timeIntervalSinceNow: 0.001))
         }
         gate.condition.unlock()
         defer {
             gate.condition.lock()
-            gate.flushing = false
+            gate.stage2Remapping = false
             gate.condition.broadcast()
             gate.condition.unlock()
         }
