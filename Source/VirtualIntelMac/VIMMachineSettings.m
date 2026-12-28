@@ -1212,112 +1212,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
         NSString *explanation=[mode isEqual:@"host"]?VIMLocalized(@"settings.connects-to-this-mac-and-other-host-only-virtual-macs", @"Connects to this Mac and other host-only virtual machines, without access to the internet."):([mode isEqual:@"bridged"]?VIMLocalized(@"settings.connects-directly-to-your-local-network-other-devices-can-reach", @"Connects directly to your local network. Other devices can reach services you enable inside the virtual machine."):VIMLocalized(@"settings.the-virtual-mac-shares-this-mac-s-internet-connection", @"The virtual machine shares this Mac’s internet connection."));
         NSTextField *explanationLabel=VIMText(explanation,NO);
-        BOOL supportsModernHTTPS=self.machine.windowsGuest&&VIMWindowsCapabilitiesForConfiguration(self.machine.guest,self.machine.configuration).requiresLegacyModernHTTPS;
-        if(!supportsModernHTTPS) {
-            NSStackView *column=VIMColumn(@[grid,explanationLabel]);
-            [explanationLabel.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
-            return column;
-        }
-        NSDictionary<NSString *,id> *gtStatus=[VIMSession guestToolsStatusForMachine:self.machine]?:@{};
-        BOOL vmRunning=[gtStatus[@"Running"] boolValue];
-        BOOL agentConnected=[gtStatus[@"Connected"] boolValue];
-        BOOL toolsInstalled=[gtStatus[@"Installed"] boolValue];
-        BOOL tls12Enabled=[gtStatus[@"TLS12Enabled"] boolValue];
-        BOOL tlsRebootRequired=[gtStatus[@"TLSRebootRequired"] boolValue];
-        BOOL kb3140245Present=[gtStatus[@"KB3140245Present"] boolValue];
-        BOOL kb4019276Present=[gtStatus[@"KB4019276Present"] boolValue];
-        BOOL certsOutdated=[gtStatus[@"RootCertsOutdated"] boolValue];
-        BOOL installerRunning=[gtStatus[@"InstallerRunning"] boolValue];
-        NSString *guestOS=[gtStatus[@"GuestOSVersion"] isKindOfClass:NSString.class]?gtStatus[@"GuestOSVersion"]:@"";
-
-        NSString *statusText=nil;
-        NSString *iconName=@"info.circle";
-        NSColor *iconColor=NSColor.secondaryLabelColor;
-        NSString *actionTitle=nil;
-        SEL actionSelector=@selector(applyModernHTTPSNow:);
-        BOOL actionEnabled=NO;
-
-        if(tlsRebootRequired) {
-            statusText=VIMLocalized(@"settings.network.modern-https.status.reboot", @"Configured — restart Windows to activate");
-            iconName=@"arrow.clockwise.circle.fill";
-            iconColor=NSColor.systemOrangeColor;
-            actionTitle=VIMLocalized(@"settings.network.modern-https.action.restart", @"Restart Windows");
-            actionSelector=@selector(restartGuestForModernHTTPS:);
-            actionEnabled=vmRunning;
-        } else if(tls12Enabled) {
-            if([guestOS hasPrefix:@"6.0"]&&!kb4019276Present) {
-                statusText=VIMLocalized(@"settings.network.modern-https.status.vista-kb", @"Root CAs updated — Vista requires KB4019276 for TLS 1.2");
-                iconName=@"exclamationmark.triangle.fill";
-                iconColor=NSColor.systemOrangeColor;
-                if(vmRunning&&agentConnected) {
-                    actionTitle=VIMLocalized(@"settings.network.modern-https.action.update-certs", @"Update Root CAs");
-                    actionSelector=@selector(applyModernHTTPSNow:);
-                    actionEnabled=!installerRunning;
-                } else if(!toolsInstalled) {
-                    actionTitle=VIMLocalized(@"settings.guest-tools.action.install", @"Install Guest Tools…");
-                    actionSelector=@selector(installGuestToolsAction:);
-                    actionEnabled=vmRunning&&!installerRunning;
-                } else {
-                    actionTitle=VIMLocalized(@"settings.network.modern-https.action.update-certs", @"Update Root CAs");
-                    actionSelector=@selector(applyModernHTTPSNow:);
-                    actionEnabled=NO;
-                }
-            } else if([guestOS hasPrefix:@"6.1"]&&!kb3140245Present) {
-                statusText=VIMLocalized(@"settings.network.modern-https.status.win7-kb", @"Enabled for apps — install KB3140245 for WinHTTP TLS 1.2");
-                iconName=@"exclamationmark.triangle.fill";
-                iconColor=NSColor.systemOrangeColor;
-                actionTitle=VIMLocalized(@"settings.network.modern-https.action.update-certs", @"Update Root CAs");
-                actionSelector=@selector(applyModernHTTPSNow:);
-                actionEnabled=vmRunning&&agentConnected&&!installerRunning;
-            } else if(certsOutdated) {
-                statusText=VIMLocalized(@"settings.network.modern-https.status.outdated", @"Enabled — newer Root CAs available");
-                iconName=@"exclamationmark.circle.fill";
-                iconColor=NSColor.systemOrangeColor;
-                actionTitle=VIMLocalized(@"settings.network.modern-https.action.update-certs", @"Update Root CAs");
-                actionSelector=@selector(applyModernHTTPSNow:);
-                actionEnabled=vmRunning&&!installerRunning;
-            } else {
-                statusText=VIMLocalized(@"settings.network.modern-https.status.enabled", @"Enabled (TLS 1.2 & Root CAs up to date)");
-                iconName=@"checkmark.circle.fill";
-                iconColor=NSColor.systemGreenColor;
-                actionTitle=VIMLocalized(@"settings.network.modern-https.action.update-certs", @"Update Root CAs");
-                actionSelector=@selector(applyModernHTTPSNow:);
-                actionEnabled=vmRunning&&agentConnected&&!installerRunning;
-            }
-        } else {
-            statusText=VIMLocalized(@"settings.network.modern-https.status.not-configured", @"Not configured");
-            iconName=@"info.circle";
-            iconColor=NSColor.secondaryLabelColor;
-            actionTitle=VIMLocalized(@"settings.network.modern-https.action.enable", @"Enable Modern HTTPS…");
-            actionSelector=@selector(applyModernHTTPSNow:);
-            actionEnabled=vmRunning&&!installerRunning;
-        }
-
-        NSBox *divider=[NSBox new];divider.boxType=NSBoxSeparator;
-        NSTextField *httpsTitle=VIMText(VIMLocalized(@"settings.network.modern-https-title", @"Modern HTTPS (TLS 1.2 & Root CA)"),YES);
-        NSImageView *statusIcon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:iconName accessibilityDescription:nil]];
-        statusIcon.symbolConfiguration=[NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium];
-        statusIcon.contentTintColor=iconColor;
-        statusIcon.translatesAutoresizingMaskIntoConstraints=NO;
-        [statusIcon.widthAnchor constraintEqualToConstant:16].active=YES;
-        [statusIcon.heightAnchor constraintEqualToConstant:16].active=YES;
-        NSTextField *statusLabel=VIMText(statusText,NO);
-        statusLabel.textColor=NSColor.labelColor;
-        statusLabel.font=[NSFont systemFontOfSize:12];
-        [statusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-        NSStackView *statusRow=[NSStackView stackViewWithViews:@[statusIcon,statusLabel]];
-        statusRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
-        statusRow.alignment=NSLayoutAttributeTop;
-        statusRow.spacing=6;
-        NSButton *actionButton=[self button:actionTitle action:actionSelector];
-        actionButton.enabled=actionEnabled;
-        NSStackView *httpsSection=VIMColumn(@[httpsTitle,statusRow,actionButton]);
-        httpsSection.spacing=8;
-        NSStackView *column=VIMColumn(@[grid,explanationLabel,divider,httpsSection]);column.spacing=12;
+        NSStackView *column=VIMColumn(@[grid,explanationLabel]);
         [explanationLabel.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
-        [divider.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
-        [httpsSection.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
-        [statusRow.widthAnchor constraintEqualToAnchor:httpsSection.widthAnchor].active=YES;
         return column;
     }
     if([category isEqual:kVIMSettingsCategoryInput]) {
@@ -1420,69 +1316,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         }
         NSGridView *grid=[NSGridView gridViewWithViews:rows];grid.columnSpacing=12;grid.rowSpacing=14;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
         NSTextField *note=VIMText(VIMLocalized(@"vimmachinesettings.connect-iso-cdr-toast-or-unencrypted-dmg-images", @"Connect ISO, CDR, Toast or unencrypted DMG images."),NO);
-        if(!self.machine.windowsGuest) {
-            NSStackView *column=VIMColumn(@[grid,note]);
-            [note.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
-            return column;
-        }
-        NSDictionary<NSString *,id> *gtStatus=[VIMSession guestToolsStatusForMachine:self.machine]?:@{};
-        BOOL vmRunning=[gtStatus[@"Running"] boolValue];
-        BOOL agentConnected=[gtStatus[@"Connected"] boolValue];
-        BOOL toolsInstalled=[gtStatus[@"Installed"] boolValue];
-        BOOL updateAvailable=[gtStatus[@"UpdateAvailable"] boolValue];
-        BOOL installerRunning=[gtStatus[@"InstallerRunning"] boolValue];
-        NSString *driverVer=[gtStatus[@"DriverVersion"] isKindOfClass:NSString.class]?gtStatus[@"DriverVersion"]:@"";
-        NSString *agentVer=[gtStatus[@"AgentVersion"] isKindOfClass:NSString.class]?gtStatus[@"AgentVersion"]:@"";
-        NSString *driverDisplay=driverVer.length?driverVer:@"—";
-        NSString *agentDisplay=agentVer.length?agentVer:@"—";
-
-        NSString *toolsStatusText=nil;
-        NSString *toolsIconName=@"info.circle";
-        NSColor *toolsIconColor=NSColor.secondaryLabelColor;
-        if(toolsInstalled&&updateAvailable) {
-            toolsStatusText=[NSString stringWithFormat:VIMLocalized(@"settings.guest-tools.status.update", @"Update available · Driver %@ · Agent %@"),driverDisplay,agentDisplay];
-            toolsIconName=@"arrow.up.circle.fill";
-            toolsIconColor=NSColor.systemOrangeColor;
-        } else if(agentConnected) {
-            toolsStatusText=[NSString stringWithFormat:VIMLocalized(@"settings.guest-tools.status.connected", @"Connected · Driver %@ · Agent %@"),driverDisplay,agentDisplay];
-            toolsIconName=@"checkmark.circle.fill";
-            toolsIconColor=NSColor.systemGreenColor;
-        } else if(toolsInstalled) {
-            toolsStatusText=[NSString stringWithFormat:VIMLocalized(@"settings.guest-tools.status.installed", @"Installed · Driver %@ · Agent %@"),driverDisplay,agentDisplay];
-            toolsIconName=@"checkmark.circle";
-            toolsIconColor=NSColor.secondaryLabelColor;
-        } else {
-            toolsStatusText=VIMLocalized(@"settings.guest-tools.status.not-installed", @"Not installed");
-        }
-
-        NSBox *divider=[NSBox new];divider.boxType=NSBoxSeparator;
-        NSTextField *toolsTitle=VIMText(VIMLocalized(@"settings.guest-tools.title", @"Guest Tools"),YES);
-        NSImageView *toolsIcon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:toolsIconName accessibilityDescription:nil]];
-        toolsIcon.symbolConfiguration=[NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium];
-        toolsIcon.contentTintColor=toolsIconColor;
-        toolsIcon.translatesAutoresizingMaskIntoConstraints=NO;
-        [toolsIcon.widthAnchor constraintEqualToConstant:16].active=YES;
-        [toolsIcon.heightAnchor constraintEqualToConstant:16].active=YES;
-        NSTextField *toolsStatusLabel=VIMText(toolsStatusText,NO);
-        toolsStatusLabel.textColor=NSColor.labelColor;
-        toolsStatusLabel.font=[NSFont systemFontOfSize:12];
-        [toolsStatusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-        NSStackView *toolsStatusRow=[NSStackView stackViewWithViews:@[toolsIcon,toolsStatusLabel]];
-        toolsStatusRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
-        toolsStatusRow.alignment=NSLayoutAttributeTop;
-        toolsStatusRow.spacing=6;
-        NSString *toolsButtonTitle=(toolsInstalled&&updateAvailable)?
-            VIMLocalized(@"settings.guest-tools.action.update", @"Update Guest Tools…"):
-            VIMLocalized(@"settings.guest-tools.action.install", @"Install Guest Tools…");
-        NSButton *toolsButton=[self button:toolsButtonTitle action:@selector(installGuestToolsAction:)];
-        toolsButton.enabled=vmRunning&&!installerRunning;
-        NSStackView *toolsSection=VIMColumn(@[toolsTitle,toolsStatusRow,toolsButton]);
-        toolsSection.spacing=8;
-        NSStackView *column=VIMColumn(@[grid,note,divider,toolsSection]);column.spacing=12;
+        NSStackView *column=VIMColumn(@[grid,note]);
         [note.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
-        [divider.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
-        [toolsSection.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
-        [toolsStatusRow.widthAnchor constraintEqualToAnchor:toolsSection.widthAnchor].active=YES;
         return column;
     }
     if([category isEqual:kVIMSettingsCategoryBattery]) {
@@ -1989,9 +1824,6 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSArray<NSDictionary *> *sharedFolders=[c[@"SharedFolders"] isKindOfClass:NSArray.class]?c[@"SharedFolders"]:@[];
     self.sharedFoldersItems=[sharedFolders copy];
 
-    VIMWindowsCapabilities shareCaps=VIMWindowsCapabilitiesForConfiguration(self.machine.guest,c);
-    BOOL willUseVirtioFS=VIMWindowsShouldAttachVirtioFS(self.machine.guest,c);
-
     // Outer framed card matching Hardware's ConfigurationDetailFrame.
     NSBox *outerBox=[NSBox new];
     outerBox.identifier=@"ConfigurationDetailFrame";
@@ -2001,20 +1833,18 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     else outerBox.fillColor=NSColor.clearColor;
     outerBox.contentViewMargins=NSMakeSize(16,14);
 
-    // 1. Heading + active engine badge
+    // 1. Heading + VMware Tools HGFS badge
     NSTextField *titleLabel=VIMText(VIMLocalized(@"settings.zero-config-shared-folders", @"Shared Folders"),YES);
     NSBox *badgeBox=[NSBox new];
     badgeBox.boxType=NSBoxCustom;badgeBox.cornerRadius=9;badgeBox.borderWidth=0.5;
     badgeBox.wantsLayer=YES;badgeBox.layer.cornerCurve=kCACornerCurveContinuous;
     badgeBox.contentViewMargins=NSMakeSize(8,2);
-    NSColor *badgeTint=willUseVirtioFS?NSColor.systemGreenColor:NSColor.secondaryLabelColor;
-    badgeBox.fillColor=[badgeTint colorWithAlphaComponent:willUseVirtioFS?0.12:0.10];
-    badgeBox.borderColor=[badgeTint colorWithAlphaComponent:willUseVirtioFS?0.35:0.25];
-    NSTextField *badgeLabel=[NSTextField labelWithString:willUseVirtioFS
-        ?VIMLocalized(@"settings.sharing.badge-virtiofs", @"VirtIO-FS · Drive Z:")
-        :VIMLocalized(@"settings.sharing.badge-webdav", @"WebDAV · Drive Z:")];
+    NSColor *badgeTint=NSColor.systemGreenColor;
+    badgeBox.fillColor=[badgeTint colorWithAlphaComponent:0.12];
+    badgeBox.borderColor=[badgeTint colorWithAlphaComponent:0.35];
+    NSTextField *badgeLabel=[NSTextField labelWithString:VIMLocalized(@"settings.sharing.badge-vmware-tools", @"VMware Tools · \\\\vmware-host")];
     badgeLabel.font=[NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
-    badgeLabel.textColor=willUseVirtioFS?NSColor.systemGreenColor:NSColor.secondaryLabelColor;
+    badgeLabel.textColor=NSColor.systemGreenColor;
     badgeLabel.translatesAutoresizingMaskIntoConstraints=NO;
     [badgeBox.contentView addSubview:badgeLabel];
     [NSLayoutConstraint activateConstraints:@[
@@ -2028,81 +1858,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSStackView *titleRow=[NSStackView stackViewWithViews:@[titleLabel,titleSpacer,badgeBox]];
     titleRow.alignment=NSLayoutAttributeCenterY;titleRow.spacing=8;
 
-    NSTextField *descLabel=VIMText(willUseVirtioFS
-        ?VIMLocalized(@"settings.windows-shared-folders-description-virtiofs", @"Folders added here appear as drive Z: in Windows. You can also drag files onto the window.")
-        :VIMLocalized(@"settings.windows-shared-folders-description", @"Folders added here appear as drive Z: in Windows (requires Guest Tools). You can also drag files onto the window."),NO);
+    NSTextField *descLabel=VIMText(VIMLocalized(@"settings.windows-shared-folders-description-vmware", @"Folders added here appear at \\\\vmware-host\\Shared Folders in Windows (requires VMware Tools). You can also drag files onto the window."),NO);
     descLabel.font=[NSFont systemFontOfSize:12];
 
-    // 2. Shared Folder Mode selector + concise note
-    NSPopUpButton *backendPopup=[NSPopUpButton new];
-    backendPopup.accessibilityLabel=VIMLocalized(@"settings.sharing.backend-label", @"Sharing Mode");
-    [backendPopup addItemWithTitle:VIMLocalized(@"settings.sharing.backend-auto", @"Automatic (Recommended)")];
-    backendPopup.lastItem.representedObject=@"auto";
-    [backendPopup addItemWithTitle:VIMLocalized(@"settings.sharing.backend-virtiofs", @"VirtIO-FS (High Speed)")];
-    backendPopup.lastItem.representedObject=@"virtiofs";
-    [backendPopup addItemWithTitle:VIMLocalized(@"settings.sharing.backend-webdav", @"WebDAV (Compatibility)")];
-    backendPopup.lastItem.representedObject=@"webdav";
-    NSString *curShareBackend=VIMWindowsSharedFolderBackend(self.machine.guest,c);
-    for(NSMenuItem *item in backendPopup.itemArray)if([item.representedObject isEqual:curShareBackend])[backendPopup selectItem:item];
-    backendPopup.enabled=shareCaps.hasVirtioFS;
-    backendPopup.target=self;backendPopup.action=@selector(sharedFolderBackendChanged:);
-    backendPopup.toolTip=VIMLocalized(@"settings.sharing.backend-tooltip", @"Automatically uses the fastest available sharing mode.");
-    [backendPopup setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-    NSTextField *backendTitle=[NSTextField labelWithString:VIMLocalized(@"settings.sharing.backend-title", @"Sharing Mode:")];
-    backendTitle.font=[NSFont systemFontOfSize:12.5];
-    [backendTitle setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [backendTitle setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-    NSStackView *backendRow=[NSStackView stackViewWithViews:@[backendTitle,backendPopup]];
-    backendRow.spacing=8;backendRow.alignment=NSLayoutAttributeFirstBaseline;
-
-    NSTextField *backendNote=VIMText(shareCaps.hasVirtioFS
-        ?VIMLocalized(@"settings.sharing.backend-note", @"Changing the sharing mode takes effect after restart. Folder changes apply immediately.")
-        :VIMLocalized(@"settings.sharing.backend-legacy-note", @"This version of Windows uses WebDAV."),NO);
-    backendNote.font=[NSFont systemFontOfSize:11];
-    backendNote.textColor=NSColor.secondaryLabelColor;
-
-    NSStackView *engineCol=VIMColumn(@[backendRow,backendNote]);
-    engineCol.spacing=4;
-
-    // 3. Optional WebDAV network warning banner
-    NSString *networkMode=VIMNetworkMode(c);
-    BOOL networkConnected=!c[@"NetworkConnected"]||[c[@"NetworkConnected"] boolValue];
-    NSBox *warningBox=nil;
-    if(!willUseVirtioFS&&(!networkConnected||![networkMode isEqual:@"shared"])) {
-        warningBox=[NSBox new];
-        warningBox.boxType=NSBoxCustom;warningBox.cornerRadius=8;warningBox.borderWidth=0.5;
-        warningBox.wantsLayer=YES;warningBox.layer.cornerCurve=kCACornerCurveContinuous;
-        warningBox.borderColor=[NSColor.systemOrangeColor colorWithAlphaComponent:0.45];
-        warningBox.fillColor=[NSColor.systemOrangeColor colorWithAlphaComponent:0.10];
-        warningBox.contentViewMargins=NSMakeSize(10,8);
-        NSImageView *warnIcon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"exclamationmark.triangle.fill" accessibilityDescription:nil]];
-        warnIcon.contentTintColor=NSColor.systemOrangeColor;
-        warnIcon.translatesAutoresizingMaskIntoConstraints=NO;
-        [warnIcon.widthAnchor constraintEqualToConstant:16].active=YES;
-        [warnIcon.heightAnchor constraintEqualToConstant:16].active=YES;
-        NSString *warnCopy=![networkMode isEqual:@"shared"]?
-            VIMLocalized(@"settings.sharing.requires-shared-network", @"Shared folders require Shared Network. Switch to Shared Network in Hardware → Network."):
-            VIMLocalized(@"settings.sharing.network-disconnected", @"Network is disconnected. Connect Shared Network in Hardware → Network to use shared folders.");
-        NSTextField *warnLabel=VIMText(warnCopy,NO);
-        warnLabel.font=[NSFont systemFontOfSize:11.5];
-        warnLabel.textColor=NSColor.labelColor;
-        NSButton *openNet=[self button:VIMLocalized(@"settings.sharing.open-network-settings", @"Open Network Settings…") action:@selector(openNetworkSettings:)];
-        openNet.controlSize=NSControlSizeSmall;
-        openNet.font=[NSFont systemFontOfSize:11];
-        NSStackView *warnTextCol=VIMColumn(@[warnLabel,openNet]);warnTextCol.spacing=6;
-        NSStackView *warnRow=[NSStackView stackViewWithViews:@[warnIcon,warnTextCol]];
-        warnRow.alignment=NSLayoutAttributeTop;warnRow.spacing=8;warnRow.translatesAutoresizingMaskIntoConstraints=NO;
-        [warningBox.contentView addSubview:warnRow];
-        [NSLayoutConstraint activateConstraints:@[
-            [warnRow.leadingAnchor constraintEqualToAnchor:warningBox.contentView.leadingAnchor],
-            [warnRow.trailingAnchor constraintEqualToAnchor:warningBox.contentView.trailingAnchor],
-            [warnRow.topAnchor constraintEqualToAnchor:warningBox.contentView.topAnchor],
-            [warnRow.bottomAnchor constraintEqualToAnchor:warningBox.contentView.bottomAnchor],
-            [warnLabel.widthAnchor constraintEqualToAnchor:warnTextCol.widthAnchor]
-        ]];
-    }
-
-    // 4. Native Shared Folders list card + centered empty state + attached macOS +/− footer
+    // 2. Native Shared Folders list card + centered empty state + attached macOS +/− footer
     VIMSharedFoldersListCardView *listBox=[[VIMSharedFoldersListCardView alloc] initWithFrame:NSZeroRect];
     self.sharedFoldersListBox=listBox;
 
@@ -2241,8 +2000,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     // Assemble outer card vertically with listBox expanding to fill remaining space
     NSView *container=outerBox.contentView;
     NSButton *enabled=[self toggle:@"SharedFoldersEnabled" title:VIMLocalized(@"settings.enable-shared-folders", @"Enable Shared Folders")];
-    NSMutableArray<NSView *> *topViews=[NSMutableArray arrayWithObjects:titleRow,enabled,descLabel,engineCol,nil];
-    if(warningBox)[topViews addObject:warningBox];
+    NSArray<NSView *> *topViews=@[titleRow,enabled,descLabel];
     for(NSView *v in topViews){v.translatesAutoresizingMaskIntoConstraints=NO;[container addSubview:v];}
     listBox.translatesAutoresizingMaskIntoConstraints=NO;[container addSubview:listBox];
 
@@ -2254,13 +2012,12 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [cs addObject:[v.trailingAnchor constraintEqualToAnchor:container.trailingAnchor]];
         if(!prev)[cs addObject:[v.topAnchor constraintEqualToAnchor:container.topAnchor]];
         else {
-            CGFloat gap=(i==1)?4:10;
+            CGFloat gap=(i==1)?6:8;
             [cs addObject:[v.topAnchor constraintEqualToAnchor:prev.bottomAnchor constant:gap]];
         }
         prev=v;
     }
     [cs addObjectsFromArray:@[
-        [backendNote.widthAnchor constraintEqualToAnchor:engineCol.widthAnchor],
         [listBox.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
         [listBox.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
         [listBox.topAnchor constraintEqualToAnchor:prev.bottomAnchor constant:12],

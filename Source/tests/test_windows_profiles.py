@@ -1330,7 +1330,8 @@ class WindowsProfilesTests(unittest.TestCase):
         ):
             self.assertIn(f'@"{action}"', session_m)
         for token in (
-            "virtio-fs-pci,id=vag_virtiofs0",
+            "VIMVMwareToolsController",
+            "populateSharedFoldersMenu:",
             "virtiofs-update-shares",
             "query-virtiofs-stats",
             "hostmem=%@",
@@ -1340,6 +1341,7 @@ class WindowsProfilesTests(unittest.TestCase):
             "PendingGuestToolsVirtioFsInstall",
         ):
             self.assertIn(token, session_m)
+        self.assertNotIn("virtio-fs-pci,id=vag_virtiofs0", session_m)
         self.assertIn("PrivateInput is not supported for Windows Dev Harness exec.", session_m)
 
     def test_com2_virtiofs_and_install_updates_protocol(self):

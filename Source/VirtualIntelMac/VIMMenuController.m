@@ -10,7 +10,10 @@
 #import "VIMToolbarAppearance.h"
 
 @interface VIMSession (VIMBootMenuActions)
+@property(nonatomic, readonly) VIMMachine *machine;
 - (IBAction)restartToBIOSBootMenu:(id)sender;
+- (void)installWindowsVMwareTools:(id)sender;
+- (void)installWindowsVirtIOGPUDrivers:(id)sender;
 @end
 
 @interface VIMMenuController ()
@@ -167,10 +170,15 @@
         [self add:VIMLocalized(@"menu.reset-recommended-size", @"Reset to Recommended Size") action:@selector(resetToRecommendedWindowSize:) key:@"" to:self.viewMenu target:session];
         [self.viewMenu addItem:NSMenuItem.separatorItem];
         if(VIMPerformanceHUDEnabled()) {
-            [self add:VIMLocalized(@"menu.performance-hud", @"Performance HUD") action:@selector(togglePerformanceHUD:) key:@"" to:self.viewMenu target:session];
+            NSMenuItem *hudItem=[self add:VIMLocalized(@"menu.performance-hud", @"Performance HUD") action:@selector(togglePerformanceHUD:) key:@"p" to:self.viewMenu target:session];
+            hudItem.keyEquivalentModifierMask=NSEventModifierFlagCommand;
+            NSMenuItem *perfItem=[self add:VIMLocalized(@"session.performance-monitor", @"Performance Monitor") action:@selector(showPerformanceMonitor:) key:@"p" to:self.viewMenu target:session];
+            perfItem.keyEquivalentModifierMask=NSEventModifierFlagOption|NSEventModifierFlagCommand;
+            perfItem.alternate=YES;
+        } else {
+            NSMenuItem *perfItem=[self add:VIMLocalized(@"session.performance-monitor", @"Performance Monitor") action:@selector(showPerformanceMonitor:) key:@"p" to:self.viewMenu target:session];
+            perfItem.keyEquivalentModifierMask=NSEventModifierFlagOption|NSEventModifierFlagCommand;
         }
-        NSMenuItem *perfItem=[self add:VIMLocalized(@"session.performance-monitor", @"Performance Monitor") action:@selector(showPerformanceMonitor:) key:@"p" to:self.viewMenu target:session];
-        perfItem.keyEquivalentModifierMask=NSEventModifierFlagOption|NSEventModifierFlagCommand;
         [self add:VIMLocalized(@"menu.take-screenshot", @"Take Screenshot…") action:@selector(takeScreenshot:) key:@"" to:self.viewMenu target:session];
     } else {
         for(NSUInteger i=0;i<2;i++){NSMenuItem *item=[self add:i?VIMLocalized(@"menu.compact-view", @"Compact View"):VIMLocalized(@"menu.expanded-view", @"Expanded View") action:@selector(setDensity:) key:@"" to:self.viewMenu target:self];item.tag=i;item.state=self.library.compact==(i==1)?NSControlStateValueOn:NSControlStateValueOff;}
@@ -253,13 +261,15 @@
 #endif
     } else if(session&&session.windowsGuest) {
         [actions addItem:NSMenuItem.separatorItem];
-        NSString *toolsTitle=session.guestToolsUpdateAvailable?
-            VIMLocalized(@"menu.update-guest-tools", @"Update Guest Tools…"):
-            VIMLocalized(@"menu.install-guest-tools", @"Install Guest Tools…");
-        NSMenuItem *tools=[self add:toolsTitle action:@selector(installGuestTools:) key:@"" to:actions target:session];
-        tools.image=[NSImage imageWithSystemSymbolName:@"opticaldisc" accessibilityDescription:nil];tools.enabled=YES;
+        NSMenuItem *tools=[self add:VIMLocalized(@"session.install-vmware-tools", @"Install VMware Tools") action:@selector(installWindowsVMwareTools:) key:@"" to:actions target:session];
+        tools.image=[NSImage imageWithSystemSymbolName:@"wrench.and.screwdriver" accessibilityDescription:nil];tools.enabled=YES;
+        NSMenuItem *virtioGPU=nil;
+        if(![session.machine.guest isEqual:@"winxp"]) {
+            virtioGPU=[self add:VIMLocalized(@"session.install-virtio-gpu-drivers", @"Install VirtIO GPU Drivers") action:@selector(installWindowsVirtIOGPUDrivers:) key:@"" to:actions target:session];
+            virtioGPU.image=[NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:nil];virtioGPU.enabled=YES;
+        }
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
-        if(@available(macOS 27.0,*))tools.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
+        if(@available(macOS 27.0,*)){tools.preferredImageVisibility=NSMenuItemImageVisibilityVisible;virtioGPU.preferredImageVisibility=NSMenuItemImageVisibilityVisible;}
 #endif
     }
     [actions addItem:NSMenuItem.separatorItem];
@@ -299,11 +309,6 @@
     // while AppKit sizes a tracked submenu leaves stale blank section space.
     VIMSession *session=self.session;
     for(NSMenuItem *item in menu.itemArray) {
-        if(session&&item.action==@selector(installGuestTools:)) {
-            item.title=session.guestToolsUpdateAvailable?
-                VIMLocalized(@"menu.update-guest-tools", @"Update Guest Tools…"):
-                VIMLocalized(@"menu.install-guest-tools", @"Install Guest Tools…");
-        }
         if(session&&(item.target==session||(item.target==nil&&item.action&&[session respondsToSelector:item.action])))
             item.enabled=[session validateMenuItem:item];
         else if(item.target==self.library&&[self.library respondsToSelector:@selector(validateMenuItem:)])

@@ -144,6 +144,7 @@ FOUNDATION_EXPORT NSNotificationName const VIMSharingStateInvalidated;
 - (IBAction)showSessionDetails:(id)sender;
 - (IBAction)showSnapshots:(id)sender;
 - (IBAction)togglePerformanceHUD:(nullable id)sender;
+- (IBAction)handlePerformanceToolbarAction:(nullable id)sender;
 - (IBAction)restartToBIOSBootMenu:(nullable id)sender;
 - (IBAction)changeDisplayRefreshRate:(NSMenuItem *)sender;
 - (IBAction)toggleDynamicResolution:(id)sender;

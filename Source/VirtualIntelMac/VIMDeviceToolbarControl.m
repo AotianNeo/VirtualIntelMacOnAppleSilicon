@@ -29,4 +29,13 @@
     } else if(item.action)[NSApp sendAction:item.action to:item.target from:item];
     [self setSelected:NO forSegment:index];
 }
+- (void)refreshSegmentForItemIdentifier:(NSToolbarItemIdentifier)identifier {
+    for(NSUInteger i=0;i<self.items.count;i++) {
+        NSToolbarItem *item=self.items[i];
+        if(![item.itemIdentifier isEqual:identifier])continue;
+        [self setImage:VIMToolbarSymbolImage(item.image) forSegment:(NSInteger)i];
+        [self setToolTip:item.toolTip?:item.label forSegment:(NSInteger)i];
+        break;
+    }
+}
 @end

@@ -905,6 +905,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property uint64_t insertedMediaInode;
 @property(weak) NSToolbarItem *performanceMonitorToolbarItem;
 @property(weak) NSToolbarItem *pauseToolbarItem;
+@property(strong) id toolbarModifierMonitor;
+@property BOOL performanceOptionHeld;
 - (void)refreshSharingToolbarMenu;
 @property BOOL forceDXMTFallback;
 @property NSPopover *performancePopover;
@@ -1359,6 +1361,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     return self;
 }
 - (void)dealloc {
+    if(_toolbarModifierMonitor){[NSEvent removeMonitor:_toolbarModifierMonitor];_toolbarModifierMonitor=nil;}
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
 }
@@ -1475,6 +1478,59 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if((self.window.styleMask&NSWindowStyleMaskFullScreen)&&[NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]) {
         self.restoreToolbarAfterFullScreen=YES;self.window.toolbar.visible=NO;
     }
+    [self ensureToolbarModifierMonitor];
+    [self updatePerformanceToolbarItem];
+}
+- (void)ensureToolbarModifierMonitor {
+    if(self.toolbarModifierMonitor)return;
+    __weak VIMSession *weakSelf=self;
+    self.toolbarModifierMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *event){
+        VIMSession *s=weakSelf;
+        if(s&&s.window&&(s.window.isKeyWindow||s.window.isMainWindow)) {
+            BOOL opt=(event.modifierFlags&NSEventModifierFlagOption)!=0;
+            if(opt!=s.performanceOptionHeld) {
+                s.performanceOptionHeld=opt;
+                [s updatePerformanceToolbarItem];
+            }
+        }
+        return event;
+    }];
+}
+- (void)configurePerformanceToolbarItem:(NSToolbarItem *)item optionHeld:(BOOL)optionHeld {
+    if(!item)return;
+    BOOL showMonitor=optionHeld||!VIMPerformanceHUDEnabled();
+    NSString *label=showMonitor
+        ?VIMLocalized(@"session.performance-monitor", @"Performance Monitor")
+        :VIMLocalized(@"menu.performance-hud", @"Performance HUD");
+    NSString *tip=showMonitor
+        ?[NSString stringWithFormat:@"%@ (⌘⌥P)", label]
+        :VIMLocalized(@"session.perf.hud-toolbar-tooltip", @"Performance HUD (Option-click for Performance Monitor)");
+    NSImage *image=showMonitor
+        ?([NSImage imageWithSystemSymbolName:@"gauge.with.dots.needle.67percent" accessibilityDescription:label]?:
+          [NSImage imageWithSystemSymbolName:@"waveform.path.ecg" accessibilityDescription:label])
+        :[NSImage imageWithSystemSymbolName:@"speedometer" accessibilityDescription:label];
+    if(!item.image||![item.label isEqualToString:label]||![item.toolTip isEqualToString:tip]) {
+        item.label=label;
+        item.paletteLabel=label;
+        item.toolTip=tip;
+        item.image=image;
+    }
+}
+- (void)updatePerformanceToolbarItem {
+    NSToolbarItem *target=self.performanceMonitorToolbarItem;
+    if(target)[self configurePerformanceToolbarItem:target optionHeld:self.performanceOptionHeld];
+    for(NSToolbarItem *top in self.window.toolbar.items) {
+        NSArray *items=[top isKindOfClass:NSToolbarItemGroup.class]?[(NSToolbarItemGroup *)top subitems]:@[top];
+        for(NSToolbarItem *item in items) {
+            if([item.itemIdentifier isEqual:@"GuestStats"]) {
+                self.performanceMonitorToolbarItem=item;
+                [self configurePerformanceToolbarItem:item optionHeld:self.performanceOptionHeld];
+            }
+        }
+        if([top.view isKindOfClass:VIMDeviceToolbarControl.class]) {
+            [(VIMDeviceToolbarControl *)top.view refreshSegmentForItemIdentifier:@"GuestStats"];
+        }
+    }
 }
 - (BOOL)deviceToolbarExpanded {
     NSString *key=[@"VIMExpandedToolbar-" stringByAppendingString:SessionKey(self.machine)];
@@ -1550,6 +1606,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if([item.itemIdentifier isEqual:@"GuestMouse"]||item.action==@selector(toggleRelativeMouse:)) {
         return !self.expressInputLocked&&self.task.running&&!self.isPaused&&!self.startupCoordinationPending&&!self.pauseTransitionPending&&!self.preparing&&[self supportsRelativeMouse];
     }
+    if([item.itemIdentifier isEqual:@"GuestStats"]||item.action==@selector(handlePerformanceToolbarAction:)) {
+        [self configurePerformanceToolbarItem:item optionHeld:self.performanceOptionHeld];
+        return YES;
+    }
     return YES;
 }
 - (NSToolbarItem *)deviceToolbar:(NSToolbar *)toolbar itemForIdentifier:(NSToolbarItemIdentifier)identifier inserted:(BOOL)insert {
@@ -1561,10 +1621,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         // SDL device selection is currently next-start only. Keep it in Sound
         // settings, not among controls that imply a live device change.
         NSArray *deviceItems=self.machine.windowsGuest?
-            @[@"GuestCPU",@"GuestPerformance",@"GuestMouse",@"GuestStats",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"]:
-            @[@"GuestApps",@"GuestCPU",@"GuestPerformance",@"GuestMouse",@"GuestStats",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"];
+            @[@"GuestCPU",@"GuestStats",@"GuestMouse",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"]:
+            @[@"GuestApps",@"GuestCPU",@"GuestStats",@"GuestMouse",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"];
         for(NSString *child in deviceItems) {
-            if([child isEqual:@"GuestStats"]&&!VIMPerformanceHUDEnabled())continue;
             if([child isEqual:@"GuestMouse"]&&![self supportsRelativeMouse])continue;
             [items addObject:[self toolbar:toolbar itemForItemIdentifier:child willBeInsertedIntoToolbar:NO]];
         }
@@ -1611,16 +1670,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         sharing.menu=WithToolbarMenuTitle([self deviceMenuForKind:@"SharedFolders"],label);
         return sharing;
     }
-    if([identifier isEqual:@"GuestPerformance"]) {
+    if([identifier isEqual:@"GuestStats"]||[identifier isEqual:@"GuestPerformance"]) {
         NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];
-        NSString *label=VIMLocalized(@"session.performance-monitor", @"Performance Monitor");
-        item.label=label;
-        item.toolTip=[NSString stringWithFormat:@"%@ (⌘⌥P)", label];
-        item.image=[NSImage imageWithSystemSymbolName:@"gauge.with.dots.needle.67percent" accessibilityDescription:label]?:
-            [NSImage imageWithSystemSymbolName:@"waveform.path.ecg" accessibilityDescription:label];
-        item.target=self;item.action=@selector(showPerformanceMonitor:);return item;
+        self.performanceMonitorToolbarItem=item;
+        [self configurePerformanceToolbarItem:item optionHeld:self.performanceOptionHeld];
+        item.target=self;item.action=@selector(handlePerformanceToolbarAction:);
+        return item;
     }
-    NSDictionary *devices=@{@"GuestApps":@[VIMLocalized(@"menu.download-apps", @"Download Apps…"),@"appstore",@"downloadApps:"],@"GuestStats":@[VIMLocalized(@"menu.performance-hud", @"Performance HUD"),@"speedometer",@"togglePerformanceHUD:"],@"GuestCPU":@[VIMLocalizedLabel(@"CPU & Memory"),@"cpu",@"showCPUSettings:"],@"GuestSharing":@[VIMLocalized(@"session.shared-folders", @"Shared Folders"),@"folder",@"showSharingSettings:"]};
+    NSDictionary *devices=@{@"GuestApps":@[VIMLocalized(@"menu.download-apps", @"Download Apps…"),@"appstore",@"downloadApps:"],@"GuestCPU":@[VIMLocalizedLabel(@"CPU & Memory"),@"cpu",@"showCPUSettings:"],@"GuestSharing":@[VIMLocalized(@"session.shared-folders", @"Shared Folders"),@"folder",@"showSharingSettings:"]};
     NSArray *device=devices[identifier];if(device){NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];item.label=device[0];item.toolTip=device[0];item.image=[identifier isEqual:@"GuestApps"]?VIMAppsSymbolImage():[NSImage imageWithSystemSymbolName:device[1] accessibilityDescription:device[0]];item.target=self;item.action=NSSelectorFromString(device[2]);return item;}
     if([identifier isEqual:@"GuestOptical"]) {
         NSMenuToolbarItem *item=[[NSMenuToolbarItem alloc] initWithItemIdentifier:identifier];item.label=@"CD/DVD";item.toolTip=@"CD/DVD";item.image=[NSImage imageWithSystemSymbolName:@"opticaldisc" accessibilityDescription:nil];
@@ -2363,10 +2420,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.lastRunState=nil;self.pauseTransitionPending=NO;self.statusPending=NO;self.runStateQueryFailed=NO;
     self.pointerDeviceSynced=NO;
     if(VIMDragAndDropEnabled()) {
-        __weak VIMSession *dropWeakSelf=self;
-        self.displayView.fileDropHandler=^(NSArray<NSURL *> *urls,CGPoint normalizedPoint){
-            [dropWeakSelf handleDroppedHostFiles:urls atNormalizedPoint:normalizedPoint];
-        };
+        // Windows drag-and-drop runs natively through VIMVMwareToolsController (DnD V4).
         [self.displayView registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
     }
     // Apply this to the new view, not the view from the previous launch.
@@ -3324,18 +3378,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         self.virtioFsDeviceAttached=NO;
         self.virtioFsSharesGeneration=0;
         self.virtioFsFallbackActive=NO;
-        if(VIMSharedFoldersEnabled()&&VIMWindowsShouldAttachVirtioFS(self.machine.guest,config)) {
-            NSArray *initFolders=VIMActiveWindowsShares(config);
-            NSError *vfsJsonErr=nil;
-            if([self writeVirtioFSSharesJSONForFolders:initFolders error:&vfsJsonErr]) {
-                NSString *sharesPath=[self.runtimeDirectory stringByAppendingPathComponent:@"virtiofs-shares.json"];
-                [baseArguments addObjectsFromArray:@[
-                    @"-device",[NSString stringWithFormat:@"virtio-fs-pci,id=vag_virtiofs0,tag=vag_shares,num-request-queues=4,queue-size=1024,num-workers=16,shares-file=%@",VIMOptionPath(sharesPath)]]];
-                self.virtioFsDeviceAttached=YES;
-            } else {
-                [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] Warning: could not write virtiofs-shares.json (%@); falling back to WebDAV.\n",vfsJsonErr.localizedDescription?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
-            }
-        }
         if(VIMWindowsAutoDisplayScalingEnabled(config)) {
             uint32_t desiredDPI=VIMWindowsDesiredDPIForConfiguration(self.machine.guest,config,self.retinaEnabled,VIMEffectiveBackingScale(self.window));
             [baseArguments addObjectsFromArray:@[@"-smbios",[NSString stringWithFormat:@"type=11,value=VAG_DPI=%u",desiredDPI]]];
@@ -4403,19 +4445,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSError *sharingError=nil;
         if(![self.smbService start:&sharingError])[self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] %@\n",sharingError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
     }
-    if(windowsGuest&&(VIMSharedFoldersEnabled()||VIMDragAndDropEnabled())) {
-        NSArray *folders=VIMActiveWindowsShares(config);
-        // Keep HTTP server alive for /_vag_drop/; only expose WebDAV folders immediately when VirtIO-FS is not attached.
-        self.sharedFolderServer=[[VIMSharedFolderServer alloc] initWithFolders:self.virtioFsDeviceAttached?@[] : folders];
-        __weak VIMSession *sfWeak=self;
-        self.sharedFolderServer.onDropBytesServed=^(NSString *token,uint64_t bytesServed,uint64_t totalBytes,NSString *currentRelativePath){
-            [sfWeak updateFileTransferProgressForDropID:token bytesTransferred:bytesServed totalBytes:totalBytes currentName:currentRelativePath];
-        };
-        NSError *sfError=nil;
-        if(![self.sharedFolderServer start:&sfError]) {
-            [self.log writeData:[[NSString stringWithFormat:@"\n[ChimeraVM] SharedFolderServer failed: %@\n",sfError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
-        }
-    }
     [self updateInstallationActivity];
     if(VIMLaunchedInBackground()){(void)self.window;[self.window orderBack:nil];}
     else {[self showWindow:nil];[self.window makeKeyAndOrderFront:nil];}
@@ -4577,7 +4606,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if(session.window.isKeyWindow&&!session.expressInputLocked){[session.window makeFirstResponder:session.displayView];[session.displayView captureInput];}
             [session refreshRunState];
             [session refreshGuestStatus];
-            if(windowsGuest)[session startWindowsGuestAgent];
+            if(windowsGuest&&session.expressState.isActive)[session startWindowsGuestAgent];
             if(windowsGuest&&session.expressState.isActive) {
                 [session startExpressMonitoring];
                 if(session.expressState.manualTakeover)[session showExpressManualControlBanner];
@@ -4609,7 +4638,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     [weakSelf serviceDiagnosticRequest];
                 }];
             }
-            if(windowsGuest&&!session.diagnosticDirectory.length&&!session.expressState.isActive)[session scheduleWindowsGuestToolsFirstRunPrompt];
+            // Pure VMware Tools route: do not schedule the legacy vag-agent Guest Tools first-run banner.
         }
     }];
     return YES;
@@ -7384,93 +7413,7 @@ static NSString *VIMWindowsVMwareToolsISOPathForGuest(NSString *guest,NSString *
             [self addDeviceItem:VIMLocalized(@"menu.remote-login", @"Remote Login…") action:@selector(showSSHSettings:) toMenu:menu];
             return;
         }
-        NSString *netMode=VIMNetworkMode(self.task.running?self.machine.configuration:config);
-        BOOL isSharedNet=[netMode isEqual:@"shared"];
-        NSArray *folders=VIMActiveWindowsShares(config);
-        NSString *vfsState=[self effectiveVirtioFSState];
-        NSString *transport=[self effectiveSharedFolderTransport];
-        BOOL usingVirtioFS=[transport isEqual:@"virtiofs"];
-        NSString *statusTitle=nil;
-        NSString *statusSymbol=nil;
-        if(self.task.running&&usingVirtioFS) {
-            if([vfsState isEqual:@"active"]) {
-                NSString *drive=self.windowsAgent.mountedDrive.length?self.windowsAgent.mountedDrive:@"Z:";
-                statusTitle=folders.count==1
-                    ?[NSString stringWithFormat:VIMLocalized(@"session.sharing.mounted-virtiofs-one", @"Mounted as %@ (1 folder · VirtIO-FS)"),drive]
-                    :[NSString stringWithFormat:VIMLocalized(@"session.sharing.mounted-virtiofs-many", @"Mounted as %@ (%lu folders · VirtIO-FS)"),drive,(unsigned long)folders.count];
-                statusSymbol=@"externaldrive.connected.to.line.below";
-            } else if([vfsState isEqual:@"idle"]) {
-                statusTitle=VIMLocalized(@"session.sharing.no-folders", @"No Shared Folders Configured");
-            } else {
-                statusTitle=VIMLocalized(@"session.sharing.starting-virtiofs", @"Starting Shared Folders…");
-                statusSymbol=@"clock";
-            }
-        } else if(self.task.running&&[transport isEqual:@"none"]) {
-            NSString *reason=[self effectiveVirtioFSReason];
-            if([reason isEqual:@"missing-kb4474419"]) {
-                statusTitle=VIMLocalized(@"session.sharing.virtiofs-needs-updates", @"Fast shared folders need Windows 7 updates");
-            } else if([reason isEqual:@"guest-tools-outdated"]||[reason isEqual:@"winfsp-not-installed"]||
-                      [reason isEqual:@"service-not-installed"]||[reason isEqual:@"viofs-driver-missing"]) {
-                statusTitle=VIMLocalized(@"session.sharing.virtiofs-needs-tools", @"Install or update Guest Tools for fast shared folders");
-            } else {
-                statusTitle=VIMLocalized(@"session.sharing.virtiofs-unavailable", @"Fast shared folders unavailable");
-            }
-            statusSymbol=@"exclamationmark.triangle";
-        } else if(!self.virtioFsDeviceAttached&&!isSharedNet) {
-            statusTitle=VIMLocalized(@"session.sharing.requires-shared-network", @"Shared folders (Z:) require Shared Network");
-            statusSymbol=@"exclamationmark.triangle";
-        } else if(self.task.running&&!usingVirtioFS&&!isSharedNet) {
-            statusTitle=VIMLocalized(@"session.sharing.requires-shared-network", @"Shared folders (Z:) require Shared Network");
-            statusSymbol=@"exclamationmark.triangle";
-        } else if(self.task.running&&!usingVirtioFS&&!self.networkLinkConnected) {
-            statusTitle=VIMLocalized(@"session.sharing.network-disconnected", @"Network is disconnected — Z: unavailable");
-            statusSymbol=@"wifi.slash";
-        } else if(self.task.running&&!self.windowsAgent.isConnected) {
-            statusTitle=VIMLocalized(@"session.sharing.agent-not-connected", @"Install Guest Tools to mount Z: automatically");
-            statusSymbol=@"info.circle";
-        } else if(self.task.running&&self.windowsAgent.mountedDrive.length) {
-            statusTitle=folders.count==1
-                ?[NSString stringWithFormat:VIMLocalized(@"session.sharing.mounted-drive-one", @"Mounted as %@ (1 folder)"),self.windowsAgent.mountedDrive]
-                :[NSString stringWithFormat:VIMLocalized(@"session.sharing.mounted-drive-many", @"Mounted as %@ (%lu folders)"),self.windowsAgent.mountedDrive,(unsigned long)folders.count];
-            statusSymbol=@"externaldrive.connected.to.line.below";
-        } else if(self.task.running&&self.windowsSharesLastError.length&&folders.count>0) {
-            statusTitle=[NSString stringWithFormat:VIMLocalized(@"session.sharing.mount-failed", @"Mount failed: %@"),self.windowsSharesLastError];
-            statusSymbol=@"exclamationmark.triangle";
-        } else if(!folders.count) {
-            statusTitle=VIMLocalized(@"session.sharing.no-folders", @"No Shared Folders Configured");
-        } else {
-            statusTitle=VIMLocalized(@"session.sharing.ready", @"Shared Folders Ready");
-        }
-        NSMenuItem *statusItem=[self addDeviceItem:statusTitle action:nil toMenu:menu];
-        statusItem.enabled=NO;
-        if(statusSymbol.length)statusItem.image=[NSImage imageWithSystemSymbolName:statusSymbol accessibilityDescription:nil];
-        if(folders.count) {
-            [menu addItem:NSMenuItem.separatorItem];
-            for(NSDictionary *folder in folders) {
-                if(![folder isKindOfClass:NSDictionary.class])continue;
-                NSString *name=[folder[@"Name"] isKindOfClass:NSString.class]?folder[@"Name"]:@"";
-                NSString *folderPath=[folder[@"Path"] isKindOfClass:NSString.class]?folder[@"Path"]:@"";
-                if(!name.length||!folderPath.length)continue;
-                BOOL readOnly=[folder[@"ReadOnly"] boolValue];
-                NSString *itemTitle=readOnly
-                    ?[NSString stringWithFormat:VIMLocalized(@"session.sharing.folder-readonly", @"%@ (Read-Only)"),name]
-                    :name;
-                NSMenuItem *entry=[self addDeviceItem:itemTitle action:@selector(revealSharedFolderFromMenu:) toMenu:menu];
-                entry.representedObject=folderPath;
-                entry.toolTip=folderPath;
-                entry.image=[NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:nil];
-            }
-        }
-        [menu addItem:NSMenuItem.separatorItem];
-        if(self.task.running&&(usingVirtioFS||isSharedNet)&&folders.count>0) {
-            NSMenuItem *retry=[self addDeviceItem:VIMLocalized(@"session.sharing.retry-mount", @"Reconnect Shared Folders (Z:)") action:@selector(retryWindowsSharedFolders:) toMenu:menu];
-            retry.image=[NSImage imageWithSystemSymbolName:@"arrow.clockwise" accessibilityDescription:nil];
-        }
-        NSMenuItem *addItem=[self addDeviceItem:VIMLocalized(@"session.sharing.add-folder", @"Add Shared Folder…") action:@selector(addSharedFolderQuickAction:) toMenu:menu];
-        addItem.image=[NSImage imageWithSystemSymbolName:@"folder.badge.plus" accessibilityDescription:nil];
-        NSMenuItem *hgfs=[self addDeviceItem:@"VMware Tools" action:nil toMenu:menu];
-        hgfs.submenu=[self deviceMenuForKind:@"SharedFolders"];
-        [self addDeviceItem:VIMLocalized(@"session.sharing.open-settings", @"Open Sharing Settings…") action:@selector(showSharingSettings:) toMenu:menu];
+        [self populateSharedFoldersMenu:menu];
         return;
     }
     if([kind isEqual:@"Keyboard"]) {
@@ -8893,7 +8836,9 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     if(!session)return;
     if(session.machine.windowsGuest) {
         NSDictionary *settings=session.machine.editableConfiguration;
-        session.clipboardSharingEnabled=VIMWindowsPreferenceEnabled(settings,@"ClipboardSyncEnabled");
+        BOOL enabled=VIMWindowsPreferenceEnabled(settings,@"ClipboardSyncEnabled");
+        session.clipboardSharingEnabled=enabled;
+        session.vmwareTools.clipboardSyncEnabled=enabled;
         return;
     }
     [session updateClipboardForBoot:session.usernameBoot];
@@ -8901,10 +8846,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
 + (void)sharedFoldersChangedForMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];
     if(!session||!session.machine.windowsGuest)return;
-    session.windowsSharesRetryCount=0;
-    [session.windowsSharesRetryTimer invalidate];session.windowsSharesRetryTimer=nil;
-    session.windowsSharesLastError=nil;
-    [session syncWindowsSharedFoldersWithCompletion:nil];
+    [session refreshSharingToolbarMenu];
 }
 - (void)machineSettingsChanged:(NSNotification *)note {
     NSString *identifier=note.userInfo[@"Identifier"];
@@ -8969,13 +8911,10 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         [VIMSession clipboardPreferencesChangedForMachine:self.machine];
     }
     if(([keys containsObject:@"SharedFolders"]||[keys containsObject:@"SharedFoldersEnabled"])&&self.machine.windowsGuest&&self.task.running) {
-        // Revoke HTTP access immediately, even if a previous agent request is outstanding.
-        if(!VIMActiveWindowsShares(editable).count)self.sharedFolderServer.folders=@[];
-        self.windowsSharesRetryCount=0;
-        [self.windowsSharesRetryTimer invalidate];self.windowsSharesRetryTimer=nil;
-        self.windowsSharesLastError=nil;
-        if(self.windowsSharesSyncInFlight)self.windowsSharesSyncPending=YES;
-        else [self syncWindowsSharedFoldersWithCompletion:nil];
+        if([keys containsObject:@"SharedFoldersEnabled"]) {
+            self.vmwareTools.sharedFoldersEnabled=VIMWindowsPreferenceEnabled(editable,@"SharedFoldersEnabled");
+        }
+        [self refreshSharingToolbarMenu];
     }
     if([keys containsObject:@"ModernHTTPSEnabled"]&&self.machine.windowsGuest&&self.task.running) {
         if([editable[@"ModernHTTPSEnabled"] boolValue]&&self.windowsAgent.isConnected&&
@@ -11630,7 +11569,17 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
 }
 - (IBAction)showPerformanceMonitor:(id)sender {
     (void)sender;
+    if(self.performancePopover.shown)[self.performancePopover close];
     self.performanceMonitor=[self.class showPerformanceMonitorForMachine:self.machine relativeToWindow:self.window];
+}
+- (IBAction)handlePerformanceToolbarAction:(id)sender {
+    NSEventModifierFlags flags=[NSApp currentEvent]?[NSApp currentEvent].modifierFlags:NSEvent.modifierFlags;
+    BOOL optionHeld=((flags&NSEventModifierFlagOption)!=0)||self.performanceOptionHeld;
+    if(optionHeld||!VIMPerformanceHUDEnabled()||!self.task.running||self.preparing) {
+        [self showPerformanceMonitor:sender];
+    } else {
+        [self togglePerformanceHUD:sender];
+    }
 }
 - (NSDictionary<NSString *, id> *)performanceMonitorSnapshot {
     NSDictionary *cfg=self.machine.configuration?:@{};
@@ -12173,6 +12122,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     }
 }
 - (void)windowDidResignKey:(NSNotification *)notification {
+    if(self.performanceOptionHeld){self.performanceOptionHeld=NO;[self updatePerformanceToolbarItem];}
     if(self.machine.windowsGuest&&self.task.running&&self.clipboardSharingEnabled) {
         self.lastFocusLostUptime=NSProcessInfo.processInfo.systemUptime;
         [self.windowsAgent noteFocusLost];
@@ -12190,6 +12140,8 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
 - (void)windowDidResignMain:(NSNotification *)notification { [self captureLibraryThumbnailForced:NO];[self.displayView updateWindowVisibility];[self updateVMActivity]; }
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
+    if(self.toolbarModifierMonitor){[NSEvent removeMonitor:self.toolbarModifierMonitor];self.toolbarModifierMonitor=nil;}
+    self.performanceOptionHeld=NO;
     if(self.performancePopover.shown)[self.performancePopover close];
 }
 - (void)windowDidMiniaturize:(NSNotification *)notification {

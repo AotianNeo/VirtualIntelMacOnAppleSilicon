@@ -4,4 +4,5 @@
 @interface VIMDeviceToolbarControl : NSSegmentedControl
 @property(copy,readonly) NSArray<NSToolbarItem *> *items;
 - (instancetype)initWithItems:(NSArray<NSToolbarItem *> *)items;
+- (void)refreshSegmentForItemIdentifier:(NSToolbarItemIdentifier)identifier;
 @end

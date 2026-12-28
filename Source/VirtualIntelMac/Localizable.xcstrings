@@ -41819,6 +41819,58 @@
           }
         }
       }
+    },
+    "settings.sharing.badge-vmware-tools": {
+      "comment": "VIMMachineSettings.m: Active engine pill badge for VMware Tools HGFS",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VMware Tools · \\\\vmware-host"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VMware Tools · \\\\vmware-host"
+          }
+        }
+      }
+    },
+    "settings.windows-shared-folders-description-vmware": {
+      "comment": "VIMMachineSettings.m: Windows shared folders VMware Tools HGFS description",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folders added here appear at \\\\vmware-host\\Shared Folders in Windows (requires VMware Tools). You can also drag files onto the window."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在此添加的文件夹会通过 VMware Tools 显示在 Windows 的 \\\\vmware-host\\Shared Folders 中。你也可以直接将文件拖入窗口。"
+          }
+        }
+      }
+    },
+    "session.perf.hud-toolbar-tooltip": {
+      "comment": "VIMSession.m: Performance HUD (Option-click for Performance Monitor)",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Performance HUD (Option-click for Performance Monitor)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "性能 HUD（按住 Option 点击打开性能监控器）"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
