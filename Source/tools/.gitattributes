@@ -1,0 +1,5 @@
+# Keep cmd.exe label and goto parsing reliable even on macOS/Linux checkouts.
+ExpressInstall/*.cmd text eol=crlf
+WinGuestAgent/*.cmd text eol=crlf
+WinGuestTools/*.bat text eol=crlf
+WinGuestTools/Setup/*.cmd text eol=crlf

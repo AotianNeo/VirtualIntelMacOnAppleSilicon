@@ -1,0 +1,4 @@
+[AutoRun]
+open=Setup.exe
+icon=Setup.exe,0
+label=Virtual Aero Glass Tools

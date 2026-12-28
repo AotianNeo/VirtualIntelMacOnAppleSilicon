@@ -12,7 +12,9 @@ and verifies:
   4. Direct DMG import AND nested DMG import (outer Game_Porting_Toolkit_*.dmg
      containing inner Evaluation environment for Windows games 4.0b4.dmg) with
      verified zero leftover hdiutil mounts on both success and failure.
-  5. Isolated out-of-process live self-test when real 4.0b4 framework + bridge exist.
+  5. Real 4.0b4 and x86_64-only 3.0 detection, validation and framework
+     fixtures when installed, plus optional VAG_D3DMETAL_DMG import.
+  6. Isolated out-of-process live self-test when real 4.0b4 framework + bridge exist.
 """
 
 from __future__ import annotations
@@ -41,6 +43,13 @@ CROSSOVER_3X = Path(
     "/Applications/CrossOver Preview.app/Contents/SharedSupport/CrossOver/lib/apple_gptk3/external/D3DMetal.framework"
 )
 UTM_3X = Path("/Applications/UTM.app/Contents/Frameworks/D3DMetal.framework")
+_ENV_D3DMETAL_DMG = (
+    os.environ.get("VAG_D3DMETAL_DMG")
+    or os.environ.get("VAG_D3DMETAL_TEST_DMG")
+    or ""
+).strip()
+APPLE_4B4_DMG = Path(_ENV_D3DMETAL_DMG).expanduser() if _ENV_D3DMETAL_DMG else None
+
 LIB_CANDIDATES = [
     REPO_ROOT / "build-out/ChimeraVM.app/Contents/Resources/Runtime/lib/libd3dmetal-native.dylib",
     REPO_ROOT / "build-out/gpu-arm64/lib/libd3dmetal-native.dylib",
@@ -115,7 +124,8 @@ def build_synthetic_framework_macho(
     universal: bool = False,
     source_ver: tuple[int, ...] = (44, 5),
     minos: tuple[int, int, int] = (27, 0, 0),
-    replace_binaries: dict[str, bytes] | None = None,
+    base_framework: Path | None = None,
+    replace_binaries: dict[str, bytes | Path] | None = None,
     omit_files: set[str] | None = None,
 ) -> Path:
     replace_binaries = replace_binaries or {}
@@ -147,7 +157,13 @@ def build_synthetic_framework_macho(
         if name in omit_files or rel in omit_files:
             continue
         p = dest_framework / rel
-        p.write_bytes(replace_binaries.get(name, default_bin))
+        binary = replace_binaries.get(name, base_framework / rel if base_framework else default_bin)
+        if isinstance(binary, Path):
+            # External symlinks would fail ChimeraVM's bundle containment check
+            # before reaching the version and architecture gates under test.
+            shutil.copyfile(binary, p)
+        else:
+            p.write_bytes(binary)
         p.chmod(0o755)
 
     plist_dict = {
@@ -242,6 +258,20 @@ int main(int argc, const char *argv[]) {
                 v = [VIMD3DMetalManager validateFrameworkAtPath:path];
             }
             EmitJSON(SerializeValidation(v));
+            return 0;
+        }
+
+        if ([cmd isEqualToString:@"detect"]) {
+            NSArray<VIMD3DMetalDetectedCandidate *> *cands = [VIMD3DMetalManager detectLocalInstallations];
+            NSMutableArray *arr = [NSMutableArray new];
+            for (VIMD3DMetalDetectedCandidate *c in cands) {
+                [arr addObject:@{
+                    @"sourceLabel": c.sourceLabel ?: @"",
+                    @"frameworkPath": c.frameworkPath ?: @"",
+                    @"validation": SerializeValidation(c.validation),
+                }];
+            }
+            EmitJSON(arr);
             return 0;
         }
 
@@ -676,14 +706,154 @@ class D3DMetalManagerTests(unittest.TestCase):
             self.assertEqual(pers["otherPath"], "")
             self.assertEqual(pers["afterClear"], "")
 
-    @unittest.skipUnless(CROSSOVER_4B4.is_dir(), "Requires real 4.0b4 framework for live self-test")
+    @unittest.skipUnless(CROSSOVER_4B4.is_dir(), "CrossOver Preview 4.0b4 D3DMetal.framework not installed")
+    def test_real_crossover_4b4_accepted_and_minos_gate(self) -> None:
+        res = self.run_harness("validate", str(CROSSOVER_4B4))
+        self.assertTrue(res["valid"], f"Expected 4.0b4 ACCEPTED, got: {res}")
+        self.assertTrue(res["allARM64Present"])
+        self.assertEqual(res["arm64SliceCount"], 5)
+        self.assertEqual(res["bundleVersion"], "4.0b4")
+        self.assertEqual(res["sourceVersionDecimal"], 44005000000000)
+        self.assertTrue(res["hasMinOS"])
+        self.assertEqual(res["requiredMinOSString"], "27.0")
+        self.assertTrue(res["hostOSCompatible"])
+
+        # Dynamic LC_BUILD_VERSION minos gate must reject older host macOS (e.g. 15.4.0)
+        old_host = self.run_harness("validate", str(CROSSOVER_4B4), "15", "4", "0")
+        self.assertFalse(old_host["valid"])
+        self.assertFalse(old_host["hostOSCompatible"])
+        self.assertIn("27.0", old_host["failureReason"])
+
+        # Exact minos match (27.0.0) must be accepted
+        exact_host = self.run_harness("validate", str(CROSSOVER_4B4), "27", "0", "0")
+        self.assertTrue(exact_host["valid"])
+        self.assertTrue(exact_host["hostOSCompatible"])
+
+    @unittest.skipUnless(UTM_3X.is_dir() or CROSSOVER_3X.is_dir(), "No local 3.0 x86_64 D3DMetal.framework present")
+    def test_real_3x_x86_only_rejected(self) -> None:
+        for path in (UTM_3X, CROSSOVER_3X):
+            if not path.is_dir():
+                continue
+            res = self.run_harness("validate", str(path))
+            self.assertFalse(res["valid"], f"Expected 3.0 x86_64 at {path} REJECTED")
+            self.assertEqual(res["arm64SliceCount"], 0)
+            self.assertTrue(res["x86_64Only"])
+            self.assertFalse(res["versionSupported"])
+            self.assertEqual(res["sourceVersionDecimal"], 32047000000000)
+            self.assertIn("x86_64", res["failureReason"])
+            self.assertIn("3.0", res["failureReason"])
+
+    @unittest.skipUnless(CROSSOVER_4B4.is_dir(), "Requires 4.0b4 binaries for synthetic Mach-O fixtures")
+    def test_synthetic_versions_and_structural_gates(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vag-d3dm-synth-") as td:
+            root = Path(td)
+
+            # 4.0b3 must be rejected even with real ARM64 binaries
+            b3 = build_synthetic_framework_macho(root / "b3/D3DMetal.framework", base_framework=CROSSOVER_4B4, short_version="4.0b3", bundle_version="4.0b3")
+            res_b3 = self.run_harness("validate", str(b3))
+            self.assertFalse(res_b3["valid"])
+            self.assertFalse(res_b3["versionSupported"])
+            self.assertIn("4.0b3", res_b3["failureReason"])
+
+            # 4.0 GM, 4.0.1, 4.1 must be accepted
+            for ver in ("4.0", "4.0.1", "4.1"):
+                fw = build_synthetic_framework_macho(root / f"v_{ver}/D3DMetal.framework", base_framework=CROSSOVER_4B4, short_version=ver, bundle_version=ver)
+                res = self.run_harness("validate", str(fw))
+                self.assertTrue(res["valid"], f"Expected synthetic {ver} ACCEPTED, got: {res}")
+
+            # Missing one support dylib must be rejected
+            missing = build_synthetic_framework_macho(root / "missing/D3DMetal.framework", base_framework=CROSSOVER_4B4, omit_files={"libdxilconv.dylib"})
+            res_missing = self.run_harness("validate", str(missing))
+            self.assertFalse(res_missing["valid"])
+            self.assertEqual(res_missing["arm64SliceCount"], 4)
+            self.assertIn("libdxilconv.dylib", res_missing["failureReason"])
+
+            # Swapping one dylib to an x86_64-only 3.0 dylib must be rejected (4/5 arm64)
+            x86_source = CROSSOVER_3X if CROSSOVER_3X.is_dir() else (UTM_3X if UTM_3X.is_dir() else None)
+            if x86_source is not None:
+                partial = build_synthetic_framework_macho(
+                    root / "partial/D3DMetal.framework",
+                    base_framework=CROSSOVER_4B4,
+                    replace_binaries={"libdxccontainer.dylib": x86_source / "Versions/A/Resources/libdxccontainer.dylib"},
+                )
+                res_partial = self.run_harness("validate", str(partial))
+                self.assertFalse(res_partial["valid"])
+                self.assertFalse(res_partial["allARM64Present"])
+                self.assertEqual(res_partial["arm64SliceCount"], 4)
+                self.assertIn("4 of 5", res_partial["failureReason"])
+
+    @unittest.skipUnless(CROSSOVER_4B4.is_dir(), "Requires local D3DMetal installations for auto-detect")
+    def test_auto_detect_flags_valid_and_incompatible(self) -> None:
+        detected = self.run_harness("detect")
+        valid_paths = [c["frameworkPath"] for c in detected if c["validation"]["valid"]]
+        invalid_paths = [c["frameworkPath"] for c in detected if not c["validation"]["valid"]]
+        self.assertIn(str(CROSSOVER_4B4), valid_paths)
+        if UTM_3X.is_dir():
+            self.assertIn(str(UTM_3X), invalid_paths)
+        if CROSSOVER_3X.is_dir():
+            self.assertIn(str(CROSSOVER_3X), invalid_paths)
+
+    @unittest.skipUnless(
+        APPLE_4B4_DMG is not None and APPLE_4B4_DMG.is_file(),
+        "Set VAG_D3DMETAL_DMG to a local Apple D3DMetal 4.0b4+ DMG to run DMG import test",
+    )
+    def test_dmg_readonly_import_and_zero_leftover_mounts(self) -> None:
+        assert APPLE_4B4_DMG is not None
+        before_mounts = hdiutil_attached_images()
+        with tempfile.TemporaryDirectory(prefix="vag-d3dm-dmg-import-") as td:
+            dest_dir = Path(td) / "Runtime"
+            res = self.run_harness("import-dmg", str(APPLE_4B4_DMG), str(dest_dir))
+            self.assertTrue(res["ok"], f"DMG import failed: {res}")
+            val = res["validation"]
+            self.assertTrue(val["valid"])
+            self.assertEqual(val["arm64SliceCount"], 5)
+            self.assertEqual(val["bundleVersion"], "4.0b4")
+            self.assertEqual(val["requiredMinOSString"], "27.0")
+
+            imported_fw = dest_dir / "D3DMetal.framework"
+            self.assertTrue(imported_fw.is_dir())
+            self.assertTrue((imported_fw / "D3DMetal").is_symlink())
+            self.assertTrue((imported_fw / "Resources").is_symlink())
+            self.assertTrue((imported_fw / "Versions/Current").is_symlink())
+
+            recheck = self.run_harness("validate", str(imported_fw))
+            self.assertTrue(recheck["valid"])
+
+            # Remove managed copy cleanly
+            rm = self.run_harness("remove-managed", str(dest_dir))
+            self.assertTrue(rm["ok"])
+            self.assertFalse(imported_fw.exists())
+
+            # Bogus DMG fails cleanly without leaving mounts
+            bogus = Path(td) / "not-a-dmg.dmg"
+            bogus.write_bytes(b"not a real dmg")
+            bad_res = self.run_harness("import-dmg", str(bogus), str(dest_dir))
+            self.assertFalse(bad_res["ok"])
+            self.assertTrue(len(bad_res["error"]) > 0)
+
+        after_mounts = hdiutil_attached_images()
+        leftover = after_mounts - before_mounts
+        self.assertEqual(leftover, set(), f"Leftover hdiutil mounts after DMG import: {leftover}")
+
+    @unittest.skipUnless(CROSSOVER_4B4.is_dir(), "Requires 4.0b4 framework for live self-test")
     def test_isolated_self_test_live(self) -> None:
         lib_path = next((p for p in LIB_CANDIDATES if p.is_file()), None)
         if lib_path is None:
             self.skipTest("libd3dmetal-native.dylib not built yet")
+
         res = self.run_harness("isolated-selftest", str(CROSSOVER_4B4), str(lib_path), str(self._harness))
         self.assertTrue(res["passed"], f"Live isolated self-test failed: {res}")
         self.assertEqual(res["abiVersion"], 1)
+        self.assertEqual(res["frameworkVersion"], "4.0b4")
+        self.assertTrue(len(res.get("gpuName", "")) > 0)
+        self.assertIn("Apple", res.get("gpuName", ""))
+        self.assertIn(res.get("featureLevel"), ("11.1", "11.0"))
+
+        # Incompatible 3.0 copy must fail cleanly without crashing
+        if UTM_3X.is_dir():
+            bad = self.run_harness("isolated-selftest", str(UTM_3X), str(lib_path), str(self._harness))
+            self.assertFalse(bad["passed"])
+            self.assertIn("x86_64", bad.get("errorMessage", ""))
 
 
 if __name__ == "__main__":
