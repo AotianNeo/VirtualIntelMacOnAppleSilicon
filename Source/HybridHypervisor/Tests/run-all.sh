@@ -157,9 +157,21 @@ for fixture in descriptor-widths kernel-far-jumps; do
         fail=1
     fi
 done
-if zsh "$here/build-cross-key-jumps.sh" "${images:A}" shared-table-reuse && \
-    ENGINE_SHARE=1 ENGINE_ALARM=60 "$engine" --kernel "$images/shared-table-reuse"; then
-    echo "pass shared-table-reuse"
+if zsh "$here/build-cross-key-jumps.sh" "${images:A}" shared-table-reuse; then
+    reuse_out=$(mktemp "${TMPDIR:-/tmp}/shared-table-reuse.out.XXXXXX")
+    reuse_err=$(mktemp "${TMPDIR:-/tmp}/shared-table-reuse.err.XXXXXX")
+    if ENGINE_SHARE=1 ENGINE_STATS=1 LC_HVDBT_KEEPER_INACTIVE_GUARD=1 ENGINE_ALARM=60 \
+        "$engine" --kernel "$images/shared-table-reuse" >"$reuse_out" 2>"$reuse_err" && \
+        grep -q 'shared-table-reuse done, 400 generations, 0 failures' "$reuse_out" && \
+        grep -Eq 'membership \(global translator, not per-vCPU\): enabled 1 .* visits 0 ' "$reuse_err" && \
+        grep -Eq 'keeper inactive guard \(this vCPU\): enabled 1 .* sharedDirs 0$' "$reuse_err"; then
+        echo "pass shared-table-reuse"
+    else
+        echo "FAIL shared-table-reuse"
+        cat "$reuse_out" "$reuse_err"
+        fail=1
+    fi
+    rm -f "$reuse_out" "$reuse_err"
 else
     echo "FAIL shared-table-reuse"
     fail=1

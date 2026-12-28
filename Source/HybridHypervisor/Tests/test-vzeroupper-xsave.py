@@ -32,18 +32,19 @@ round:
     xsave64 0x40000             /* spills the ones, and shows the test sees live upper halves */
     vzeroupper
     xsave64 0x41000             /* must store zeros */
-    xrstor64 0x41000
+""" + "".join(f"    vpcmpeqd %ymm{r}, %ymm{r}, %ymm{r}\n" for r in range(16)) + r"""
+    xrstor64 0x41000            /* must overwrite the dirty ones back to zero */
     xsave64 0x42000             /* what a process gets back after a context switch */
     vzeroupper
     movl $0x40240, %esi
     xorl %ebx, %ebx
 area:
-    movq $-1, %r8               /* AND and OR of the upper halves of 0..7, then of 8..15 */
+    movl $-1, %r8d              /* 32-bit AND and OR across every dword of upper halves of 0..7, then 8..15 */
     xorl %r9d, %r9d
-    movl $16, %ecx
-1:  andq (%rsi), %r8
-    orq (%rsi), %r9
-    addq $8, %rsi
+    movl $32, %ecx
+1:  andl (%rsi), %r8d
+    orl (%rsi), %r9d
+    addq $4, %rsi
     decl %ecx
     jnz 1b
     movl %r8d, (%r12,%rbx,8)
