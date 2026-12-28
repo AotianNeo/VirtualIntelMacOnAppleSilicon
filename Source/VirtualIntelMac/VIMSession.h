@@ -77,6 +77,10 @@ FOUNDATION_EXPORT NSNotificationName const VIMSharingStateInvalidated;
                              payload:(NSData *)payload
                              timeout:(NSTimeInterval)timeout
                           completion:(void (^)(NSDictionary *result))completion;
++ (void)debugTestPrecisionTouchpadForMachineQuery:(NSString *)query
+                                           deltaY:(int)deltaY
+                                            steps:(NSUInteger)steps
+                                       completion:(void (^)(NSDictionary *result))completion;
 + (BOOL)machineSupportsUEFIFirmwareBoot:(VIMMachine *)machine;
 + (BOOL)machineSupportsSeaBIOSBootMenu:(VIMMachine *)machine;
 + (BOOL)machineSupportsFirmwareBootMenu:(VIMMachine *)machine;

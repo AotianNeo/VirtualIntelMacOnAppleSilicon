@@ -43,6 +43,7 @@
 #import "VIMNetworkDefaults.h"
 #import "VIMNetworkClient.h"
 #import "VIMClipboardBridge.h"
+#import "VIMPrecisionTouchpad.h"
 #import "VIMWindowGeometry.h"
 #import "VIMVMwareToolsController.h"
 #import "VIMWin11Unattend.h"
@@ -334,6 +335,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property NSString *usernameBoot;
 @property VIMClipboardBridge *clipboard;
 @property VIMClipboardBridge *powerBridge;
+@property VIMPrecisionTouchpad *precisionTouchpad;
 @property NSString *powerConfiguredBoot;
 @property NSDate *powerRetryAfter;
 @property NSUInteger audioTraceEpoch;
@@ -1220,6 +1222,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         @"app_socket":VIMDebugServer.sharedServer.socketPath?:@"",
     } mutableCopy];
     if(self.debugQGAPath.length)snap[@"qga_socket"]=self.debugQGAPath;
+    if(self.precisionTouchpad)snap[@"precision_touchpad"]=[self.precisionTouchpad diagnosticSnapshot];
     return snap;
 }
 - (void)publishDebugSessionSnapshot {
@@ -1232,6 +1235,19 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(s.task.running)[out addObject:[s debugSnapshotDictionary]];
     }
     return out;
+}
++ (void)debugTestPrecisionTouchpadForMachineQuery:(NSString *)query
+                                           deltaY:(int)deltaY
+                                            steps:(NSUInteger)steps
+                                       completion:(void (^)(NSDictionary *result))completion {
+    VIMSession *session=[self debugFindRunningSessionForQuery:query];
+    if(!session) {
+        completion(@{@"ok":@NO,@"error":@"vm_not_running"});return;
+    }
+    if(!session.precisionTouchpad) {
+        completion(@{@"ok":@NO,@"error":@"precision_touchpad_not_attached"});return;
+    }
+    [session.precisionTouchpad sendSyntheticTwoFingerScrollDeltaY:deltaY steps:steps completion:completion];
 }
 + (void)debugCaptureScreenshotForMachineQuery:(NSString *)query
                                        toPath:(nullable NSString *)outPath
@@ -2161,6 +2177,41 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-vga",stdVGA?@"std":@"none",
             @"-display",@"none"]];
         [baseArguments addObjectsFromArray:[VIMSession windowsUSBArgumentsForGuest:self.machine.guest]];
+        if(![VIMSession windowsGuestUsesUSB2Only:self.machine.guest]) {
+            NSString *ptpSock=[self.runtimeDirectory stringByAppendingPathComponent:@"ptp.sock"];
+            [baseArguments addObjectsFromArray:@[
+                @"-chardev",[NSString stringWithFormat:@"socket,id=ptp0,path=%@,server=on,wait=off",VIMOptionPath(ptpSock)],
+                @"-device",@"usb-ptp,id=touchpad,bus=xhci.0,chardev=ptp0"]];
+            self.precisionTouchpad=[[VIMPrecisionTouchpad alloc] initWithSocketPath:ptpSock targetView:self.displayView];
+            __weak VIMSession *ptpSession=self;
+            self.precisionTouchpad.eligibilityGuard=^BOOL{
+                VIMSession *s=ptpSession;
+                return s&&s.displayView&&!s.displayView.relativeMouseMode;
+            };
+            self.precisionTouchpad.statusChangedHandler=^(uint8_t inputMode, uint8_t funcSwitches, uint32_t deliveredReports) {
+                VIMSession *s=ptpSession;if(!s)return;
+                [s.log writeData:[[NSString stringWithFormat:@"[ChimeraVM] Precision Touchpad: mode=0x%02x switches=0x%02x active=%s delivered=%u\n",
+                    inputMode,funcSwitches,(inputMode==0x03&&(funcSwitches&0x01))?"yes":"no",deliveredReports]
+                    dataUsingEncoding:NSUTF8StringEncoding]];
+                [s publishDebugSessionSnapshot];
+            };
+            self.displayView.precisionTouchpadScrollHandler=^BOOL(NSEvent *event) {
+                VIMSession *s=ptpSession;
+                return s&&s.precisionTouchpad?[s.precisionTouchpad handleScrollWheelEvent:event]:NO;
+            };
+            self.displayView.precisionTouchpadGestureHandler=^BOOL(NSEvent *event) {
+                VIMSession *s=ptpSession;
+                return s&&s.precisionTouchpad?[s.precisionTouchpad handleGestureEvent:event]:NO;
+            };
+            self.displayView.precisionTouchpadSuppressRightClickHandler=^BOOL(NSEvent *event) {
+                VIMSession *s=ptpSession;
+                return s&&s.precisionTouchpad?[s.precisionTouchpad shouldSuppressSynthesizedRightClick:event]:NO;
+            };
+            self.displayView.precisionTouchpadCancelHandler=^{
+                VIMSession *s=ptpSession;
+                [s.precisionTouchpad cancelActiveGesture];
+            };
+        }
         if(useVirtioGPU) {
             NSUInteger winVRAMMiB=VIMWindowsEffectiveVRAMMiBForHostMemory(self.machine.guest,config,VIMWindowsHostPhysicalMemoryMiB(),effectiveEnv);
             NSString *hostMemArg=VIMWindowsHostMemArgument(winVRAMMiB);
@@ -3275,6 +3326,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }];
     });};
     if(![self.task launchAndReturnError:error]) { [self cleanUp];return NO; }
+    [self.precisionTouchpad start];
     [self publishDebugSessionSnapshot];
     [self.class syncPerformanceMonitorForSession:self];
     [self.performanceMonitor noteSessionStateChanged];
@@ -7557,6 +7609,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     [self.resizeTimer invalidate];self.resizeTimer=nil;
     self.displayView.guestPixelSizeChanged=nil;
     [self.vmwareTools stop];self.vmwareTools=nil;
+    [self.precisionTouchpad stop];self.precisionTouchpad=nil;
     [self removeFileTransferHUD];
     if(self.screenParamsObserver){[NSNotificationCenter.defaultCenter removeObserver:self.screenParamsObserver];self.screenParamsObserver=nil;}
     if(self.windowScreenObserver){[NSNotificationCenter.defaultCenter removeObserver:self.windowScreenObserver];self.windowScreenObserver=nil;}
@@ -7571,6 +7624,10 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
     self.displayView.windowVisibilityChanged=nil;
     self.displayView.mouseFocusChanged=nil;
     self.displayView.clipboardPasteRequested=nil;
+    self.displayView.precisionTouchpadScrollHandler=nil;
+    self.displayView.precisionTouchpadGestureHandler=nil;
+    self.displayView.precisionTouchpadSuppressRightClickHandler=nil;
+    self.displayView.precisionTouchpadCancelHandler=nil;
     self.displayView.dragEnteredHandler=nil;
     self.displayView.dragUpdatedHandler=nil;
     self.displayView.dragExitedHandler=nil;
@@ -7593,6 +7650,7 @@ static BOOL ApplyFolderTarget(VIMVMwareToolsController *tools, VIMSettingsResult
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"guest-agent"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"recovery-agent"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"swtpm.sock"].fileSystemRepresentation);
+        unlink([self.runtimeDirectory stringByAppendingPathComponent:@"ptp.sock"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"swtpm.log"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"display-surface-endpoint.plist"].fileSystemRepresentation);
         rmdir(self.runtimeDirectory.fileSystemRepresentation);

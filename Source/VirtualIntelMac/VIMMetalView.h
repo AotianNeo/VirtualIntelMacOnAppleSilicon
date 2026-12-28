@@ -20,6 +20,11 @@ static inline VIMMetalScalingFilter VIMScalingFilterFromString(NSString * _Nulla
 @property(nonatomic, copy, nullable) void (^vsyncTickHandler)(uint64_t timestampNs, uint32_t hostHz);
 @property(nonatomic, copy, nullable) void (^mouseFocusChanged)(BOOL entered);
 @property(nonatomic, copy, nullable) void (^clipboardPasteRequested)(void);
+/// Optional Windows Precision Touchpad hooks (wired by VIMSession for Win10/11).
+@property(nonatomic, copy, nullable) BOOL (^precisionTouchpadScrollHandler)(NSEvent *event);
+@property(nonatomic, copy, nullable) BOOL (^precisionTouchpadGestureHandler)(NSEvent *event);
+@property(nonatomic, copy, nullable) BOOL (^precisionTouchpadSuppressRightClickHandler)(NSEvent *event);
+@property(nonatomic, copy, nullable) void (^precisionTouchpadCancelHandler)(void);
 @property(nonatomic, copy, nullable) NSDragOperation (^dragEnteredHandler)(NSArray<NSURL *> *fileURLs, CGPoint guestPoint);
 @property(nonatomic, copy, nullable) NSDragOperation (^dragUpdatedHandler)(NSArray<NSURL *> *fileURLs, CGPoint guestPoint);
 @property(nonatomic, copy, nullable) void (^dragExitedHandler)(void);

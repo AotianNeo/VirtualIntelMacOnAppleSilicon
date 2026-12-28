@@ -381,6 +381,13 @@ static void VIMDebugWriteJSONLine(int fd, NSDictionary *obj) {
         return;
     }
 
+    if ([op isEqualToString:@"ptp_test"]) {
+        int deltaY = [req[@"delta_y"] isKindOfClass:NSNumber.class] ? [req[@"delta_y"] intValue] : -3600;
+        NSUInteger steps = [req[@"steps"] isKindOfClass:NSNumber.class] ? [req[@"steps"] unsignedIntegerValue] : 20;
+        [VIMSession debugTestPrecisionTouchpadForMachineQuery:vmQuery deltaY:deltaY steps:steps completion:completion];
+        return;
+    }
+
     if ([op isEqualToString:@"launch"]) {
         VIMMachine *machine = [self findMachineForQuery:vmQuery];
         if (!machine) {
