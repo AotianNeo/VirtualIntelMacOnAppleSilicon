@@ -1,0 +1,749 @@
+diff --git a/viogpu3d/viogpu_vidpn.h b/viogpu3d/viogpu_vidpn.h
+--- a/viogpu3d/viogpu_vidpn.h
++++ b/viogpu3d/viogpu_vidpn.h
+@@ -199,36 +199,23 @@
+                               PVIDEO_MODE_INFORMATION pModeInfo,
+                               _In_opt_ CONST D3DDDI_RATIONAL *pOverrideRefresh = NULL);
+ 
+-    // m_sourceLock is taken from PASSIVE/DISPATCH (mode set, FlipThread) and
+-    // also from DIRQL: with FlipCaps.FlipOnVSyncMmIo set, dxgkrnl runs
+-    // DdiSetVidPnSourceAddress inside dxgmms1!VidSchiExecuteMmIoFlipAtISR via
+-    // KeSynchronizeExecution. KeAcquireSpinLock raises to DISPATCH_LEVEL and
+-    // must not be called above it -- at DIRQL it hangs the CPU in
+-    // nt!KeAcquireSpinLockRaiseToDpc. Go through these helpers so the caller's
+-    // IRQL is honoured wherever the lock is taken.
+-    __forceinline KIRQL AcquireSourceLock()
+-    {
+-        KIRQL irql = KeGetCurrentIrql();
+-        if (irql >= DISPATCH_LEVEL)
+-        {
+-            KeAcquireSpinLockAtDpcLevel(&m_sourceLock);
+-            return irql;
+-        }
+-        KeAcquireSpinLock(&m_sourceLock, &irql);
+-        return irql;
+-    }
+-
+-    __forceinline void ReleaseSourceLock(KIRQL irql)
+-    {
+-        if (irql >= DISPATCH_LEVEL)
+-        {
+-            KeReleaseSpinLockFromDpcLevel(&m_sourceLock);
+-        }
+-        else
+-        {
+-            KeReleaseSpinLock(&m_sourceLock, irql);
+-        }
+-    }
++    // Execute `routine(ctx)` serialized with DIRQL callers
++    // (DxgkDdiSetVidPnSourceAddress invoked via KeSynchronizeExecution from
++    // dxgmms!VidSchiExecuteMmIoFlipAtISR) and with the device ISR.
++    //
++    // A DISPATCH_LEVEL KSPIN_LOCK cannot safely be shared with DIRQL: holding
++    // the spinlock at IRQL=2 leaves hardware interrupts enabled on the same
++    // CPU, so a device ISR preempting that CPU spins on KINTERRUPT->ActualLock
++    // while another CPU inside KeSynchronizeExecution -> SetVidPnSourceAddress
++    // holds KINTERRUPT->ActualLock and spins on m_sourceLock (AB-BA deadlock).
++    //
++    // Routing all IRQL <= DISPATCH_LEVEL callers through
++    // DxgkCbSynchronizeExecution(..., MessageNumber=0) unifies synchronization
++    // onto the single KINTERRUPT spinlock, while already-DIRQL callers execute
++    // directly without re-entering DxgkCbSynchronizeExecution. m_sourceLock is
++    // retained strictly as a fallback when no hardware interrupt is connected
++    // (unstarted / torn-down adapter).
++    void RunUnderSourceSync(_In_ PKSYNCHRONIZE_ROUTINE routine, _In_ PVOID ctx);
+ 
+     VioGpuAdapter *m_pAdapter;
+     DXGKRNL_INTERFACE *m_pDxgkInterface;
+@@ -297,15 +284,23 @@
+     ULONG m_flipQHead = 0;  // index of the oldest entry
+     ULONG m_flipQCount = 0;
+ 
+-    // Drop every queued entry (deferred release -- callers may hold the lock
+-    // at DIRQL).  Used when a no-dependency latch (boot/GDI primary)
+-    // supersedes the queued flips and at teardown.
+-    void FlipQueueClearLocked();
++    // Drain every queued entry into `dropped` (caller releases them via
++    // ReleaseDeferred after exiting the DIRQL sync routine).
++    ULONG FlipQueueDrainLocked(_Out_writes_(VIOGPU_FLIP_QUEUE_DEPTH) VioGpuAllocation **dropped);
+ 
+-    // Non-paged acquire/clear/release wrapper for PAGE-code callers (the
+-    // destructor): code holding m_sourceLock must not fault.
++    // Non-paged wrapper for PAGE-code callers (the destructor).
+     void FlipQueueClear();
+ 
++    // Sync callbacks for RunUnderSourceSync (non-paged, DIRQL-safe).
++    static BOOLEAN PromotePhase1Sync(_In_ PVOID ctx);
++    static BOOLEAN PromotePhase2Sync(_In_ PVOID ctx);
++    static BOOLEAN PublishDisplayedSync(_In_ PVOID ctx);
++    static BOOLEAN ReadVsyncAddressSync(_In_ PVOID ctx);
++    static BOOLEAN FlipQueueClearSync(_In_ PVOID ctx);
++    static BOOLEAN SetVidPnSourceAddressSync(_In_ PVOID ctx);
++    static BOOLEAN CheckScanoutMatchSync(_In_ PVOID ctx);
++    static BOOLEAN SetScanoutSourceSync(_In_ PVOID ctx);
++
+     // What is ACTUALLY on screen, as opposed to what has been latched.
+     // dxgkrnl retires a queued flip -- and frees the primary it displaced --
+     // when a vsync reports that flip's address, so reporting a latched but
+diff --git a/viogpu3d/viogpu_vidpn.cpp b/viogpu3d/viogpu_vidpn.cpp
+--- a/viogpu3d/viogpu_vidpn.cpp
++++ b/viogpu3d/viogpu_vidpn.cpp
+@@ -3029,16 +3029,203 @@
+ //
+ // Non-Paged Code
+ //
+-// The flip path from here down runs with m_sourceLock held, and a routine
+-// that acquires a spin lock must not fault until it has released it.
+-// AcquireSourceLock is __forceinline, so the locked span is part of these
+-// functions and the whole flip-thread call graph has to stay resident: the
+-// PAGE section can be trimmed at any time, and executing a trimmed page at
+-// DISPATCH_LEVEL bugchecks 0xD1 (see OnPresentTokenRetired for the same rule
+-// on the DPC side).
++// The flip path from here down executes under device-interrupt synchronization
++// (DIRQL via DxgkCbSynchronizeExecution, or already at DIRQL when dxgkrnl
++// invokes SetVidPnSourceAddress via VidSchiExecuteMmIoFlipAtISR). Every sync
++// routine and the flip-thread call graph that enters RunUnderSourceSync must
++// stay resident in non-paged code: executing a trimmed PAGE section at raised
++// IRQL bugchecks 0xD1.
+ #pragma code_seg(push)
+ #pragma code_seg()
++
++void VioGpuVidPN::RunUnderSourceSync(_In_ PKSYNCHRONIZE_ROUTINE routine, _In_ PVOID ctx)
++{
++    if (KeGetCurrentIrql() > DISPATCH_LEVEL)
++    {
++        routine(ctx);
++        return;
++    }
++
++    if (m_pAdapter &&
++        m_pAdapter->IsHardwareInit() &&
++        m_pDxgkInterface &&
++        m_pDxgkInterface->DxgkCbSynchronizeExecution &&
++        m_pDxgkInterface->DeviceHandle)
++    {
++        BOOLEAN ret = FALSE;
++        NTSTATUS status = m_pDxgkInterface->DxgkCbSynchronizeExecution(
++            m_pDxgkInterface->DeviceHandle, routine, ctx, 0, &ret);
++        if (NT_SUCCESS(status))
++        {
++            return;
++        }
++    }
++
++    KIRQL oldIrql;
++    KeAcquireSpinLock(&m_sourceLock, &oldIrql);
++    routine(ctx);
++    KeReleaseSpinLock(&m_sourceLock, oldIrql);
++}
++
++struct PROMOTE_PHASE1_CTX
++{
++    VioGpuVidPN *Self;
++    PHYSICAL_ADDRESS Address;
++    VioGpuAllocation *DirectRes;
++    ULONGLONG Tokens[VIOGPU_FLIP_QUEUE_DEPTH];
++    ULONG TokenCount;
++    ULONGLONG OldestArmedAt;
++    BOOLEAN HasQueue;
++};
++
++BOOLEAN VioGpuVidPN::PromotePhase1Sync(_In_ PVOID ctxVoid)
++{
++    PROMOTE_PHASE1_CTX *ctx = reinterpret_cast<PROMOTE_PHASE1_CTX *>(ctxVoid);
++    VioGpuVidPN *self = ctx->Self;
++
++    ctx->Address = self->m_sourceAddress;
++    if (self->m_flipQCount != 0)
++    {
++        ctx->HasQueue = TRUE;
++        ctx->TokenCount = self->m_flipQCount;
++        ctx->OldestArmedAt = self->m_flipQueue[self->m_flipQHead].ArmedAt;
++        for (ULONG i = 0; i < self->m_flipQCount; i++)
++        {
++            ctx->Tokens[i] = self->m_flipQueue[(self->m_flipQHead + i) % VIOGPU_FLIP_QUEUE_DEPTH].Token;
++        }
++    }
++    else
++    {
++        ctx->HasQueue = FALSE;
++        ctx->DirectRes = self->m_sourceRes;
++        if (ctx->DirectRes)
++        {
++            ctx->DirectRes->AddRef();
++        }
++    }
++    return TRUE;
++}
++
++struct PROMOTE_PHASE2_CTX
++{
++    VioGpuVidPN *Self;
++    ULONGLONG Now;
++    ULONGLONG RetiredTokens[VIOGPU_FLIP_QUEUE_DEPTH];
++    ULONG RetiredCount;
++    PHYSICAL_ADDRESS Address;
++    VioGpuAllocation *Res;
++    ULONGLONG Required;
++    VioGpuAllocation *Dropped[VIOGPU_FLIP_QUEUE_DEPTH];
++    ULONG DropCount;
++    BOOLEAN TimedOut;
++    BOOLEAN Parked;
++    BOOLEAN Rearm;
++};
++
++BOOLEAN VioGpuVidPN::PromotePhase2Sync(_In_ PVOID ctxVoid)
++{
++    PROMOTE_PHASE2_CTX *ctx = reinterpret_cast<PROMOTE_PHASE2_CTX *>(ctxVoid);
++    VioGpuVidPN *self = ctx->Self;
++
++    ctx->Address = self->m_sourceAddress;
++    if (self->m_flipQCount != 0)
++    {
++        LONG pick = -1;
++        for (LONG i = (LONG)self->m_flipQCount - 1; i >= 0; i--)
++        {
++            const ULONGLONG tok = self->m_flipQueue[(self->m_flipQHead + i) % VIOGPU_FLIP_QUEUE_DEPTH].Token;
++            BOOLEAN retired = (tok == 0);
++            if (!retired)
++            {
++                for (ULONG r = 0; r < ctx->RetiredCount; r++)
++                {
++                    if (ctx->RetiredTokens[r] == tok)
++                    {
++                        retired = TRUE;
++                        break;
++                    }
++                }
++            }
++            if (retired)
++            {
++                pick = i;
++                break;
++            }
++        }
++        if (pick < 0)
++        {
++            if (ctx->Now - self->m_flipQueue[self->m_flipQHead].ArmedAt < VIOGPU_FLIP_TOKEN_DEADLINE_100NS)
++            {
++                ctx->Parked = TRUE;
++                return TRUE;
++            }
++            ctx->TimedOut = TRUE;
++            pick = (LONG)self->m_flipQCount - 1;
++        }
++        for (LONG i = 0; i <= pick; i++)
++        {
++            PENDING_FLIP *p = &self->m_flipQueue[(self->m_flipQHead + i) % VIOGPU_FLIP_QUEUE_DEPTH];
++            if (i == pick)
++            {
++                ctx->Res = p->Res;
++                ctx->Required = p->Token;
++            }
++            else if (p->Res)
++            {
++                ctx->Dropped[ctx->DropCount++] = p->Res;
++            }
++            p->Res = NULL;
++        }
++        self->m_flipQHead = (self->m_flipQHead + (ULONG)pick + 1) % VIOGPU_FLIP_QUEUE_DEPTH;
++        self->m_flipQCount -= (ULONG)pick + 1;
++        if (self->m_flipQCount != 0)
++        {
++            ctx->Rearm = TRUE;
++        }
++    }
++    else
++    {
++        ctx->Res = self->m_sourceRes;
++        if (ctx->Res)
++        {
++            ctx->Res->AddRef();
++        }
++    }
++    return TRUE;
++}
+ 
++struct PUBLISH_DISPLAYED_CTX
++{
++    VioGpuVidPN *Self;
++    PHYSICAL_ADDRESS Address;
++};
++
++BOOLEAN VioGpuVidPN::PublishDisplayedSync(_In_ PVOID ctxVoid)
++{
++    PUBLISH_DISPLAYED_CTX *ctx = reinterpret_cast<PUBLISH_DISPLAYED_CTX *>(ctxVoid);
++    ctx->Self->m_displayedAddress = ctx->Address;
++    return TRUE;
++}
++
++struct READ_VSYNC_ADDR_CTX
++{
++    VioGpuVidPN *Self;
++    PHYSICAL_ADDRESS PhysicalAddress;
++};
++
++BOOLEAN VioGpuVidPN::ReadVsyncAddressSync(_In_ PVOID ctxVoid)
++{
++    READ_VSYNC_ADDR_CTX *ctx = reinterpret_cast<READ_VSYNC_ADDR_CTX *>(ctxVoid);
++    VioGpuVidPN *self = ctx->Self;
++    ctx->PhysicalAddress =
++        (self->m_displayedAddress.QuadPart != 0)
++            ? self->m_displayedAddress
++            : ((self->m_sourceRes && self->m_sourceRes->m_SegmentAddress.QuadPart != 0)
++                   ? self->m_sourceRes->m_SegmentAddress
++                   : self->m_displayedAddress);
++    return TRUE;
++}
++
+ // Scan out an armed flip once the render it depends on has retired on the host
+ // GPU.  Returns TRUE if a scanout was emitted (or explicitly cleared).
+ //
+@@ -3065,91 +3252,65 @@
+     }
+ 
+     VioGpuAllocation *res = NULL;
+-    PHYSICAL_ADDRESS address;
++    PHYSICAL_ADDRESS address = {};
+     ULONGLONG required = 0;
+     BOOLEAN timedOut = FALSE;
+ 
+     const ULONGLONG done = m_pAdapter->PresentTokenDone();
+     const ULONGLONG now = KeQueryInterruptTime();
+ 
+-    KIRQL oldIrql = AcquireSourceLock();
+-    address = m_sourceAddress;
+-    if (m_flipQCount != 0)
++    PROMOTE_PHASE1_CTX p1 = {};
++    p1.Self = this;
++    RunUnderSourceSync(PromotePhase1Sync, &p1);
++
++    if (p1.HasQueue)
+     {
+-        // Scan out the NEWEST queued flip whose render has retired; every
+-        // older entry is superseded and dropped (sync-interval-0 frame
+-        // dropping).  If nothing has retired, the oldest entry's own age
+-        // bounds the wait: past the deadline a completion was lost, so the
+-        // newest frame is shown anyway rather than freezing the display
+-        // (and a genuinely wedged GPU still surfaces as a TDR elsewhere).
+-        LONG pick = -1;
+-        for (LONG i = (LONG)m_flipQCount - 1; i >= 0; i--)
++        // Query per-token retirement at PASSIVE_LEVEL (never inside the DIRQL
++        // sync routine, because PresentTokenRetired acquires DISPATCH_LEVEL
++        // m_PresentTokenLock).
++        PROMOTE_PHASE2_CTX p2 = {};
++        p2.Self = this;
++        p2.Now = now;
++        for (ULONG i = 0; i < p1.TokenCount; i++)
+         {
+-            const ULONGLONG tok = m_flipQueue[(m_flipQHead + i) % VIOGPU_FLIP_QUEUE_DEPTH].Token;
+-            // Per-token, not a max-of-retired watermark: tokens come from one
+-            // adapter-wide counter but retire on per-device, per-event-ring
+-            // streams, so an unrelated device's later token can retire first
+-            // and would mark this frame's render done while the GPU is still
+-            // writing the buffer.
+-            if (m_pAdapter->PresentTokenRetired(tok))
++            if (m_pAdapter->PresentTokenRetired(p1.Tokens[i]))
+             {
+-                pick = i;
+-                break;
++                p2.RetiredTokens[p2.RetiredCount++] = p1.Tokens[i];
+             }
+         }
+-        if (pick < 0)
++        if (p2.RetiredCount == 0 && (now - p1.OldestArmedAt) < VIOGPU_FLIP_TOKEN_DEADLINE_100NS)
+         {
+-            if (now - m_flipQueue[m_flipQHead].ArmedAt < VIOGPU_FLIP_TOKEN_DEADLINE_100NS)
+-            {
+-                // Not ready: put the arm back.  A producer may have re-armed
+-                // already; OR keeps it set either way, and whichever promote
+-                // eventually consumes it re-evaluates the queue, so nothing
+-                // is lost.
+-                ReleaseSourceLock(oldIrql);
+-                InterlockedOr(&m_shouldFlip, 1);
+-                InterlockedIncrement(&m_flipParked);
+-                return FALSE;
+-            }
+-            timedOut = TRUE;
+-            pick = (LONG)m_flipQCount - 1;
++            InterlockedOr(&m_shouldFlip, 1);
++            InterlockedIncrement(&m_flipParked);
++            return FALSE;
+         }
+-        // Steal the picked entry's reference; drop everything older.
+-        for (LONG i = 0; i <= pick; i++)
++
++        RunUnderSourceSync(PromotePhase2Sync, &p2);
++
++        for (ULONG i = 0; i < p2.DropCount; i++)
+         {
+-            PENDING_FLIP *p = &m_flipQueue[(m_flipQHead + i) % VIOGPU_FLIP_QUEUE_DEPTH];
+-            if (i == pick)
+-            {
+-                res = p->Res;
+-                required = p->Token;
+-            }
+-            else
+-            {
+-                if (p->Res)
+-                {
+-                    p->Res->ReleaseDeferred();
+-                }
+-            }
+-            p->Res = NULL;
++            p2.Dropped[i]->ReleaseDeferred();
+         }
+-        m_flipQHead = (m_flipQHead + (ULONG)pick + 1) % VIOGPU_FLIP_QUEUE_DEPTH;
+-        m_flipQCount -= (ULONG)pick + 1;
+-        if (m_flipQCount != 0)
++        if (p2.Parked)
+         {
+-            // Newer flips remain pending; keep the promote loop running.
+             InterlockedOr(&m_shouldFlip, 1);
++            InterlockedIncrement(&m_flipParked);
++            return FALSE;
+         }
++        if (p2.Rearm)
++        {
++            InterlockedOr(&m_shouldFlip, 1);
++        }
++        address = p2.Address;
++        res = p2.Res;
++        required = p2.Required;
++        timedOut = p2.TimedOut;
+     }
+     else
+     {
+-        // No fenced flips pending: legacy direct latch (boot / GDI / blt
+-        // primaries and SetVidPnSourceAddress-only transitions).
+-        res = m_sourceRes;
+-        if (res)
+-        {
+-            res->AddRef();
+-        }
++        address = p1.Address;
++        res = p1.DirectRes;
+     }
+-    ReleaseSourceLock(oldIrql);
+ 
+     if (timedOut)
+     {
+@@ -3189,9 +3350,10 @@
+ 
+     // Published only after the scanout was emitted: from here the vsync may
+     // tell dxgkrnl this flip retired.
+-    oldIrql = AcquireSourceLock();
+-    m_displayedAddress = address;
+-    ReleaseSourceLock(oldIrql);
++    PUBLISH_DISPLAYED_CTX pub = {};
++    pub.Self = this;
++    pub.Address = address;
++    RunUnderSourceSync(PublishDisplayedSync, &pub);
+ 
+     if (required != 0)
+     {
+@@ -3221,26 +3383,10 @@
+     // fall back to the last SetVidPnSourceAddress value (MMIO flips,
+     // boot primary) when the latch has no patched address yet.
+     {
+-        KIRQL vsyncIrql = AcquireSourceLock();
+-        // Report the address of the frame that has actually been scanned
+-        // out.  For MMIO flips (FlipOnVSyncMmIo) this is the PrimaryAddress
+-        // of the flip and MUST be echoed verbatim for dxgkrnl to confirm it;
+-        // the allocation's patched SegmentAddress is only a boot-primary
+-        // fallback.
+-        //
+-        // m_displayedAddress rather than the latched m_sourceAddress: a flip
+-        // whose render has not retired has been latched but NOT scanned out,
+-        // and reporting it would tell dxgkrnl the flip completed -- freeing
+-        // the displaced primary for reuse while it is still the one on
+-        // screen, and letting the app overwrite the buffer we are about to
+-        // display.  Once TryPromoteFlip emits the scanout the two agree.
+-        interrupt.CrtcVsync.PhysicalAddress =
+-            (m_displayedAddress.QuadPart != 0)
+-                ? m_displayedAddress
+-                : ((m_sourceRes && m_sourceRes->m_SegmentAddress.QuadPart != 0)
+-                       ? m_sourceRes->m_SegmentAddress
+-                       : m_displayedAddress);
+-        ReleaseSourceLock(vsyncIrql);
++        READ_VSYNC_ADDR_CTX vsyncCtx = {};
++        vsyncCtx.Self = this;
++        RunUnderSourceSync(ReadVsyncAddressSync, &vsyncCtx);
++        interrupt.CrtcVsync.PhysicalAddress = vsyncCtx.PhysicalAddress;
+     }
+ 
+     m_pAdapter->NotifyInterrupt(&interrupt, true);
+@@ -3480,34 +3626,69 @@
+     KeSetEvent(&m_flipReadyEvent, IO_NO_INCREMENT, FALSE);
+ }
+ 
+-// NON-PAGED: runs under m_sourceLock at DISPATCH_LEVEL (SetScanoutSource can
+-// hold the lock with callers at raised IRQL) -- executing paged code there is
+-// the 0xD1 class OnPresentTokenRetired documents above.  ReleaseDeferred is
+-// the DIRQL-safe release.
+-void VioGpuVidPN::FlipQueueClearLocked()
++// NON-PAGED: runs inside RunUnderSourceSync (DIRQL). Collects drained entries
++// into `dropped` so ReleaseDeferred runs after exiting the interrupt lock.
++ULONG VioGpuVidPN::FlipQueueDrainLocked(_Out_writes_(VIOGPU_FLIP_QUEUE_DEPTH) VioGpuAllocation **dropped)
+ {
++    ULONG count = 0;
+     while (m_flipQCount != 0)
+     {
+         PENDING_FLIP *p = &m_flipQueue[m_flipQHead];
+         if (p->Res)
+         {
+-            p->Res->ReleaseDeferred();
++            dropped[count++] = p->Res;
+         }
+         p->Res = NULL;
+         m_flipQHead = (m_flipQHead + 1) % VIOGPU_FLIP_QUEUE_DEPTH;
+         m_flipQCount--;
+     }
++    return count;
+ }
+ 
+-// Lock-taking wrapper for PAGE-code callers: the acquire/clear/release
+-// triple has to execute out of non-paged code.
++struct FLIP_QUEUE_CLEAR_CTX
++{
++    VioGpuVidPN *Self;
++    VioGpuAllocation *Dropped[VIOGPU_FLIP_QUEUE_DEPTH];
++    ULONG DropCount;
++};
++
++BOOLEAN VioGpuVidPN::FlipQueueClearSync(_In_ PVOID ctxVoid)
++{
++    FLIP_QUEUE_CLEAR_CTX *ctx = reinterpret_cast<FLIP_QUEUE_CLEAR_CTX *>(ctxVoid);
++    ctx->DropCount = ctx->Self->FlipQueueDrainLocked(ctx->Dropped);
++    return TRUE;
++}
++
++// Non-paged wrapper for PAGE-code callers (the destructor).
+ void VioGpuVidPN::FlipQueueClear()
+ {
+-    KIRQL oldIrql = AcquireSourceLock();
+-    FlipQueueClearLocked();
+-    ReleaseSourceLock(oldIrql);
++    FLIP_QUEUE_CLEAR_CTX ctx = {};
++    ctx.Self = this;
++    RunUnderSourceSync(FlipQueueClearSync, &ctx);
++    for (ULONG i = 0; i < ctx.DropCount; i++)
++    {
++        ctx.Dropped[i]->ReleaseDeferred();
++    }
+ }
+ 
++struct SET_VIDPN_SOURCE_ADDR_CTX
++{
++    VioGpuVidPN *Self;
++    VioGpuAllocation *NewRes;
++    PHYSICAL_ADDRESS PrimaryAddress;
++    VioGpuAllocation *OldRes;
++};
++
++BOOLEAN VioGpuVidPN::SetVidPnSourceAddressSync(_In_ PVOID ctxVoid)
++{
++    SET_VIDPN_SOURCE_ADDR_CTX *ctx = reinterpret_cast<SET_VIDPN_SOURCE_ADDR_CTX *>(ctxVoid);
++    VioGpuVidPN *self = ctx->Self;
++    ctx->OldRes = self->m_sourceRes;
++    self->m_sourceAddress = ctx->PrimaryAddress;
++    self->m_sourceRes = ctx->NewRes;
++    return TRUE;
++}
++
+ NTSTATUS VioGpuVidPN::SetVidPnSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *pSetVidPnSourceAddress)
+ {
+     VioGpuAllocation *newRes = VioGpuAllocation::FromHandle(pSetVidPnSourceAddress->hAllocation);
+@@ -3516,20 +3697,20 @@
+         newRes->AddRef();
+     }
+ 
+-    KIRQL oldIrql = AcquireSourceLock();
+-    VioGpuAllocation *oldRes = m_sourceRes;
+-    m_sourceAddress = pSetVidPnSourceAddress->PrimaryAddress;
+-    m_sourceRes = newRes;
+-    ReleaseSourceLock(oldIrql);
++    SET_VIDPN_SOURCE_ADDR_CTX ctx = {};
++    ctx.Self = this;
++    ctx.NewRes = newRes;
++    ctx.PrimaryAddress = pSetVidPnSourceAddress->PrimaryAddress;
++    RunUnderSourceSync(SetVidPnSourceAddressSync, &ctx);
+ 
+-    if (oldRes)
++    if (ctx.OldRes)
+     {
+         // DxgkDdiSetVidPnSourceAddress is called at PASSIVE_LEVEL for
+         // mode-switch and at DIRQL for MMIO-based flips
+         // (FlipCaps.FlipOnVSyncMmIo = TRUE). The destructor reaches
+         // PAGED_CODE() through ~VioGpuDeviceAllocation, so the trailing
+         // Release must drop to PASSIVE_LEVEL before running it.
+-        oldRes->ReleaseDeferred();
++        ctx.OldRes->ReleaseDeferred();
+     }
+ 
+     InterlockedOr(&m_shouldFlip, 1);
+@@ -3543,6 +3724,20 @@
+ 
+     return STATUS_SUCCESS;
+ };
++
++struct CHECK_SCANOUT_MATCH_CTX
++{
++    VioGpuVidPN *Self;
++    VioGpuAllocation *Res;
++    BOOLEAN IsScanout;
++};
++
++BOOLEAN VioGpuVidPN::CheckScanoutMatchSync(_In_ PVOID ctxVoid)
++{
++    CHECK_SCANOUT_MATCH_CTX *ctx = reinterpret_cast<CHECK_SCANOUT_MATCH_CTX *>(ctxVoid);
++    ctx->IsScanout = (ctx->Self->m_sourceRes == ctx->Res);
++    return TRUE;
++}
+ 
+ void VioGpuVidPN::RearmFlipIfScanout(VioGpuAllocation *res)
+ {
+@@ -3552,15 +3747,67 @@
+     // are never re-flushed -- the display freezes on the modeset frame.
+     // Re-arm the vsync flip when a blt destination IS the current scanout
+     // source so FlushToScreen re-emits SET_SCANOUT + RESOURCE_FLUSH.
+-    KIRQL oldIrql = AcquireSourceLock();
+-    BOOLEAN isScanout = (m_sourceRes == res);
+-    ReleaseSourceLock(oldIrql);
++    CHECK_SCANOUT_MATCH_CTX ctx = {};
++    ctx.Self = this;
++    ctx.Res = res;
++    RunUnderSourceSync(CheckScanoutMatchSync, &ctx);
+ 
+-    if (isScanout)
++    if (ctx.IsScanout)
+     {
+         InterlockedOr(&m_shouldFlip, 1);
+     }
+ }
++
++struct SET_SCANOUT_SOURCE_CTX
++{
++    VioGpuVidPN *Self;
++    VioGpuAllocation *Res;
++    PHYSICAL_ADDRESS Addr;
++    ULONGLONG RequiredToken;
++    ULONGLONG ArmedAt;
++    VioGpuAllocation *OldRes;
++    VioGpuAllocation *Dropped[VIOGPU_FLIP_QUEUE_DEPTH];
++    ULONG DropCount;
++};
++
++BOOLEAN VioGpuVidPN::SetScanoutSourceSync(_In_ PVOID ctxVoid)
++{
++    SET_SCANOUT_SOURCE_CTX *ctx = reinterpret_cast<SET_SCANOUT_SOURCE_CTX *>(ctxVoid);
++    VioGpuVidPN *self = ctx->Self;
++
++    ctx->OldRes = self->m_sourceRes;
++    self->m_sourceRes = ctx->Res;
++    if (ctx->Addr.QuadPart != 0)
++    {
++        self->m_sourceAddress = ctx->Addr;
++    }
++
++    if (ctx->RequiredToken != 0)
++    {
++        if (self->m_flipQCount == VIOGPU_FLIP_QUEUE_DEPTH)
++        {
++            PENDING_FLIP *pOld = &self->m_flipQueue[self->m_flipQHead];
++            if (pOld->Res)
++            {
++                ctx->Dropped[ctx->DropCount++] = pOld->Res;
++            }
++            pOld->Res = NULL;
++            self->m_flipQHead = (self->m_flipQHead + 1) % VIOGPU_FLIP_QUEUE_DEPTH;
++            self->m_flipQCount--;
++        }
++        PENDING_FLIP *pNew = &self->m_flipQueue[(self->m_flipQHead + self->m_flipQCount) % VIOGPU_FLIP_QUEUE_DEPTH];
++        pNew->Res = ctx->Res;
++        pNew->Token = ctx->RequiredToken;
++        pNew->ArmedAt = ctx->ArmedAt;
++        self->m_flipQCount++;
++    }
++    else
++    {
++        ctx->DropCount = self->FlipQueueDrainLocked(ctx->Dropped);
++    }
++    return TRUE;
++}
++
+ void VioGpuVidPN::SetScanoutSource(VioGpuAllocation *res, PHYSICAL_ADDRESS addr, ULONGLONG requiredToken)
+ {
+     // Only the full-screen desktop primary may become the scanout source.
+@@ -3600,55 +3847,29 @@
+     if (res)
+     {
+         res->AddRef();
+-    }
+-
+-    KIRQL oldIrql = AcquireSourceLock();
+-    VioGpuAllocation *oldRes = m_sourceRes;
+-    m_sourceRes = res;
+-    if (addr.QuadPart != 0)
+-    {
+-        m_sourceAddress = addr;
+-    }
+-    // A flip WITH a render dependency queues; see the PENDING_FLIP block in
+-    // viogpu_vidpn.h for why this must be a queue and not a coalescing
+-    // latch.  A latch WITHOUT a dependency (boot/GDI primaries pass 0)
+-    // supersedes everything queued: its content is current by definition,
+-    // and chaining it behind a stale token would stall the display on the
+-    // wrong image.
+-    if (requiredToken != 0)
+-    {
+-        if (m_flipQCount == VIOGPU_FLIP_QUEUE_DEPTH)
++        if (requiredToken != 0)
+         {
+-            // Full: the oldest frame is dropped, exactly as a sync-interval-0
+-            // flip queue drops superseded frames.
+-            PENDING_FLIP *pOld = &m_flipQueue[m_flipQHead];
+-            if (pOld->Res)
+-            {
+-                pOld->Res->ReleaseDeferred();
+-            }
+-            pOld->Res = NULL;
+-            m_flipQHead = (m_flipQHead + 1) % VIOGPU_FLIP_QUEUE_DEPTH;
+-            m_flipQCount--;
+-        }
+-        PENDING_FLIP *pNew = &m_flipQueue[(m_flipQHead + m_flipQCount) % VIOGPU_FLIP_QUEUE_DEPTH];
+-        pNew->Res = res;
+-        if (res)
+-        {
++            // Second reference owned by the m_flipQueue entry pushed inside
++            // SetScanoutSourceSync.
+             res->AddRef();
+         }
+-        pNew->Token = requiredToken;
+-        pNew->ArmedAt = KeQueryInterruptTime();
+-        m_flipQCount++;
+     }
+-    else
++
++    SET_SCANOUT_SOURCE_CTX ctx = {};
++    ctx.Self = this;
++    ctx.Res = res;
++    ctx.Addr = addr;
++    ctx.RequiredToken = requiredToken;
++    ctx.ArmedAt = (requiredToken != 0) ? KeQueryInterruptTime() : 0;
++    RunUnderSourceSync(SetScanoutSourceSync, &ctx);
++
++    if (ctx.OldRes)
+     {
+-        FlipQueueClearLocked();
++        ctx.OldRes->ReleaseDeferred();
+     }
+-    ReleaseSourceLock(oldIrql);
+-
+-    if (oldRes)
++    for (ULONG i = 0; i < ctx.DropCount; i++)
+     {
+-        oldRes->ReleaseDeferred();
++        ctx.Dropped[i]->ReleaseDeferred();
+     }
+ 
+     InterlockedOr(&m_shouldFlip, 1);

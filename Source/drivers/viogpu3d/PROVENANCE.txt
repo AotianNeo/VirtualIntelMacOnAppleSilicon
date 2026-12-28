@@ -10,24 +10,24 @@ Signing Certificate (identical in win2022-pkg and win7-pkg):
   SHA-256:        C962E1927461EFB680D8E01E231BB7317782F411A17A8ED915959A03B9DC4772
 
 win2022-pkg (Windows 10/11/Server 2022 WDDM 2.x, test-signed for HVDBT Split-R/X DSE compat):
-  viogpu3d.sys        127b63fbaaf269c444452bbb1e33166f7be144b763298b2d3aede1e42822c78d
+  viogpu3d.sys        5b334ca577cd2e905bb994a55fca87f688c8b999197a6a12f35b5ffbd4e36747
   neptune_umd.dll     882d1dc7cf26a3bcd7d11a9add11002aca1a7330112740bc98ef5c04a7e71412
   neptune_umd_x86.dll c55359247f44a2e2cacd109ffc94bde63c53c501c6e0a575df40c6c1b70192cb
   vgpusrv.exe         b8bb0e53278b7a08bb17f4650018176b5cec3c595e85d7b242d3f2271cc34a98
   viogpuap.exe        73684ecc4e527daf8c09002477253c27b9a822b4f8056d309197abdf3da8db31
   viogpu_vm3ddevapi64.dll 400e60d1f54e15cbce3311ab225d27fd83a0790db6e578639af3f875e92429cd
-  viogpu3d.cat        f0b6badcc712b140804ff328def36514bf39d5e887c79f73e8f4c35364c27f12
-  viogpu3d.inf        77fdff19d00ea4958bcf8821e999d13e03d969f40c846fe1dbcbad28b60c61ca
+  viogpu3d.cat        91b90806a6de0a9ac1d1fd50942d047405eaac2b4d8f1db35bac29a523c5f675
+  viogpu3d.inf        0b26448228776504904df6ffd1352e7f7269abaf1383c151c5fd658f6a77b77a
   viogpu_test.cer     c962e1927461efb680d8e01e231bb7317782f411a17a8ed915959a03b9dc4772
 
 win7-pkg (Windows 7 SP1 WDDM 1.1):
-  viogpu3d.sys        ae5a5673b8925d7ad065f630895dc2a7b43ac6a100397249bc180b8cc7455457
+  viogpu3d.sys        2cd70a7287909a686e66d82db10f4962ba72ac4b40a9e3f3e35e3689df8ff732
   neptune_umd.dll     9546975b74f51c39d87bf1ce17a91e477cda4b0cace7e29287e4952d4aa2e760
   neptune_umd_x86.dll a62ab8c238a8f297bf23ed8cc4c4f542bb0f9e7426b6fe81efcd17260ab1af55
   vgpusrv.exe         18343504bcae1cc0fc2627958a0b17b5f808c1080bd86adf9576b343f6013677
   viogpuap.exe        7813c555dc4d254739b4d3b8096b5da597c2d979d21bc9afa0ea717c11d5cd7e
-  viogpu3d.cat        f624c03d4bc2c51010b355d203510796cf8d0fc6575f0a82913f0a95b76102cf
-  viogpu3d.inf        0dd7ab32253fda3a5ae065532fb4d04371cb5488d8a9f3f76e1f74ef27366643
+  viogpu3d.cat        bb5a111ff5a8017ff8b1493753168577344d1995b833f5b79ddb598301bc26d9
+  viogpu3d.inf        3622ac4c4c4d89b66b13c2a1afd7460e5c11ffe52cafd5c4410ba1b52beed65f
   viogpu_test.cer     c962e1927461efb680d8e01e231bb7317782f411a17a8ed915959a03b9dc4772
 
 Notes:
@@ -81,4 +81,14 @@ Notes:
   MaskedColor, Monochrome with clean XOR fallback to DWM software cursor, fenced TransferToHost2DSync on
   vq[0] before vq[1] UPDATE_CURSOR, safe CrsrQueue drain/error handling, HWCursor=1 in both INFs, and
   sorted RFC-2315 catalogs signed with viogpu_test.cer).
+- Pre-built packages above (100.6.101.58076 / win7 8.17.1.58076) additionally include
+  Source/vendor/patches/viogpu-wddm-source-lock-dirql.patch:
+  fixes cross-CPU + ISR preemption AB-BA deadlock between VioGpuVidPN::m_sourceLock (DISPATCH_LEVEL)
+  and the device KINTERRUPT spinlock (DIRQL, held by dxgmms!VidSchiExecuteMmIoFlipAtISR ->
+  KeSynchronizeExecution -> DxgkDdiSetVidPnSourceAddress) by unifying source/flip-queue sync onto
+  DxgkCbSynchronizeExecution(..., MessageNumber=0) via RunUnderSourceSync(), splitting TryPromoteFlip
+  so PresentTokenRetired (which takes DISPATCH_LEVEL m_PresentTokenLock) runs at PASSIVE_LEVEL,
+  and draining dropped allocations outside DIRQL; catalogs re-hashed/re-signed with viogpu_test.cer
+  (win2022-pkg 14/14 listId 3a987ef6b7b503b42250ee77390598ec, win7-pkg 12/12 listId 56d0d249dfe6d6448da43da2456b3254,
+  effDate 261228062048Z).
 - Pre-built packages above provide WDDM 2.x (win2022-pkg) and WDDM 1.1 (win7-pkg) for immediate dual-GPU testing; Vulkan 1.4 ICD / OpenGL updates follow mesa-triton-win7-ddi.patch + Source/vendor/upstream-sources.json.
