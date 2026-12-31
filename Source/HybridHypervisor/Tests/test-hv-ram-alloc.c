@@ -153,7 +153,7 @@ static void check_guard(void *ptr, size_t size, bool probe)
     mach_port_t object = MACH_PORT_NULL;
 
     CHECK(mach_vm_region(mach_task_self(), &addr, &length,
-                         VM_REGION_BASIC_INFO_COUNT_64, (vm_region_info_t)&info,
+                         VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
                          &count, &object) == KERN_SUCCESS);
     if (object != MACH_PORT_NULL) {
         CHECK(mach_port_deallocate(mach_task_self(), object) == KERN_SUCCESS);
