@@ -12,6 +12,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+/* The standalone macOS regression test includes just the RAM allocator. */
+#ifndef HVDBT_RAM_ALLOC_TEST
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
@@ -38,6 +40,7 @@
 #include "system/cpus.h"
 #include "system/memory.h"
 #include "system/physmem.h"
+#include "system/ramblock.h"
 #include "system/runstate.h"
 #include "system/tcg.h"
 #include "tcg/helper-tcg.h"
@@ -49,6 +52,7 @@
 #include "hvdbt-write-span.h"
 #ifdef __APPLE__
 #include <pthread/qos.h>
+#include <Hypervisor/Hypervisor.h>
 #endif
 
 #define HIGH_RAM (1ULL << 32)
@@ -4474,7 +4478,91 @@ static const TcgHandoffOps hvdbt_ops = {
     .deliver_pending_irq = hvdbt_deliver_pending_irq,
     .prepare_tcg = hvdbt_prepare_tcg,
 };
+#endif /* !HVDBT_RAM_ALLOC_TEST */
 
+#ifdef __APPLE__
+/* The engine maps guest RAM into a VM of its own: see RAMBlockAllocator. */
+static void *hvdbt_ram_alloc(size_t size, uint64_t *alignment,
+                             void **raw_base, size_t *raw_size)
+{
+    const size_t guard = qemu_real_host_page_size();
+    const size_t huge_align = 2ULL << 20;
+    bool want_2m = false;
+
+    if (!guard || !size || !alignment || !raw_base || !raw_size ||
+        !QEMU_IS_ALIGNED(size, guard)) {
+        return NULL;
+    }
+
+    /* Match qemu_anon_ram_alloc()'s large-block alignment policy. */
+    if (size >= huge_align && huge_align > guard) {
+        const char *no_hp = getenv("LC_HVDBT_NO_HUGEPAGES");
+
+        want_2m = !(no_hp && no_hp[0] == '1' && no_hp[1] == '\0');
+    }
+
+    size_t align_pad = want_2m ? huge_align : 0;
+
+    if (align_pad > SIZE_MAX - guard || size > SIZE_MAX - align_pad - guard) {
+        return NULL;
+    }
+    size_t total = size + align_pad + guard;
+
+    if (__builtin_available(macOS 12.1, *)) {
+        void *raw = NULL;
+
+        if (hv_vm_allocate(&raw, total, HV_ALLOCATE_DEFAULT) != HV_SUCCESS ||
+            !raw) {
+            return NULL;
+        }
+        void *aligned = want_2m ?
+            (void *)QEMU_ALIGN_UP((uintptr_t)raw, huge_align) : raw;
+
+        if (mprotect((uint8_t *)aligned + size, guard, PROT_NONE) != 0) {
+            hv_return_t rc = hv_vm_deallocate(raw, total);
+
+            if (rc != HV_SUCCESS) {
+                error_report("hvdbt: hv_vm_deallocate(%p, %zu) failed "
+                             "after guard mprotect failure: 0x%x",
+                             raw, total, (unsigned)rc);
+            }
+            return NULL;
+        }
+        *alignment = want_2m ? huge_align : guard;
+        *raw_base = raw;
+        *raw_size = total;
+        return aligned;
+    }
+    return NULL;
+}
+
+static void hvdbt_ram_free(void *ptr, size_t size, void *raw_base,
+                           size_t raw_size)
+{
+    /* The aligned usable range may start inside the original allocation. */
+    (void)ptr;
+    (void)size;
+
+    if (!raw_base || !raw_size) {
+        return;
+    }
+    if (__builtin_available(macOS 12.1, *)) {
+        hv_return_t rc = hv_vm_deallocate(raw_base, raw_size);
+
+        if (rc != HV_SUCCESS) {
+            error_report("hvdbt: hv_vm_deallocate(%p, %zu) failed: 0x%x",
+                         raw_base, raw_size, (unsigned)rc);
+        }
+    }
+}
+
+static const RAMBlockAllocator hvdbt_ram_allocator = {
+    .alloc = hvdbt_ram_alloc,
+    .free = hvdbt_ram_free,
+};
+#endif /* __APPLE__ */
+
+#ifndef HVDBT_RAM_ALLOC_TEST
 static void __attribute__((constructor)) hvdbt_init(void)
 {
     const char *on = getenv("LC_HVDBT");
@@ -4490,5 +4578,9 @@ static void __attribute__((constructor)) hvdbt_init(void)
     if (on && !strcmp(on, "1")) {
         hv.boot_t0_ns = g_get_monotonic_time() * 1000LL;
         tcg_handoff = &hvdbt_ops;
+#ifdef __APPLE__
+        ram_block_allocator = &hvdbt_ram_allocator;
+#endif
     }
 }
+#endif /* !HVDBT_RAM_ALLOC_TEST */

@@ -22,6 +22,34 @@
 #define TYPE_RAM_BLOCK_ATTRIBUTES "ram-block-attributes"
 OBJECT_DECLARE_SIMPLE_TYPE(RamBlockAttributes, RAM_BLOCK_ATTRIBUTES)
 
+/*
+ * RAMBlockAllocator: where private guest RAM comes from, if not from
+ * qemu_anon_ram_alloc.
+ *
+ * On Apple silicon macOS charges a page of ordinary anonymous memory to the
+ * process once for QEMU's mapping of it and once more for the guest's, so a
+ * guest's RAM counts twice in the figure that Activity Monitor shows. Memory
+ * from the hypervisor counts once. The hybrid engine maps guest RAM with
+ * Hypervisor.framework and therefore sets ram_block_allocator, before the
+ * machine creates its RAM.
+ *
+ * @alloc: Return @size zeroed, host-page-aligned bytes followed by a
+ *         PROT_NONE guard page, or NULL to fall back to qemu_anon_ram_alloc().
+ *         @size is a multiple of the host page size. On success, report the
+ *         usable pointer's alignment in @alignment and the entire allocation
+ *         (including padding and guard) in @raw_base and @raw_size.
+ * @free: Release the original allocation given @ptr and @size for the usable
+ *        range and the saved @raw_base and @raw_size. The allocator must
+ *        remain valid until deferred RCU reclamation completes.
+ */
+typedef struct RAMBlockAllocator {
+    void *(*alloc)(size_t size, uint64_t *alignment, void **raw_base,
+                   size_t *raw_size);
+    void (*free)(void *ptr, size_t size, void *raw_base, size_t raw_size);
+} RAMBlockAllocator;
+
+extern const RAMBlockAllocator *ram_block_allocator;
+
 struct RAMBlock {
     struct rcu_head rcu;
     struct MemoryRegion *mr;
@@ -40,6 +68,10 @@ struct RAMBlock {
     Error *cpr_blocker;
     int fd;
     uint64_t fd_offset;
+    /* Keep the allocator and its original mapping for deferred reclamation. */
+    const RAMBlockAllocator *host_allocator;
+    void *host_alloc_base;
+    size_t host_alloc_size;
     /*
      * When RAM_GUEST_MEMFD_PRIVATE flag is set, this ramblock can have
      * private pages backed by guest_memfd_private specified, while shared

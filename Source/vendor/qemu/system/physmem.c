@@ -2186,6 +2186,49 @@ static void dirty_memory_extend(ram_addr_t new_ram_size)
     ram_list.num_dirty_blocks = new_num_blocks;
 }
 
+const RAMBlockAllocator *ram_block_allocator;
+
+/* Memory of QEMU's own for a block that brings none, or NULL with errno set */
+static void *ram_block_alloc_host(RAMBlock *block, bool shared, bool noreserve)
+{
+    const RAMBlockAllocator *allocator = ram_block_allocator;
+
+    if (allocator && allocator->alloc && allocator->free &&
+        !shared && !noreserve &&
+        !(block->flags & (RAM_PREALLOC | RAM_RESIZEABLE |
+                          RAM_GUEST_MEMFD_PRIVATE))) {
+        uint64_t align = 0;
+        void *raw_base = NULL;
+        size_t raw_size = 0;
+        void *host = allocator->alloc(block->max_length, &align,
+                                      &raw_base, &raw_size);
+
+        if (host) {
+            block->host_allocator = allocator;
+            block->host_alloc_base = raw_base;
+            block->host_alloc_size = raw_size;
+            block->mr->align = align ? align : qemu_real_host_page_size();
+            return host;
+        }
+    }
+    return qemu_anon_ram_alloc(block->max_length, &block->mr->align,
+                               shared, noreserve);
+}
+
+static void ram_block_free_host(RAMBlock *block)
+{
+    if (block->host_allocator) {
+        block->host_allocator->free(block->host, block->max_length,
+                                    block->host_alloc_base,
+                                    block->host_alloc_size);
+        block->host_allocator = NULL;
+        block->host_alloc_base = NULL;
+        block->host_alloc_size = 0;
+    } else {
+        qemu_anon_ram_free(block->host, block->max_length);
+    }
+}
+
 static void ram_block_add(RAMBlock *new_block, Error **errp)
 {
     const bool noreserve = qemu_ram_is_noreserve(new_block);
@@ -2209,9 +2252,8 @@ static void ram_block_add(RAMBlock *new_block, Error **errp)
                 return;
             }
         } else {
-            new_block->host = qemu_anon_ram_alloc(new_block->max_length,
-                                                  &new_block->mr->align,
-                                                  shared, noreserve);
+            new_block->host = ram_block_alloc_host(new_block, shared,
+                                                   noreserve);
             if (!new_block->host) {
                 g_autofree char *size_s = size_to_str(new_block->max_length);
                 error_setg_errno(errp, errno,
@@ -2340,7 +2382,7 @@ static void ram_block_add(RAMBlock *new_block, Error **errp)
 
 out_free:
     if (free_on_error) {
-        qemu_anon_ram_free(new_block->host, new_block->max_length);
+        ram_block_free_host(new_block);
         new_block->host = NULL;
     }
 }
@@ -2629,7 +2671,7 @@ static void reclaim_ramblock(RAMBlock *block)
         close(block->fd);
 #endif
     } else {
-        qemu_anon_ram_free(block->host, block->max_length);
+        ram_block_free_host(block);
     }
 
     if (block->guest_memfd_private >= 0) {
@@ -2674,6 +2716,7 @@ static int qemu_ram_remap_mmap(RAMBlock *block, uint64_t start, size_t length)
     void *host_startaddr = block->host + start;
 
     assert(block->fd < 0);
+    assert(!block->host_allocator);
     flags = MAP_FIXED | MAP_ANONYMOUS;
     flags |= block->flags & RAM_SHARED ? MAP_SHARED : MAP_PRIVATE;
     flags |= block->flags & RAM_NORESERVE ? MAP_NORESERVE : 0;
@@ -2718,12 +2761,12 @@ void qemu_ram_remap(ram_addr_t addr)
             } else {
                 if (ram_block_discard_range(block, offset, page_size) != 0) {
                     /*
-                     * Fall back to using mmap() only for anonymous mapping,
-                     * as if a backing file is associated we may not be able
-                     * to recover the memory in all cases.
-                     * So don't take the risk of using only mmap and fail now.
+                     * MAP_FIXED would replace file-backed or allocator-owned
+                     * memory (including Hypervisor.framework RAM) with an
+                     * unrelated anonymous page. Only plain anonymous RAM can
+                     * use this fallback.
                      */
-                    if (block->fd >= 0) {
+                    if (block->fd >= 0 || block->host_allocator) {
                         error_report("Could not remap RAM %s:%" PRIx64 "+%"
                                      PRIx64 " +%zx", block->idstr, offset,
                                      block->fd_offset, page_size);

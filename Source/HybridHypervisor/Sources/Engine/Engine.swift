@@ -360,22 +360,42 @@ public final class Engine {
         }
         let noHugePages = ProcessInfo.processInfo.environment["LC_HVDBT_NO_HUGEPAGES"] == "1"
         func anon(_ bytes: UInt64) throws -> UnsafeMutableRawPointer {
-            let align: UInt64 = 2 << 20
-            if !noHugePages && bytes >= align {
-                let total = Int(bytes + align)
-                let raw = mmap(nil, total, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0)
-                guard let raw, raw != MAP_FAILED else { throw EngineError.stop("mmap failed") }
-                let rawAddr = UInt64(UInt(bitPattern: raw))
-                let alignedAddr = (rawAddr + align - 1) & ~(align - 1)
-                let lead = Int(alignedAddr - rawAddr)
-                let tail = total - lead - Int(bytes)
-                if lead > 0 { munmap(raw, lead) }
-                if tail > 0 { munmap(raw + lead + Int(bytes), tail) }
-                return raw + lead
+            // getpagesize() returns vm_page_size without reading a shared mutable global in Swift 6.
+            let pageSize = UInt64(getpagesize())
+            guard bytes > 0, bytes % pageSize == 0 else {
+                throw EngineError.stop("Invalid allocation size \(bytes), expected a positive multiple of \(pageSize)")
             }
-            let p = mmap(nil, Int(bytes), PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0)
-            guard let p, p != MAP_FAILED else { throw EngineError.stop("mmap failed") }
-            return p
+            let align: UInt64 = 2 << 20
+            let want2M = !noHugePages && bytes >= align
+            var allocBytes = bytes
+            if want2M {
+                let (padded, overflow) = bytes.addingReportingOverflow(align)
+                guard !overflow else { throw EngineError.stop("Allocation size overflow for \(bytes) bytes") }
+                allocBytes = padded
+            }
+            guard let allocSize = Int(exactly: allocBytes), let byteCount = Int(exactly: bytes) else {
+                throw EngineError.stop("Allocation size \(allocBytes) exceeds Int.max")
+            }
+            // macOS charges a page of ordinary memory to the process twice once the guest maps it too. Memory from the hypervisor
+            // counts once, but comes aligned to 16 KB only. It lives as long as the process, like the rest here.
+            if #available(macOS 12.1, *) {
+                var raw: UnsafeMutableRawPointer?
+                if hv_vm_allocate(&raw, allocSize, hv_allocate_flags_t(HV_ALLOCATE_DEFAULT)) == HV_SUCCESS, let raw {
+                    if !want2M { return raw }
+                    let start = UInt64(UInt(bitPattern: raw))
+                    let lead = ((start + align - 1) & ~(align - 1)) - start
+                    return raw + Int(lead)
+                }
+            }
+            let raw = mmap(nil, allocSize, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0)
+            guard let raw, raw != MAP_FAILED else { throw EngineError.stop("mmap failed") }
+            if !want2M { return raw }
+            let start = UInt64(UInt(bitPattern: raw))
+            let lead = Int(((start + align - 1) & ~(align - 1)) - start)
+            let tail = allocSize - lead - byteCount
+            if lead > 0 { munmap(raw, lead) }
+            if tail > 0 { munmap(raw + lead + byteCount, tail) }
+            return raw + lead
         }
         ram = try options.hostRAM ?? anon(options.ramBytes)
         priv = try anon(kPrivSize)
