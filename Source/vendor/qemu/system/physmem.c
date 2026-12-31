@@ -2186,6 +2186,33 @@ static void dirty_memory_extend(ram_addr_t new_ram_size)
     ram_list.num_dirty_blocks = new_num_blocks;
 }
 
+const RAMBlockAllocator *ram_block_allocator;
+
+/* Memory of QEMU's own for a block that brings none, or NULL with errno set */
+static void *ram_block_alloc_host(RAMBlock *block, bool shared, bool noreserve)
+{
+    if (ram_block_allocator && !shared) {
+        void *host = ram_block_allocator->alloc(block->max_length);
+
+        if (host) {
+            block->host_from_allocator = true;
+            block->mr->align = qemu_real_host_page_size();
+            return host;
+        }
+    }
+    return qemu_anon_ram_alloc(block->max_length, &block->mr->align,
+                               shared, noreserve);
+}
+
+static void ram_block_free_host(RAMBlock *block)
+{
+    if (block->host_from_allocator) {
+        ram_block_allocator->free(block->host, block->max_length);
+    } else {
+        qemu_anon_ram_free(block->host, block->max_length);
+    }
+}
+
 static void ram_block_add(RAMBlock *new_block, Error **errp)
 {
     const bool noreserve = qemu_ram_is_noreserve(new_block);
@@ -2209,9 +2236,8 @@ static void ram_block_add(RAMBlock *new_block, Error **errp)
                 return;
             }
         } else {
-            new_block->host = qemu_anon_ram_alloc(new_block->max_length,
-                                                  &new_block->mr->align,
-                                                  shared, noreserve);
+            new_block->host = ram_block_alloc_host(new_block, shared,
+                                                   noreserve);
             if (!new_block->host) {
                 g_autofree char *size_s = size_to_str(new_block->max_length);
                 error_setg_errno(errp, errno,
@@ -2340,7 +2366,7 @@ static void ram_block_add(RAMBlock *new_block, Error **errp)
 
 out_free:
     if (free_on_error) {
-        qemu_anon_ram_free(new_block->host, new_block->max_length);
+        ram_block_free_host(new_block);
         new_block->host = NULL;
     }
 }
@@ -2629,7 +2655,7 @@ static void reclaim_ramblock(RAMBlock *block)
         close(block->fd);
 #endif
     } else {
-        qemu_anon_ram_free(block->host, block->max_length);
+        ram_block_free_host(block);
     }
 
     if (block->guest_memfd_private >= 0) {

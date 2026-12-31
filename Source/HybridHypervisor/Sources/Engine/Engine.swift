@@ -361,6 +361,15 @@ public final class Engine {
         let noHugePages = ProcessInfo.processInfo.environment["LC_HVDBT_NO_HUGEPAGES"] == "1"
         func anon(_ bytes: UInt64) throws -> UnsafeMutableRawPointer {
             let align: UInt64 = 2 << 20
+            // macOS charges a page of ordinary memory to the process twice once the guest maps it too. Memory from the hypervisor
+            // counts once, but comes aligned to 16 KB only. It lives as long as the process, like the rest here.
+            if #available(macOS 12.1, *) {
+                var raw: UnsafeMutableRawPointer?
+                if hv_vm_allocate(&raw, Int(bytes + align), hv_allocate_flags_t(HV_ALLOCATE_DEFAULT)) == HV_SUCCESS, let raw {
+                    let start = UInt64(UInt(bitPattern: raw))
+                    return raw + Int((start + align - 1) & ~(align - 1) - start)
+                }
+            }
             if !noHugePages && bytes >= align {
                 let total = Int(bytes + align)
                 let raw = mmap(nil, total, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0)
