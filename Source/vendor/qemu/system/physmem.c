@@ -2758,15 +2758,24 @@ void qemu_ram_remap(ram_addr_t addr)
                 ;
             } else if (xen_enabled()) {
                 abort();
+            } else if (block->host_allocator) {
+                /*
+                 * Allocator-owned RAM (such as Hypervisor.framework memory)
+                 * cannot be reliably discarded with madvise() or overwritten
+                 * with MAP_FIXED anonymous pages.
+                 */
+                error_report("Could not remap RAM %s:%" PRIx64 " +%zx",
+                             block->idstr, offset, page_size);
+                exit(1);
             } else {
                 if (ram_block_discard_range(block, offset, page_size) != 0) {
                     /*
-                     * MAP_FIXED would replace file-backed or allocator-owned
-                     * memory (including Hypervisor.framework RAM) with an
-                     * unrelated anonymous page. Only plain anonymous RAM can
-                     * use this fallback.
+                     * Fall back to using mmap() only for anonymous mapping,
+                     * as if a backing file is associated we may not be able
+                     * to recover the memory in all cases.
+                     * So don't take the risk of using only mmap and fail now.
                      */
-                    if (block->fd >= 0 || block->host_allocator) {
+                    if (block->fd >= 0) {
                         error_report("Could not remap RAM %s:%" PRIx64 "+%"
                                      PRIx64 " +%zx", block->idstr, offset,
                                      block->fd_offset, page_size);

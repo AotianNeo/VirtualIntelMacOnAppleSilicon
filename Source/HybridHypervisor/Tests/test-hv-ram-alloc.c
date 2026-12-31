@@ -12,6 +12,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,15 +30,54 @@
 
 static const size_t huge = 2ULL << 20;
 static size_t guard;
-static unsigned allocations, deallocations;
+static unsigned allocations, deallocations, mprotect_calls, error_reports;
 static void *last_base;
 static size_t last_size;
-static bool fail_guard;
+static bool fail_allocate, fail_deallocate, fail_guard;
+static bool force_offset_active;
+static size_t force_offset_mod;
+static void *forced_backing;
+static size_t forced_backing_size;
+
+static void record_error_report(const char *fmt, ...)
+{
+    va_list ap;
+
+    error_reports++;
+    va_start(ap, fmt);
+    (void)vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+}
 
 /* Record the actual framework arguments, including calls from void free(). */
 static hv_return_t record_allocate(void **base, size_t size,
                                    hv_allocate_flags_t flags)
 {
+    if (fail_allocate) {
+        *base = NULL;
+        return HV_NO_RESOURCES;
+    }
+
+    if (force_offset_active) {
+        void *backing = NULL;
+        const size_t backing_size = size + huge;
+        hv_return_t rc = hv_vm_allocate(&backing, backing_size, flags);
+
+        CHECK(rc == HV_SUCCESS && backing != NULL);
+        const size_t cur_mod = (uintptr_t)backing % huge;
+        const size_t delta = (force_offset_mod + huge - cur_mod) % huge;
+        void *shifted = (uint8_t *)backing + delta;
+
+        CHECK(((uintptr_t)shifted % huge) == force_offset_mod);
+        forced_backing = backing;
+        forced_backing_size = backing_size;
+        allocations++;
+        last_base = shifted;
+        last_size = size;
+        *base = shifted;
+        return HV_SUCCESS;
+    }
+
     hv_return_t rc = hv_vm_allocate(base, size, flags);
 
     allocations++;
@@ -51,13 +91,24 @@ static hv_return_t record_deallocate(void *base, size_t size)
 {
     deallocations++;
     CHECK(base == last_base && size == last_size);
-    hv_return_t rc = hv_vm_deallocate(base, size);
+
+    void *real_base = base;
+    size_t real_size = size;
+    if (forced_backing) {
+        real_base = forced_backing;
+        real_size = forced_backing_size;
+        forced_backing = NULL;
+        forced_backing_size = 0;
+    }
+
+    hv_return_t rc = hv_vm_deallocate(real_base, real_size);
     CHECK(rc == HV_SUCCESS);
-    return rc;
+    return fail_deallocate ? HV_ERROR : rc;
 }
 
 static int protect_guard(void *addr, size_t size, int prot)
 {
+    mprotect_calls++;
     CHECK(size == guard && prot == PROT_NONE);
     return fail_guard ? -1 : mprotect(addr, size, prot);
 }
@@ -72,7 +123,7 @@ typedef struct RAMBlockAllocator {
 #define qemu_real_host_page_size() ((size_t)getpagesize())
 #define QEMU_IS_ALIGNED(n, m) (((n) % (m)) == 0)
 #define QEMU_ALIGN_UP(n, m) (((n) + (m) - 1) / (m) * (m))
-#define error_report(...) fprintf(stderr, __VA_ARGS__)
+#define error_report(...) record_error_report(__VA_ARGS__)
 #define hv_vm_allocate record_allocate
 #define hv_vm_deallocate record_deallocate
 #define mprotect protect_guard
@@ -80,6 +131,7 @@ typedef struct RAMBlockAllocator {
 #undef mprotect
 #undef hv_vm_allocate
 #undef hv_vm_deallocate
+#undef error_report
 
 typedef struct {
     const RAMBlockAllocator *host_allocator;
@@ -101,7 +153,7 @@ static void check_guard(void *ptr, size_t size, bool probe)
     mach_port_t object = MACH_PORT_NULL;
 
     CHECK(mach_vm_region(mach_task_self(), &addr, &length,
-                         VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
+                         VM_REGION_BASIC_INFO_COUNT_64, (vm_region_info_t)&info,
                          &count, &object) == KERN_SUCCESS);
     if (object != MACH_PORT_NULL) {
         CHECK(mach_port_deallocate(mach_task_self(), object) == KERN_SUCCESS);
@@ -168,16 +220,42 @@ static void test_large(void)
     size_t shifted = 0;
 
     CHECK(unsetenv("LC_HVDBT_NO_HUGEPAGES") == 0);
-    /* Keep all six mappings live so the kernel cannot reuse one address. */
+    /* Keep all six mappings live to observe real kernel placement behavior. */
     for (size_t i = 0; i < 2 * count; i++) {
         blocks[i] = allocate_block(sizes[i % count], true, true);
         shifted += (uintptr_t)blocks[i].raw_base % huge != 0;
     }
-    CHECK(shifted > 0);
     for (size_t i = 0; i < 2 * count; i++) {
         free_block(blocks[i]);
     }
-    printf("PASS large blocks and guard faults (%zu unaligned bases)\n", shifted);
+    printf("PASS large blocks and guard faults (%zu/%zu unaligned kernel bases)\n",
+           shifted, (size_t)(2 * count));
+}
+
+static void test_controlled_offsets(void)
+{
+    const size_t offsets[] = {
+        0, guard, 2 * guard, huge / 2, huge - 2 * guard, huge - guard,
+    };
+    const size_t sizes[] = { huge, huge + guard };
+
+    CHECK(unsetenv("LC_HVDBT_NO_HUGEPAGES") == 0);
+    force_offset_active = true;
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+            force_offset_mod = offsets[i];
+            Block b = allocate_block(sizes[s], true, false);
+            const size_t expected_shift =
+                offsets[i] == 0 ? 0 : (huge - offsets[i]);
+
+            CHECK((uintptr_t)b.ptr - (uintptr_t)b.raw_base == expected_shift);
+            free_block(b);
+        }
+    }
+    force_offset_active = false;
+    printf("PASS deterministic raw-base alignment offsets (%zu cases)\n",
+           (sizeof(sizes) / sizeof(sizes[0])) *
+           (sizeof(offsets) / sizeof(offsets[0])));
 }
 
 static void test_environment(void)
@@ -210,6 +288,8 @@ static void test_invalid(void)
     void *base;
     size_t total;
     unsigned before = allocations;
+    unsigned prot_before = mprotect_calls;
+    unsigned errs_before = error_reports;
 
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
         CHECK(!hvdbt_ram_alloc(invalid[i], &alignment, &base, &total));
@@ -221,27 +301,59 @@ static void test_invalid(void)
     CHECK(!hvdbt_ram_alloc(guard, &alignment, NULL, &total));
     CHECK(!hvdbt_ram_alloc(guard, &alignment, &base, NULL));
     CHECK(allocations == before);
+    CHECK(mprotect_calls == prot_before);
+    CHECK(error_reports == errs_before);
     puts("PASS invalid inputs rejected before allocation");
 
+    /* Framework allocation refusal returns NULL cleanly without guard/free. */
     unsigned freed = deallocations;
+    fail_allocate = true;
+    CHECK(!hvdbt_ram_alloc(huge, &alignment, &base, &total));
+    fail_allocate = false;
+    CHECK(allocations == before && deallocations == freed);
+    CHECK(mprotect_calls == prot_before && error_reports == errs_before);
+    puts("PASS hv_vm_allocate failure falls back cleanly");
+
+    /* Guard mprotect failure releases the entire allocation. */
     fail_guard = true;
     CHECK(!hvdbt_ram_alloc(huge, &alignment, &base, &total));
     fail_guard = false;
     CHECK(allocations == before + 1 && deallocations == freed + 1);
-    puts("PASS guard setup failure releases the entire allocation");
+    CHECK(error_reports == errs_before);
+
+    /* Rollback deallocation failure logs via error_report(). */
+    fail_guard = true;
+    fail_deallocate = true;
+    CHECK(!hvdbt_ram_alloc(huge, &alignment, &base, &total));
+    fail_deallocate = false;
+    fail_guard = false;
+    CHECK(allocations == before + 2 && deallocations == freed + 2);
+    CHECK(error_reports == errs_before + 1);
+    puts("PASS guard setup failure rollback and dealloc error logging");
 }
 
 static void test_free(void)
 {
     Block b = allocate_block(huge, true, false);
     unsigned before = deallocations;
+    unsigned errs_before = error_reports;
 
     hvdbt_ram_free(b.ptr, b.size, NULL, b.raw_size);
     hvdbt_ram_free(b.ptr, b.size, b.raw_base, 0);
-    CHECK(deallocations == before);
-    ram_block_allocator = NULL;
+    CHECK(deallocations == before && error_reports == errs_before);
+
+    /* Inject hv_vm_deallocate failure to verify error_report() in free path. */
+    fail_deallocate = true;
     free_block(b);
-    puts("PASS no-op frees and deferred free via saved allocator");
+    fail_deallocate = false;
+    CHECK(error_reports == errs_before + 1);
+
+    /* Callback-level check: saved allocator pointer remains usable if global clears. */
+    Block b2 = allocate_block(huge, true, false);
+    ram_block_allocator = NULL;
+    free_block(b2);
+    CHECK(error_reports == errs_before + 1);
+    puts("PASS no-op frees, dealloc error logging, and saved-allocator callback");
 }
 
 int main(void)
@@ -249,6 +361,7 @@ int main(void)
     guard = getpagesize();
     CHECK(guard > 0 && guard == vm_page_size);
     test_large();
+    test_controlled_offsets();
     test_environment();
     test_small();
     test_invalid();
