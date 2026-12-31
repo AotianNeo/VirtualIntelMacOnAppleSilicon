@@ -2,12 +2,32 @@
 /*
  * poll(2) file descriptor monitoring
  *
- * Uses ppoll(2) when available, g_poll() otherwise.
+ * Uses qemu_poll_ns(), except for long waits on the shared main AioContext
+ * on macOS, where native poll(2) avoids a lost wakeup in select(2).
  */
 
 #include "qemu/osdep.h"
 #include "aio-posix.h"
 #include "qemu/rcu_queue.h"
+
+#ifdef __APPLE__
+#include <limits.h>
+#include <poll.h>
+#include "qemu/main-loop.h"
+#include "qemu/timer.h"
+
+/* Native poll() uses the GPollFD array in place. */
+G_STATIC_ASSERT(sizeof(GPollFD) == sizeof(struct pollfd));
+G_STATIC_ASSERT(offsetof(GPollFD, fd) == offsetof(struct pollfd, fd));
+G_STATIC_ASSERT(offsetof(GPollFD, events) == offsetof(struct pollfd, events));
+G_STATIC_ASSERT(offsetof(GPollFD, revents) == offsetof(struct pollfd, revents));
+G_STATIC_ASSERT(G_IO_IN == POLLIN);
+G_STATIC_ASSERT(G_IO_OUT == POLLOUT);
+G_STATIC_ASSERT(G_IO_PRI == POLLPRI);
+G_STATIC_ASSERT(G_IO_ERR == POLLERR);
+G_STATIC_ASSERT(G_IO_HUP == POLLHUP);
+G_STATIC_ASSERT(G_IO_NVAL == POLLNVAL);
+#endif
 
 /*
  * These thread-local variables are used only in fdmon_poll_wait() around the
@@ -60,7 +80,11 @@ static int fdmon_poll_wait(AioContext *ctx, AioHandlerList *ready_list,
                             int64_t timeout)
 {
     AioHandler *node;
+    unsigned i;
     int ret;
+#ifdef __APPLE__
+    bool darwin_poll = false;
+#endif
 
     assert(npfd == 0);
 
@@ -81,13 +105,98 @@ static int fdmon_poll_wait(AioContext *ctx, AioHandlerList *ready_list,
         return ctx->fdmon_ops->wait(ctx, ready_list, timeout);
     }
 
-    ret = qemu_poll_ns(pollfds, npfd, timeout);
-    if (ret > 0) {
-        int i;
+#ifdef __APPLE__
+    /*
+     * os_host_main_loop_wait() drops the BQL while polling GLib's fds.
+     * Only the main AioContext is also polled by a vCPU holding the BQL
+     * in AIO_WAIT_WHILE.  Concurrent select() calls on the same fd can
+     * lose a wakeup on Darwin, so use native poll() for the latter wait.
+     *
+     * Leave IOThread and standalone waits uncapped.  Keep short waits on
+     * qemu_poll_ns() for pselect()'s sub-ms precision (HPET and VBlank).
+     */
+    if (ctx == qemu_get_aio_context() &&
+        (timeout < 0 || timeout >= 5 * SCALE_MS)) {
+        /*
+         * Bound even a missed wakeup to one second.  Main-context callers
+         * such as AIO_WAIT_WHILE recheck their condition and poll again.
+         */
+        int64_t capped_timeout = timeout < 0 ? NANOSECONDS_PER_SECOND :
+                                 MIN(timeout, NANOSECONDS_PER_SECOND);
 
+        /* Darwin limits nfds to OPEN_MAX and may enforce a lower rlimit. */
+        if (npfd <= OPEN_MAX) {
+            ret = poll((struct pollfd *)pollfds, npfd,
+                       qemu_timeout_ns_to_ms(capped_timeout));
+            if (ret < 0 && errno == EINVAL) {
+                ret = qemu_poll_ns(pollfds, npfd, capped_timeout);
+            } else {
+                darwin_poll = true;
+            }
+        } else {
+            ret = qemu_poll_ns(pollfds, npfd, capped_timeout);
+        }
+
+        /*
+         * Darwin reports POLLNVAL even for valid devices like /dev/null or
+         * /dev/tty.  Recheck the whole set with select()-backed g_poll()
+         * without blocking first; if nothing is ready and no fd is EBADF
+         * (e.g. an idle /dev/tty), fall back to blocking qemu_poll_ns()
+         * with the capped timeout instead of spinning.
+         */
+        if (darwin_poll && ret > 0) {
+            for (i = 0; i < npfd; i++) {
+                if (pollfds[i].revents & G_IO_NVAL) {
+                    ret = g_poll(pollfds, npfd, 0);
+                    darwin_poll = false;
+                    if (ret == 0) {
+                        ret = qemu_poll_ns(pollfds, npfd, capped_timeout);
+                    }
+                    break;
+                }
+            }
+        }
+    } else
+#endif
+    {
+        ret = qemu_poll_ns(pollfds, npfd, timeout);
+    }
+
+    if (ret > 0) {
         for (i = 0; i < npfd; i++) {
             int revents = pollfds[i].revents;
 
+#ifdef __APPLE__
+            /*
+             * Darwin suppresses POLLOUT on POLLHUP, even on a writable
+             * half-closed socket, and collapses both receive and send
+             * shutdown into POLLHUP.  For combined read/write watches,
+             * recheck the descriptor with select()-backed g_poll() to
+             * preserve exact directional readiness while keeping any
+             * native G_IO_ERR.  For write-only watches, add G_IO_ERR so
+             * aio_dispatch_handler() wakes io_write().
+             */
+            if (darwin_poll && (pollfds[i].events & G_IO_OUT) &&
+                (revents & G_IO_HUP)) {
+                if (pollfds[i].events & G_IO_IN) {
+                    GPollFD probe = {
+                        .fd = pollfds[i].fd,
+                        .events = pollfds[i].events,
+                    };
+                    int probe_ret = g_poll(&probe, 1, 0);
+
+                    if (probe_ret > 0) {
+                        revents = probe.revents | (revents & G_IO_ERR);
+                    } else if (probe_ret == 0) {
+                        revents &= G_IO_ERR;
+                    } else {
+                        revents |= G_IO_ERR;
+                    }
+                } else {
+                    revents |= G_IO_ERR;
+                }
+            }
+#endif
             if (revents) {
                 aio_add_ready_handler(ready_list, nodes[i], revents);
             }
