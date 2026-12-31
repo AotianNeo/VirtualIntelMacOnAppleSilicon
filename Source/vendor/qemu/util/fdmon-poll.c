@@ -138,15 +138,20 @@ static int fdmon_poll_wait(AioContext *ctx, AioHandlerList *ready_list,
         }
 
         /*
-         * Darwin reports POLLNVAL even for valid devices like /dev/null.
-         * Recheck the whole set with select()-backed g_poll() for actual
-         * readiness or EBADF, without blocking a second time.
+         * Darwin reports POLLNVAL even for valid devices like /dev/null or
+         * /dev/tty.  Recheck the whole set with select()-backed g_poll()
+         * without blocking first; if nothing is ready and no fd is EBADF
+         * (e.g. an idle /dev/tty), fall back to blocking qemu_poll_ns()
+         * with the capped timeout instead of spinning.
          */
         if (darwin_poll && ret > 0) {
             for (i = 0; i < npfd; i++) {
                 if (pollfds[i].revents & G_IO_NVAL) {
                     ret = g_poll(pollfds, npfd, 0);
                     darwin_poll = false;
+                    if (ret == 0) {
+                        ret = qemu_poll_ns(pollfds, npfd, capped_timeout);
+                    }
                     break;
                 }
             }
@@ -164,12 +169,32 @@ static int fdmon_poll_wait(AioContext *ctx, AioHandlerList *ready_list,
 #ifdef __APPLE__
             /*
              * Darwin suppresses POLLOUT on POLLHUP, even on a writable
-             * half-closed socket.  aio_dispatch_handler() wakes writers
-             * on G_IO_OUT or G_IO_ERR, so let them retry the write.
+             * half-closed socket, and collapses both receive and send
+             * shutdown into POLLHUP.  For combined read/write watches,
+             * recheck the descriptor with select()-backed g_poll() to
+             * preserve exact directional readiness while keeping any
+             * native G_IO_ERR.  For write-only watches, add G_IO_ERR so
+             * aio_dispatch_handler() wakes io_write().
              */
             if (darwin_poll && (pollfds[i].events & G_IO_OUT) &&
                 (revents & G_IO_HUP)) {
-                revents |= G_IO_ERR;
+                if (pollfds[i].events & G_IO_IN) {
+                    GPollFD probe = {
+                        .fd = pollfds[i].fd,
+                        .events = pollfds[i].events,
+                    };
+                    int probe_ret = g_poll(&probe, 1, 0);
+
+                    if (probe_ret > 0) {
+                        revents = probe.revents | (revents & G_IO_ERR);
+                    } else if (probe_ret == 0) {
+                        revents &= G_IO_ERR;
+                    } else {
+                        revents |= G_IO_ERR;
+                    }
+                } else {
+                    revents |= G_IO_ERR;
+                }
             }
 #endif
             if (revents) {

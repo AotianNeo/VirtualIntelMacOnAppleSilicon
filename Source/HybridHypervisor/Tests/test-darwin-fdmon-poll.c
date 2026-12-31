@@ -117,6 +117,7 @@ static struct {
     int native_errno;
     int native_ms;
     unsigned rechecks;
+    bool inject_nval_once;
 } spy;
 
 static int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
@@ -129,7 +130,20 @@ static int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
 
 static int native_poll(struct pollfd *fds, nfds_t nfds, int timeout)
 {
-    int ret = poll(fds, nfds, timeout);
+    int ret;
+
+    if (spy.inject_nval_once) {
+        spy.inject_nval_once = false;
+        g_assert_cmpuint(nfds, >, 0);
+        for (nfds_t i = 0; i < nfds; i++) {
+            fds[i].revents = 0;
+        }
+        fds[0].revents = POLLNVAL;
+        ret = 1;
+        errno = 0;
+    } else {
+        ret = poll(fds, nfds, timeout);
+    }
 
     spy.native_calls++;
     spy.native_errno = ret < 0 ? errno : 0;
@@ -208,9 +222,10 @@ static void on_write(void *opaque)
     calls->writes++;
 }
 
-/* Each successful wait must wake exactly the callbacks registered here. */
-static int check_wait(AioContext *ctx, int fd, int events, int64_t timeout,
-                      int expected_ret)
+/* Verify exact read and write callback counts independently. */
+static int check_wait_rw(AioContext *ctx, int fd, int events, int64_t timeout,
+                         int expected_ret, unsigned expected_reads,
+                         unsigned expected_writes)
 {
     AioHandlerList ready = QLIST_HEAD_INITIALIZER(ready);
     AioHandler node = { 0 };
@@ -227,15 +242,24 @@ static int check_wait(AioContext *ctx, int fd, int events, int64_t timeout,
     if (ret > 0) {
         g_assert_true(QLIST_FIRST(&ready) == &node);
         QLIST_REMOVE(&node, node_ready);
-        g_assert_true(aio_dispatch_handler(ctx, &node));
+        g_assert_cmpint(aio_dispatch_handler(ctx, &node), ==,
+                        (expected_reads > 0 || expected_writes > 0));
     } else if (ret < 0) {
         g_assert_cmpint(saved_errno, ==, EBADF);
     }
     g_assert_true(QLIST_EMPTY(&ready));
-    g_assert_cmpuint(calls.reads, ==, ret > 0 && (events & POLLIN));
-    g_assert_cmpuint(calls.writes, ==, ret > 0 && (events & POLLOUT));
+    g_assert_cmpuint(calls.reads, ==, expected_reads);
+    g_assert_cmpuint(calls.writes, ==, expected_writes);
     QLIST_REMOVE(&node, node);
     return revents;
+}
+
+static int check_wait(AioContext *ctx, int fd, int events, int64_t timeout,
+                      int expected_ret)
+{
+    return check_wait_rw(ctx, fd, events, timeout, expected_ret,
+                         expected_ret > 0 && (events & POLLIN) ? 1 : 0,
+                         expected_ret > 0 && (events & POLLOUT) ? 1 : 0);
 }
 
 static void check_qemu_poll(guint nfds, int64_t timeout)
@@ -284,17 +308,33 @@ static void fill_buffer(int fd)
     g_error("send buffer did not fill");
 }
 
-static int check_hangup(int fd, short events)
+static int check_hangup_rw(int fd, short events, unsigned expected_reads,
+                           unsigned expected_writes)
 {
     struct pollfd pfd = { .fd = fd, .events = events };
+    bool combined = (events & (POLLIN | POLLOUT)) == (POLLIN | POLLOUT);
     int revents;
 
     g_assert_cmpint(poll(&pfd, 1, 0), ==, 1);
     g_assert_cmphex(pfd.revents & (POLLHUP | POLLOUT), ==, POLLHUP);
-    revents = check_wait(&main_ctx, fd, events, 5 * SCALE_MS, 1);
-    check_native_poll(5, 0);
-    g_assert_cmphex(revents & (G_IO_HUP | G_IO_ERR), ==, G_IO_HUP | G_IO_ERR);
+    revents = check_wait_rw(&main_ctx, fd, events, 5 * SCALE_MS, 1,
+                            expected_reads, expected_writes);
+    check_native_poll(5, combined ? 1 : 0);
+    if (combined) {
+        g_assert_cmphex(revents & G_IO_IN, ==, expected_reads ? G_IO_IN : 0);
+        g_assert_cmphex(revents & G_IO_OUT, ==,
+                        expected_writes ? G_IO_OUT : 0);
+    } else {
+        g_assert_cmphex(revents & (G_IO_HUP | G_IO_ERR), ==,
+                        G_IO_HUP | G_IO_ERR);
+    }
     return pfd.revents;
+}
+
+static int check_hangup(int fd, short events)
+{
+    return check_hangup_rw(fd, events, (events & POLLIN) ? 1 : 0,
+                           (events & POLLOUT) ? 1 : 0);
 }
 
 static void test_pipe(void)
@@ -379,7 +419,8 @@ static void test_tcp_fin(void)
     /* Refill any send-window space freed by the peer's FIN/ACK. */
     fill_buffer(fds[0]);
     g_assert_cmpint(recv(fds[0], &byte, 1, MSG_PEEK | MSG_DONTWAIT), ==, 0);
-    check_hangup(fds[0], POLLIN | POLLOUT);
+    /* Peer only closed its write side while our send buffer is full: read only. */
+    check_hangup_rw(fds[0], POLLIN | POLLOUT, 1, 0);
 
     /*
      * Probe POLLOUT alone at FIN too.  A write-only watch may remain
@@ -394,6 +435,7 @@ static void test_tcp_fin(void)
     g_assert_no_errno(close(fds[1]));
     wait_for_peer_close(fds[0], POLLOUT);
     check_hangup(fds[0], POLLOUT);
+    check_hangup(fds[0], POLLIN | POLLOUT);
     close(fds[0]);
 }
 
@@ -444,12 +486,132 @@ static void test_unix_half_close(void)
     check_writable_half_close(fds);
 }
 
+static void test_unix_half_close_directional(void)
+{
+    int fds[2];
+    char byte = 0;
+
+    /* Peer SHUT_WR with full send buffer -> readable EOF only, no spurious write. */
+    g_assert_no_errno(socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    fill_buffer(fds[0]);
+    g_assert_no_errno(shutdown(fds[1], SHUT_WR));
+    check_hangup_rw(fds[0], POLLIN | POLLOUT, 1, 0);
+    g_assert_cmpint(write(fds[0], "x", 1), ==, -1);
+    g_assert_cmpint(errno, ==, EAGAIN);
+    close(fds[0]);
+    close(fds[1]);
+
+    /* Local SHUT_WR with no incoming data -> writable/EPIPE only, no spurious read. */
+    g_assert_no_errno(socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    g_assert_no_errno(shutdown(fds[0], SHUT_WR));
+    check_hangup_rw(fds[0], POLLIN | POLLOUT, 0, 1);
+    g_assert_cmpint(recv(fds[0], &byte, 1, MSG_DONTWAIT), ==, -1);
+    g_assert_cmpint(errno, ==, EAGAIN);
+    close(fds[0]);
+    close(fds[1]);
+}
+
 static void test_tcp_half_close(void)
 {
     int fds[2];
 
     tcp_pair(fds);
     check_writable_half_close(fds);
+}
+
+typedef struct {
+    int fd;
+    unsigned delay_ms;
+} DelayedWriteArgs;
+
+static void *delayed_write_ms(void *opaque)
+{
+    DelayedWriteArgs *args = opaque;
+
+    g_usleep(args->delay_ms * 1000UL);
+    g_assert_cmpint(write(args->fd, "x", 1), ==, 1);
+    return NULL;
+}
+
+static void run_idle_pollnval_case(int idle_fd, bool inject_nval)
+{
+    AioHandlerList ready = QLIST_HEAD_INITIALIZER(ready);
+    AioHandler idle_node = { 0 };
+    AioHandler pipe_node = { 0 };
+    Callbacks idle_calls = { 0 };
+    Callbacks pipe_calls = { 0 };
+    int pfds[2];
+    DelayedWriteArgs args;
+    pthread_t writer;
+    gint64 start, elapsed;
+    int ret;
+
+    g_assert_no_errno(pipe(pfds));
+    if (idle_fd >= 0) {
+        aio_set_fd_handler(&main_ctx, &idle_node, idle_fd, on_read, NULL,
+                           &idle_calls);
+    }
+    aio_set_fd_handler(&main_ctx, &pipe_node, pfds[0], on_read, NULL,
+                       &pipe_calls);
+
+    args = (DelayedWriteArgs) { .fd = pfds[1], .delay_ms = 150 };
+    memset(&spy, 0, sizeof(spy));
+    spy.inject_nval_once = inject_nval;
+    start = g_get_monotonic_time();
+    g_assert_cmpint(pthread_create(&writer, NULL, delayed_write_ms, &args),
+                    ==, 0);
+    ret = fdmon_poll_wait(&main_ctx, &ready, 5 * NANOSECONDS_PER_SECOND);
+    elapsed = g_get_monotonic_time() - start;
+    g_assert_cmpint(pthread_join(writer, NULL), ==, 0);
+
+    g_assert_cmpint(ret, ==, 1);
+    g_assert_cmpuint(spy.native_calls, ==, 1);
+    g_assert_cmpint(spy.native_ms, ==, 1000);
+    g_assert_cmpuint(spy.rechecks, ==, 1);
+    g_assert_cmpuint(spy.qemu_calls, ==, 1);
+    g_assert_cmpuint(spy.nfds, ==, idle_fd >= 0 ? 2 : 1);
+    g_assert_cmpint(spy.timeout, ==, NANOSECONDS_PER_SECOND);
+    g_assert_cmpint(elapsed, >=, 100 * 1000);
+    g_assert_true(QLIST_FIRST(&ready) == &pipe_node);
+    QLIST_REMOVE(&pipe_node, node_ready);
+    g_assert_true(QLIST_EMPTY(&ready));
+    g_assert_true(aio_dispatch_handler(&main_ctx, &pipe_node));
+    g_assert_cmpuint(pipe_calls.reads, ==, 1);
+    g_assert_cmpuint(idle_calls.reads, ==, 0);
+    g_test_message("idle POLLNVAL (%s) blocked %.1f ms",
+                   idle_fd >= 0 ? "/dev/tty" : "injected", elapsed / 1000.0);
+
+    QLIST_REMOVE(&pipe_node, node);
+    if (idle_fd >= 0) {
+        QLIST_REMOVE(&idle_node, node);
+    }
+    close(pfds[0]);
+    close(pfds[1]);
+}
+
+static void test_idle_pollnval(void)
+{
+    int tty_fd;
+
+    /* Deterministic fallback check even when no controlling /dev/tty exists. */
+    run_idle_pollnval_case(-1, true);
+
+    tty_fd = open("/dev/tty", O_RDWR | O_NONBLOCK);
+    if (tty_fd >= 0) {
+        struct pollfd pfd = { .fd = tty_fd, .events = POLLIN };
+        GPollFD gpfd = { .fd = tty_fd, .events = G_IO_IN };
+
+        if (poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLNVAL) &&
+            g_poll(&gpfd, 1, 0) == 0) {
+            run_idle_pollnval_case(tty_fd, false);
+        } else {
+            g_test_message("/dev/tty not idle POLLNVAL; deterministic check ran");
+        }
+        close(tty_fd);
+    } else {
+        g_assert_cmpint(errno, ==, ENXIO);
+        g_test_message("no controlling /dev/tty (ENXIO); deterministic check ran");
+    }
 }
 
 static void test_dev_null(void)
@@ -510,6 +672,7 @@ static void test_rlimit(void)
 {
     pid_t pid;
     int status;
+    unsigned count = MIN((unsigned)FD_SETSIZE + 1, (unsigned)OPEN_MAX);
 
     g_assert_no_errno(pid = fork());
     if (!pid) {
@@ -518,7 +681,7 @@ static void test_rlimit(void)
         g_assert_no_errno(getrlimit(RLIMIT_NOFILE, &limit));
         limit.rlim_cur = 64;
         g_assert_no_errno(setrlimit(RLIMIT_NOFILE, &limit));
-        check_fd_limit(100, -1);
+        check_fd_limit(count, -1);
         _exit(0);
     }
     g_assert_cmpint(waitpid(pid, &status, 0), ==, pid);
@@ -526,25 +689,18 @@ static void test_rlimit(void)
     g_assert_cmpint(WEXITSTATUS(status), ==, 0);
 }
 
-static void *delayed_write(void *opaque)
-{
-    int fd = *(int *)opaque;
-
-    g_usleep(1250 * 1000);
-    g_assert_cmpint(write(fd, "x", 1), ==, 1);
-    return NULL;
-}
-
 static void test_other_context(void)
 {
     int fds[2];
+    DelayedWriteArgs args;
     pthread_t writer;
     gint64 start, elapsed;
 
     g_assert_no_errno(pipe(fds));
-    g_assert_cmpint(pthread_create(&writer, NULL, delayed_write, &fds[1]),
-                    ==, 0);
+    args = (DelayedWriteArgs) { .fd = fds[1], .delay_ms = 1250 };
     start = g_get_monotonic_time();
+    g_assert_cmpint(pthread_create(&writer, NULL, delayed_write_ms, &args),
+                    ==, 0);
     check_wait(&other_ctx, fds[0], POLLIN, -1, 1);
     elapsed = g_get_monotonic_time() - start;
     check_qemu_poll(1, -1);
@@ -595,10 +751,13 @@ int main(int argc, char **argv)
     g_test_add_func("/darwin/pipe", test_pipe);
     g_test_add_func("/darwin/unix", test_unix);
     g_test_add_func("/darwin/unix-half-close", test_unix_half_close);
+    g_test_add_func("/darwin/unix-half-close-directional",
+                    test_unix_half_close_directional);
     g_test_add_func("/darwin/tcp-fin", test_tcp_fin);
     g_test_add_func("/darwin/tcp-rst", test_tcp_rst);
     g_test_add_func("/darwin/tcp-half-close", test_tcp_half_close);
     g_test_add_func("/darwin/dev-null", test_dev_null);
+    g_test_add_func("/darwin/idle-pollnval", test_idle_pollnval);
     g_test_add_func("/darwin/open-max", test_open_max);
     g_test_add_func("/darwin/rlimit", test_rlimit);
     g_test_add_func("/darwin/other-context", test_other_context);
