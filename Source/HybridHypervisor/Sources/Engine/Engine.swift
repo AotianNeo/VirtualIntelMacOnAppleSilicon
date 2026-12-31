@@ -762,6 +762,7 @@ public final class Engine {
         ctx.pointee.spsr = 1 << 29  // EL0t, C set: x86 CF clear
         ctx.pointee.model_kernel = options.kernelModel ? 1 : 0
         ctx.pointee.pool_limit = options.shadowPoolPages
+        ctx.pointee.rmap_limit = UInt32(environment["LC_HVDBT_RMAP_NODES"] ?? "") ?? 0  // for tests
         ctx.pointee.cr0 = 0x8001_0033
         ctx.pointee.cr4 = (!options.hybrid && !options.kernelModel && options.tzcntLzcnt) ? 0x50620 : 0x620
         ctx.pointee.efer = 0xD01
@@ -1820,7 +1821,8 @@ public final class Engine {
             throw EngineError.stop(
                 "x86 exception \(a.2) error \(hex(a.3)) at rip \(hex(rip)) address \(hex(a.4)): \(bytes(at: rip))")
         case Int(STOP_SHADOW_FULL):
-            throw EngineError.stop("shadow pool exhausted (\(a.2))")
+            let what = a.2 == 3 ? "reverse map" : a.2 == 4 ? "reverse map of large pages" : "shadow pool"
+            throw EngineError.stop("\(what) exhausted (\(a.2))")
         default:
             throw EngineError.stop("stop reason \(a.0)")
         }

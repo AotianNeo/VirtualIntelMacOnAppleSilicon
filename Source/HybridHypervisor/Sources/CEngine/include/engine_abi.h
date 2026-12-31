@@ -796,6 +796,9 @@ typedef struct {
     uint32_t hv_stimer_adopt_pending_mask;
     uint32_t hv_stimer_adopt_pending_pad;
     uint64_t hv_stimer_adopt_pending_exp[4];
+    uint32_t rmap_limit; // reverse map nodes, 0 for all of them; tests shrink it. Append-only.
+    uint32_t rmap_limit_pad;
+    uint64_t stat_rmap_reclaim; // times that old views went because the reverse map ran low
 } EngineCtx;
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {
