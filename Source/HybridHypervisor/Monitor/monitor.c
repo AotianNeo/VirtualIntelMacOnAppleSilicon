@@ -1244,8 +1244,9 @@ static bool guest_write(u64 va, const void *in, u32 n, u32 access) {
 // ---- rmap: who maps this frame writable ----
 #define RMAP_LOW 4096u // more than one fill takes and all slabs hold
 #define RMAP_HIGH 65536u
-#define RMAP_MIN_LIMIT 16u
-_Static_assert(RMAP_LOW > MAX_VCPUS * RMAP_SLAB_CAP + 16u, "the slabs can hide the whole margin");
+#define RMAP_FILL_MAX 32u // one demand fill plus its 32-page shadow_prefetch_l0() window
+#define RMAP_MIN_LIMIT (2u * RMAP_FILL_MAX) // leaves 63 usable nodes (low=8, high=16) so adjacent 32-page windows make forward progress
+_Static_assert(RMAP_LOW > MAX_VCPUS * RMAP_SLAB_CAP + RMAP_FILL_MAX, "the slabs can hide the whole margin");
 
 static inline u32 rmap_node_limit(void) {
     u32 limit = c->rmap_limit;
@@ -2667,13 +2668,15 @@ static void reset_my_return_stacks(void) {
             me->rs_saved[i] = view_rs_top(i);
             *(u64 *)view_rs_top(i) = ~0ULL;
         }
-    if (c->x[R_FS] == (u64)c + 32768ULL) {
-        *(u64 *)((u8 *)c + 36864 + 8) = c->rs_top;
-        c->x[25] = c->rs_top;
-    } else {
-        c->x[R_RS] = c->rs_top;
+    if (c->rs_top) {
+        if (c->x[R_FS] == (u64)c + 32768ULL) {
+            *(u64 *)((u8 *)c + 36864 + 8) = c->rs_top;
+            c->x[25] = c->rs_top;
+        } else {
+            c->x[R_RS] = c->rs_top;
+        }
+        *(u64 *)c->rs_top = ~0ULL;
     }
-    *(u64 *)c->rs_top = ~0ULL;
 }
 static void reset_all_return_stacks(void) {
     reset_my_return_stacks();

@@ -47,6 +47,9 @@ typedef struct {
     u32 lock_depth, read_depth, rmap_slab_cnt;
     u8 held_rmap_alloc_lock;
     u32 rmap_slab[RMAP_SLAB_CAP];
+    u64 ring_tx_epoch;
+    u32 rs_epoch;
+    u64 rs_saved[MAX_VIEWS];
 } MonCpu;
 
 static EngineCtx ctx;
@@ -58,6 +61,15 @@ static union { MonCpu cpu; unsigned char slot[CTX_SLOT]; } cpus[NCPU];
 #define PRIV_VA ((uintptr_t)cpus - OFF_MON_CPU)
 #define LOCK_REQUIRED() assert(me->lock_depth)
 #define LOCK_OR_READ_REQUIRED() assert(me->lock_depth || me->read_depth)
+
+#define POOL_PAGES (SHADOW_POOL_BYTES / 4096)
+#define POOL_MARGIN 16u
+static u32 pool_next, pool_free_count, view_count, rs_epoch_shared;
+static u64 rs_slots[MAX_VIEWS];
+static inline u64 view_rs_top(u32 idx) {
+    assert(idx < MAX_VIEWS);
+    return (u64)(uintptr_t)&rs_slots[idx];
+}
 
 static RmapNode *rmap_nodes;
 static u32 rmap_next, rmap_free, rmap_free_count, zap_why;
@@ -83,6 +95,7 @@ static void rmap_alloc_lock_release(void) {
         check_pthread(pthread_mutex_unlock(&alloc_lock));
     }
 }
+static void pool_drain_all_slabs(void);
 static u32 view_evict(void);
 static bool keepers_release_stale(void);
 static void shadow_drop_all(void);
@@ -92,8 +105,9 @@ static void stop(u32 reason, u64 arg1, u64 arg2, u64 arg3, u64 arg4);
 enum { MIRROR_FIRST = __LINE__ + 1 };
 #define RMAP_LOW 4096u
 #define RMAP_HIGH 65536u
-#define RMAP_MIN_LIMIT 16u
-_Static_assert(RMAP_LOW > MAX_VCPUS * RMAP_SLAB_CAP + 16u, "the slabs can hide the whole margin");
+#define RMAP_FILL_MAX 32u
+#define RMAP_MIN_LIMIT (2u * RMAP_FILL_MAX)
+_Static_assert(RMAP_LOW > MAX_VCPUS * RMAP_SLAB_CAP + RMAP_FILL_MAX, "the slabs can hide the whole margin");
 
 static inline u32 rmap_node_limit(void) {
     u32 limit = c->rmap_limit;
@@ -220,6 +234,46 @@ static void rmap_reclaim(void) {
     if (rmap_nodes_free() < low)
         stop(STOP_SHADOW_FULL, 0, 3, rmap_nodes_free(), 0);
 }
+
+static void pool_reclaim(void) {
+    LOCK_REQUIRED();
+    rmap_reclaim();
+    u32 limit = c->pool_limit ? c->pool_limit : POOL_PAGES;
+    if (pool_free_count + (limit > pool_next ? limit - pool_next : 0) < POOL_MARGIN)
+        pool_drain_all_slabs();
+    while (pool_free_count + (limit > pool_next ? limit - pool_next : 0) < POOL_MARGIN) {
+        c->stat_pool_reclaim++;
+        zap_why = KILL_RECLAIM;
+        if (view_evict() != MAX_VIEWS)
+            continue;
+        shadow_drop_all();
+        if (pool_free_count + (limit > pool_next ? limit - pool_next : 0) < POOL_MARGIN)
+            stop(STOP_SHADOW_FULL, 0, 2, pool_free_count, 0);
+    }
+}
+
+static void reset_my_return_stacks(void) {
+    me->ring_tx_epoch++;
+    for (u32 i = 0; i < view_count; i++)
+        if (me->rs_saved[i]) {
+            me->rs_saved[i] = view_rs_top(i);
+            *(u64 *)view_rs_top(i) = ~0ULL;
+        }
+    if (c->rs_top) {
+        if (c->x[R_FS] == (u64)c + 32768ULL) {
+            *(u64 *)((u8 *)c + 36864 + 8) = c->rs_top;
+            c->x[25] = c->rs_top;
+        } else {
+            c->x[R_RS] = c->rs_top;
+        }
+        *(u64 *)c->rs_top = ~0ULL;
+    }
+}
+static void reset_all_return_stacks(void) {
+    reset_my_return_stacks();
+    if (smp)
+        me->rs_epoch = __atomic_add_fetch(&rs_epoch_shared, 1, __ATOMIC_RELAXED);
+}
 enum { MIRROR_LAST = __LINE__ - 1 };
 
 // Each view owns a disjoint range of already allocated nodes. Pinned nodes
@@ -244,12 +298,17 @@ static void release_nodes(u32 count) {
     }
 }
 
+static void pool_drain_all_slabs(void) {
+    record('P');
+}
+
 static u32 view_evict(void) {
     record('E');
     assert(sim.evicted < sizeof(sim.views) / sizeof(sim.views[0]));
     if (sim.stale || !sim.views[sim.evicted])
         return MAX_VIEWS;
     release_nodes(sim.views[sim.evicted]);
+    reset_all_return_stacks();
     return sim.evicted++;
 }
 
@@ -264,6 +323,7 @@ static void shadow_drop_all(void) {
     record('D');
     release_nodes(sim.pinned);
     sim.pinned = 0;
+    reset_all_return_stacks();
 }
 
 static void stop(u32 reason, u64 arg1, u64 arg2, u64 arg3, u64 arg4) {
@@ -275,10 +335,15 @@ static void stop(u32 reason, u64 arg1, u64 arg2, u64 arg3, u64 arg4) {
 static void reset(u32 limit, u32 unused) {
     memset(&sim, 0, sizeof(sim));
     memset(cpus, 0, sizeof(cpus));
-    ctx = (EngineCtx){ .vcpu_count = NCPU, .rmap_limit = limit };
+    memset(rs_slots, 0, sizeof(rs_slots));
+    ctx = (EngineCtx){ .vcpu_count = NCPU, .rmap_limit = limit, .rs_top = view_rs_top(0) };
     smp = true;
     me = &cpus[0].cpu;
     me->lock_depth = 1;
+    view_count = 1;
+    rs_epoch_shared = 0;
+    pool_next = 0;
+    pool_free_count = 0;
     rmap_free = rmap_free_count = zap_why = 0;
     assert(unused < rmap_node_limit());
     rmap_next = rmap_node_limit() - unused;
@@ -393,25 +458,124 @@ static void test_default_smp(void) {
 }
 
 static void test_tiny_limits(void) {
-    // Before clamping, 1..7 yielded low == 0 and 8..15 yielded low == 1.
-    for (u32 limit = 1; limit < 16; ++limit) {
-        reset(limit, 2);
-        assert(rmap_node_limit() == 16 && !rmap_slab_enabled());
-        expect_reclaim("", 2);
+    // Limits 1..63 clamp to RMAP_MIN_LIMIT (64): 63 usable nodes, low=8, high=16.
+    for (u32 limit = 1; limit < RMAP_MIN_LIMIT; ++limit) {
+        reset(limit, 8);
+        assert(rmap_node_limit() == RMAP_MIN_LIMIT && !rmap_slab_enabled());
+        expect_reclaim("", 8);
 
-        reset(limit, 1);
-        sim.views[0] = 2;
-        sim.views[1] = sim.views[2] = 1;
-        expect_reclaim("EE", 4);
-
-        reset(limit, 0);
-        sim.pinned = 2;
-        expect_reclaim("EKD", 2);
+        reset(limit, 7);
+        sim.views[0] = 5;
+        sim.views[1] = 4;
+        sim.views[2] = 1; // Leave intact once high (16) is reached.
+        expect_reclaim("EE", 16);
 
         reset(limit, 0);
-        sim.pinned = limit % 2;
-        expect_reclaim("EKDS", limit % 2);
-        assert(sim.stopped_at == limit % 2);
+        sim.pinned = 8;
+        expect_reclaim("EKD", 8);
+
+        reset(limit, 0);
+        sim.pinned = limit % 8;
+        expect_reclaim("EKDS", limit % 8);
+        assert(sim.stopped_at == limit % 8);
+    }
+}
+
+static void test_pool_reclaim_hook(void) {
+    // Verify pool_reclaim() invokes rmap_reclaim() even when shadow pool has ample free pages.
+    reset(SMALL_LIMIT, 0);
+    pool_next = 0;
+    pool_free_count = 0; // POOL_PAGES >> POOL_MARGIN
+    sim.views[0] = 32;
+    pool_reclaim();
+    assert(strcmp(sim.calls, "E") == 0);
+    assert(c->stat_rmap_reclaim == 1 && c->stat_pool_reclaim == 0);
+    assert(rmap_nodes_free() == 32 && me->rmap_slab_cnt == 0);
+}
+
+static void test_secondary_init_null_rs_top(void) {
+    // Secondary vCPU in mon_init() calls view_find() -> pool_reclaim() -> rmap_reclaim()
+    // before c->rs_top is initialized. reset_my_return_stacks() must not dereference NULL,
+    // while still bumping me->ring_tx_epoch and rs_epoch_shared for peers.
+    reset(SMALL_LIMIT, 0);
+    me = &cpus[1].cpu;
+    me->lock_depth = 1;
+    c->rs_top = 0;
+    c->x[R_FS] = 0;
+    c->x[R_RS] = 0x1234ULL;
+    rs_epoch_shared = 5;
+    sim.views[0] = 32;
+    pool_reclaim();
+    assert(strcmp(sim.calls, "E") == 0);
+    assert(c->stat_rmap_reclaim == 1 && rmap_nodes_free() == 32);
+    assert(c->rs_top == 0 && c->x[R_RS] == 0x1234ULL);
+    assert(me->ring_tx_epoch == 1 && rs_epoch_shared == 6 && me->rs_epoch == 6);
+
+    // Same path via shadow_drop_all() when no evictable views remain.
+    reset(SMALL_LIMIT, 0);
+    me = &cpus[1].cpu;
+    me->lock_depth = 1;
+    c->rs_top = 0;
+    rs_epoch_shared = 9;
+    sim.pinned = 16;
+    pool_reclaim();
+    assert(strcmp(sim.calls, "EKD") == 0);
+    assert(c->stat_rmap_reclaim == 1 && rmap_nodes_free() == 16);
+    assert(me->ring_tx_epoch == 1 && rs_epoch_shared == 10 && me->rs_epoch == 10);
+
+    // Initialized rs_top still resets both normal R_RS and FEX R_FS stacks plus saved views.
+    reset(SMALL_LIMIT, 0);
+    view_count = 2;
+    me->rs_saved[1] = 0xdeadbeefULL;
+    rs_slots[0] = 0x1111ULL;
+    rs_slots[1] = 0x2222ULL;
+    c->x[R_RS] = 0x3333ULL;
+    reset_all_return_stacks();
+    assert(c->x[R_RS] == c->rs_top && rs_slots[0] == ~0ULL);
+    assert(me->rs_saved[1] == view_rs_top(1) && rs_slots[1] == ~0ULL);
+
+    reset(SMALL_LIMIT, 0);
+    rs_slots[0] = 0x4444ULL;
+    c->x[R_FS] = (u64)(uintptr_t)c + 32768ULL;
+    c->x[25] = 0x5555ULL;
+    *(u64 *)((u8 *)c + 36864 + 8) = 0x6666ULL;
+    reset_all_return_stacks();
+    assert(c->x[25] == c->rs_top && *(u64 *)((u8 *)c + 36864 + 8) == c->rs_top && rs_slots[0] == ~0ULL);
+}
+
+static void test_cross_window_progress(void) {
+    // Simulate a single vCPU instruction crossing a 128 KiB boundary (page 31 + page 32)
+    // where each fault installs its demand page plus up to RMAP_FILL_MAX-1 writable prefetch
+    // pages (stopping speculative writable prefetch when rmap_node_alloc_try() returns 0).
+    // With RMAP_MIN_LIMIT == 64 (63 usable nodes, low == 8), both pages must stay mapped
+    // in 2 faults with 0 full shadow drops for any configured limit (1..64 or default 0).
+    const u32 limits[] = { 1, 7, 16, 32, 36, 37, 63, 64, 128, 0 };
+    for (size_t li = 0; li < sizeof(limits) / sizeof(limits[0]); ++li) {
+        reset(limits[li], rmap_node_limit() - 1);
+        rmap_next = 1;
+        smp = false;
+        c->vcpu_count = 1;
+
+        u32 win_a[RMAP_FILL_MAX] = { 0 }, win_b[RMAP_FILL_MAX] = { 0 };
+        // Fault 1: page 31 (index 31 in window A) + speculative prefetch of indices 0..30.
+        pool_reclaim();
+        assert(strcmp(sim.calls, "") == 0);
+        win_a[31] = rmap_node_alloc_try();
+        assert(win_a[31] != 0);
+        for (u32 j = 0; j < RMAP_FILL_MAX - 1; ++j)
+            win_a[j] = rmap_node_alloc_try(); // ok if 0 on tiny limit
+
+        // Fault 2: page 32 (index 0 in window B) + speculative prefetch of indices 1..31.
+        // Remaining free nodes must still be >= low so shadow_drop_all() is NOT triggered.
+        pool_reclaim();
+        assert(strcmp(sim.calls, "") == 0 && c->stat_rmap_reclaim == 0);
+        win_b[0] = rmap_node_alloc_try();
+        assert(win_b[0] != 0);
+        for (u32 j = 1; j < RMAP_FILL_MAX; ++j)
+            win_b[j] = rmap_node_alloc_try();
+
+        // Both demand pages remain mapped simultaneously with zero shadow_drop_all() calls.
+        assert(win_a[31] != 0 && win_b[0] != 0 && win_a[31] != win_b[0]);
     }
 }
 
@@ -511,13 +675,15 @@ static void normalize_lines(FILE *file, unsigned first_line, unsigned last_line,
     free(line);
 }
 
-// Normalize Monitor/monitor.c's rmap allocator block and rmap_reclaim() by markers (no brittle line numbers).
+// Normalize Monitor/monitor.c's rmap allocator block, rmap_reclaim(), pool_reclaim(),
+// and reset_{my,all}_return_stacks() by markers (no brittle line numbers).
 static void normalize_monitor_rmap(FILE *file, char *out, size_t capacity) {
     char *line = NULL;
     size_t size = 0, used = 0;
-    int mode = 0; // 0 = scanning, 1 = rmap allocator section, 2 = rmap_reclaim body
+    int mode = 0; // 0 = scanning, 1 = rmap allocator section, 2 = single function by brace count
     int brace_depth = 0;
-    bool in_rmap_node_free = false, got_alloc = false, got_reclaim = false;
+    bool in_rmap_node_free = false;
+    bool got_alloc = false, got_reclaim = false, got_pool = false, got_rs_my = false, got_rs_all = false;
     while (getline(&line, &size, file) >= 0) {
         if (mode == 0) {
             if (!got_alloc && strstr(line, "// ---- rmap: who maps this frame writable ----")) {
@@ -526,6 +692,15 @@ static void normalize_monitor_rmap(FILE *file, char *out, size_t capacity) {
             }
             if (!got_reclaim && strstr(line, "static void rmap_reclaim(void) {")) {
                 mode = 2;
+                brace_depth = 0;
+            } else if (got_reclaim && !got_pool && strstr(line, "static void pool_reclaim(void) {")) {
+                mode = 3;
+                brace_depth = 0;
+            } else if (got_pool && !got_rs_my && strstr(line, "static void reset_my_return_stacks(void) {")) {
+                mode = 4;
+                brace_depth = 0;
+            } else if (got_rs_my && !got_rs_all && strstr(line, "static void reset_all_return_stacks(void) {")) {
+                mode = 5;
                 brace_depth = 0;
             } else {
                 continue;
@@ -539,7 +714,7 @@ static void normalize_monitor_rmap(FILE *file, char *out, size_t capacity) {
         if (comment)
             *comment = 0;
         for (char *p = line; *p; ++p) {
-            if ((mode == 2 || in_rmap_node_free) && (*p == '{' || *p == '}'))
+            if ((mode >= 2 || in_rmap_node_free) && (*p == '{' || *p == '}'))
                 brace_depth += (*p == '{') ? 1 : -1;
             if (!isspace((unsigned char)*p)) {
                 assert(used + 1 < capacity);
@@ -550,15 +725,22 @@ static void normalize_monitor_rmap(FILE *file, char *out, size_t capacity) {
             in_rmap_node_free = false;
             got_alloc = true;
             mode = 0;
-        } else if (mode == 2 && brace_depth == 0) {
-            got_reclaim = true;
+        } else if (mode >= 2 && brace_depth == 0) {
+            if (mode == 2) got_reclaim = true;
+            else if (mode == 3) got_pool = true;
+            else if (mode == 4) got_rs_my = true;
+            else if (mode == 5) {
+                got_rs_all = true;
+                mode = 0;
+                break;
+            }
             mode = 0;
-            break;
         }
     }
     out[used] = 0;
     free(line);
-    assert(got_alloc && got_reclaim && "could not locate rmap functions in monitor.c");
+    assert(got_alloc && got_reclaim && got_pool && got_rs_my && got_rs_all &&
+           "could not locate rmap/pool_reclaim/return-stack functions in monitor.c");
 }
 
 static FILE *open_monitor_source(void) {
@@ -614,6 +796,9 @@ int main(void) {
     test_concurrent_free();
     test_default_smp();
     test_tiny_limits();
+    test_cross_window_progress();
+    test_pool_reclaim_hook();
+    test_secondary_init_null_rs_top();
     test_keepers();
     test_slab_batches();
     if (munmap(rmap_nodes, bytes)) {
