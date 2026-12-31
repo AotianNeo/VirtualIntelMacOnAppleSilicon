@@ -1242,8 +1242,20 @@ static bool guest_write(u64 va, const void *in, u32 n, u32 access) {
 }
 
 // ---- rmap: who maps this frame writable ----
+#define RMAP_LOW 4096u // more than one fill takes and all slabs hold
+#define RMAP_HIGH 65536u
+#define RMAP_MIN_LIMIT 16u
+_Static_assert(RMAP_LOW > MAX_VCPUS * RMAP_SLAB_CAP + 16u, "the slabs can hide the whole margin");
+
+static inline u32 rmap_node_limit(void) {
+    u32 limit = c->rmap_limit;
+    if (!limit || limit >= RMAP_NODES)
+        return (u32)RMAP_NODES;
+    return limit < RMAP_MIN_LIMIT ? RMAP_MIN_LIMIT : limit;
+}
+
 static inline bool rmap_slab_enabled(void) {
-    return smp && !c->global_mon_lock;
+    return smp && !c->global_mon_lock && rmap_node_limit() >= 8u * RMAP_LOW;
 }
 
 static void rmap_drain_all_slabs(void) {
@@ -1260,6 +1272,12 @@ static void rmap_drain_all_slabs(void) {
     }
 }
 
+// Nodes that are free, apart from those in the vCPUs' slabs
+static inline u32 rmap_nodes_free(void) {
+    u32 limit = rmap_node_limit();
+    return rmap_free_count + (limit > rmap_next ? limit - rmap_next : 0u);
+}
+
 static u32 rmap_node_alloc_try(void) {
     LOCK_OR_READ_REQUIRED();
     if (me->rmap_slab_cnt)
@@ -1273,7 +1291,7 @@ static u32 rmap_node_alloc_try(void) {
             node = rmap_free;
             rmap_free = rmap_nodes[node].next;
             rmap_free_count--;
-        } else if (rmap_next < RMAP_NODES) {
+        } else if (rmap_next < rmap_node_limit()) {
             node = rmap_next++;
         } else {
             break;
@@ -1305,7 +1323,7 @@ static u32 rmap_node_alloc_try(void) {
 static void rmap_node_free(u32 node) {
     if (!node)
         return;
-    if (rmap_slab_enabled()) {
+    if (rmap_slab_enabled() && !me->lock_depth) {
         if (me->rmap_slab_cnt < RMAP_SLAB_CAP) {
             me->rmap_slab[me->rmap_slab_cnt++] = node;
             return;
@@ -1323,9 +1341,11 @@ static void rmap_node_free(u32 node) {
         rmap_alloc_lock_release();
         return;
     }
+    rmap_alloc_lock_acquire();
     rmap_nodes[node].next = rmap_free;
     rmap_free = node;
     rmap_free_count++;
+    rmap_alloc_lock_release();
 }
 
 static inline void rmap_insert_node(u64 gpa, u64 *pte, u32 node) {
@@ -1341,7 +1361,7 @@ static void rmap_add(u64 gpa, u64 *pte) {
     LOCK_OR_READ_REQUIRED();
     u32 node = rmap_node_alloc_try();
     if (!node)
-        stop(STOP_SHADOW_FULL, 0, 2, 0, 0);
+        stop(STOP_SHADOW_FULL, 0, 3, rmap_next, 0); // pool_reclaim makes room first on every path that comes here
     rmap_insert_node(gpa, pte, node);
 }
 
@@ -1403,7 +1423,7 @@ static void rmap2m_add(u64 base_gpa, u64 *pte) {
     LOCK_OR_READ_REQUIRED();
     u32 node = rmap2m_node_alloc_try();
     if (!node)
-        stop(STOP_SHADOW_FULL, 0, 2, 0, 0);
+        stop(STOP_SHADOW_FULL, 0, 4, rmap2m_next, 0);
     rmap2m_insert_node(base_gpa, pte, node);
 }
 
@@ -2285,8 +2305,38 @@ static void shadow_drop_all(void) {
     reset_all_return_stacks();
 }
 
+// The reverse map has a node for every writable 4 KiB mapping, and fewer nodes than the pool has room for entries: many views of large processes
+// fill it while the pool still has pages. Below the low mark the oldest views go, up to the high one, so that this isn't done again at each fault.
+// A fill that finds no node under the read lock comes back with the lock held, and so through here.
+static void rmap_reclaim(void) {
+    LOCK_REQUIRED();
+    u32 limit = rmap_node_limit();
+    u32 low = limit / 8 < RMAP_LOW ? limit / 8 : RMAP_LOW, high = limit / 4 < RMAP_HIGH ? limit / 4 : RMAP_HIGH;
+    low = low ? low : 1u;
+    high = high > low ? high : low;
+    if (rmap_nodes_free() >= low)
+        return;
+    rmap_drain_all_slabs();
+    if (rmap_nodes_free() >= low)
+        return;
+    c->stat_rmap_reclaim++;
+    zap_why = KILL_RECLAIM;
+    while (rmap_nodes_free() < high) {
+        u32 evicted = view_evict();
+        if (evicted == MAX_VIEWS && keepers_release_stale())
+            evicted = view_evict();
+        if (evicted == MAX_VIEWS)
+            break;
+    }
+    if (rmap_nodes_free() < low)
+        shadow_drop_all();
+    if (rmap_nodes_free() < low)
+        stop(STOP_SHADOW_FULL, 0, 3, rmap_nodes_free(), 0);
+}
+
 static void pool_reclaim(void) {
     LOCK_REQUIRED();
+    rmap_reclaim();
     u32 limit = c->pool_limit ? c->pool_limit : POOL_PAGES;
     if (pool_free_count + (limit > pool_next ? limit - pool_next : 0) < POOL_MARGIN)
         pool_drain_all_slabs();

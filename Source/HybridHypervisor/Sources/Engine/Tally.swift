@@ -631,7 +631,7 @@ public final class Tally: @unchecked Sendable {
         let kinds = [
             "a store onto code", "DMA or TCG wrote code", "a leaf page-table store", "a store higher in the tables",
             "a table written too often to shadow",
-            "the shadow pool ran out", "its view was reused", "device memory left the VM"
+            "the shadow pool or reverse map ran out", "its view was reused", "device memory left the VM"
         ]
         for (i, kind) in kinds.enumerated() {
             let kk = withUnsafeBytes(of: t.killed_kernel) { $0.bindMemory(to: UInt64.self)[i] }
@@ -694,7 +694,7 @@ public final class Tally: @unchecked Sendable {
             ("mmio through the host", c.stat_mmio), ("#NM from CR0.TS", c.stat_nm),
             ("code frames noted by DMA or TCG", c.stat_note_code),
             ("table frames noted by DMA or TCG", c.stat_note_pt), ("view evictions", c.stat_view_evictions),
-            ("pool reclaims", c.stat_pool_reclaim),
+            ("pool reclaims", c.stat_pool_reclaim), ("reverse map reclaims", c.stat_rmap_reclaim),
             ("hugepage 2M block fills", c.stat_hp_2m_fills),
             ("hugepage 2M block splits", c.stat_hp_2m_splits),
             ("hugepage 64K cont fills", c.stat_hp_64k_fills),
